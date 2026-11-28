@@ -611,6 +611,60 @@ def create_auth_challenge(
     }
 
 
+def get_auth_challenge(challenge_id: str) -> Optional[Dict[str, Any]]:
+    """Fetches an unconsumed auth challenge without consuming it (so signature validation runs first)."""
+    _ready()
+    if _is_pg():
+        conn = chat_db._pg_pool.getconn()
+        try:
+            with conn.cursor(cursor_factory=chat_db.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT challenge_id, wallet_address, user_id, purpose, nonce, message, expires_at, consumed
+                    FROM chat_auth_challenges
+                    WHERE challenge_id = %s;
+                    """,
+                    (challenge_id,),
+                )
+                row = cur.fetchone()
+            if not row or bool(row["consumed"]):
+                return None
+            return {
+                "challenge_id": row["challenge_id"],
+                "wallet_address": row["wallet_address"],
+                "user_id": row["user_id"],
+                "purpose": row["purpose"],
+                "nonce": row["nonce"],
+                "message": row["message"],
+                "expires_at": _iso_str(row["expires_at"]),
+            }
+        finally:
+            chat_db._pg_pool.putconn(conn)
+
+    with chat_db._sqlite_lock:
+        cur = chat_db._sqlite_conn.cursor()
+        cur.execute(
+            """
+            SELECT challenge_id, wallet_address, user_id, purpose, nonce, message, expires_at, consumed
+            FROM chat_auth_challenges
+            WHERE challenge_id = ?
+            """,
+            (challenge_id,),
+        )
+        row = cur.fetchone()
+        if not row or bool(row["consumed"]):
+            return None
+        return {
+            "challenge_id": row["challenge_id"],
+            "wallet_address": row["wallet_address"],
+            "user_id": row["user_id"],
+            "purpose": row["purpose"],
+            "nonce": row["nonce"],
+            "message": row["message"],
+            "expires_at": _iso_str(row["expires_at"]),
+        }
+
+
 def consume_auth_challenge_atomic(challenge_id: str) -> Optional[Dict[str, Any]]:
     """
     Atomically fetches and marks an auth challenge consumed if and only if

@@ -274,15 +274,7 @@ def _is_pool_busy_error(exc: BaseException) -> bool:
 
 def _is_db_connection_error(exc: BaseException) -> bool:
     """True for dropped / unreachable database connections (e.g. Neon idle disconnect)."""
-    try:
-        import psycopg2
-        if isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
-            return True
-        if isinstance(exc, psycopg2.pool.PoolError):
-            return True
-    except Exception:
-        pass
-    return False
+    return chat_db.is_connection_error(exc)
 
 
 @app.middleware("http")
@@ -330,17 +322,24 @@ async def detailed_request_logger(request: Request, call_next):
             # 503 + Retry-After so the frontend retries automatically instead of
             # showing "Failed to fetch". A busy pool (PoolError) is not a dropped
             # connection: leave the healthy connections alone.
-            purged = 0 if _is_pool_busy_error(exc) else chat_db.purge_idle_connections()
+            pool_busy = _is_pool_busy_error(exc)
+            purged = 0 if pool_busy else chat_db.purge_idle_connections()
             logging.getLogger("app").warning(
-                "Database connection dropped on %s %s (%s); purged %d idle connection(s)",
+                "Database connection %s on %s %s (%s); purged %d idle connection(s)",
+                "busy" if pool_busy else "dropped",
                 method, path, type(exc).__name__, purged,
+            )
+            detail_msg = (
+                "Server is busy right now. Please try again in a moment."
+                if pool_busy
+                else "Database connection was refreshed. Please retry."
             )
             err_resp = JSONResponse(
                 status_code=503,
                 headers={"Retry-After": "1"},
                 content={
                     "error": "Service Temporarily Unavailable",
-                    "detail": "Database connection was refreshed. Please retry.",
+                    "detail": detail_msg,
                     "retryable": True,
                     "path": path,
                     "timestamp": _now_iso(),

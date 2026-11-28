@@ -64,6 +64,7 @@ import {
 } from '../services/mlsGroupService';
 import { ensureLocalDeviceRegistered } from '../services/deviceProvisioning';
 import { shouldWipeLocalDevice } from '../services/deviceRevocation';
+import { ScopedSendQueue } from '../services/messageQueue';
 import {
   encryptAttachmentOnDevice,
   decryptAttachmentOnDevice,
@@ -234,7 +235,7 @@ interface RichDisplayMessage extends ChatMessage {
   attachments?: EncryptedAttachmentKeyDescriptor[];
   epoch?: number;
   protocolBadge?: string;
-  sendStatus?: 'sending' | 'delivered' | 'failed';
+  sendStatus?: 'queued' | 'sending' | 'delivered' | 'failed';
   sendError?: string;
   canRetry?: boolean;
   failedPayload?: FailedSendPayload;
@@ -462,7 +463,6 @@ export const Chat: React.FC<ChatProps> = ({
   const [inputMessage, setInputMessage] = useState('');
   // Files picked for the next message (up to MAX_FILES_PER_MESSAGE, each encrypted on this device)
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
-  const [sending, setSending] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   // Message being replied to in the composer
   const [replyState, setReplyState] = useState<{ scope: string; ref: ReplyRef } | null>(null);
@@ -520,8 +520,32 @@ export const Chat: React.FC<ChatProps> = ({
   const convStateCacheRef = useRef<Record<string, ConversationState>>({});
   const peerSecCacheRef = useRef<Record<string, PeerSecuritySnapshot>>({});
   const forceSecurityRefreshRef = useRef(false);
-  // Background sends run one at a time so Olm/MLS ratchet state is never used by two sends at once.
-  const sendQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Per-conversation FIFO queues so Olm/MLS ratchet state is strictly sequential per chat without blocking other chats.
+  const sendQueueRef = useRef(new ScopedSendQueue());
+  const localOutboxRef = useRef<Record<string, RichDisplayMessage[]>>({});
+
+  const updateOutboxForScope = useCallback(
+    (scope: string, updater: (prev: RichDisplayMessage[]) => RichDisplayMessage[]) => {
+      const nextOutbox = updater(localOutboxRef.current[scope] || []);
+      if (nextOutbox.length) localOutboxRef.current[scope] = nextOutbox;
+      else delete localOutboxRef.current[scope];
+      if (activeScopeRef.current === scope) {
+        setMessages((prev) => {
+          const serverOnly = prev.filter((m) => m.localScope !== scope || !m.sendStatus);
+          return mergeLocalEntries(serverOnly, nextOutbox, scope);
+        });
+      }
+    },
+    []
+  );
+
+  const mergeScopeMessages = useCallback((serverMsgs: RichDisplayMessage[], scope: string) => {
+    const serverIds = new Set(serverMsgs.map((m) => m.id));
+    const outbox = (localOutboxRef.current[scope] || []).filter((m) => !serverIds.has(m.id));
+    if (outbox.length) localOutboxRef.current[scope] = outbox;
+    else delete localOutboxRef.current[scope];
+    return mergeLocalEntries(serverMsgs, outbox, scope);
+  }, []);
 
   // Close "+Add" menu when clicking outside or pressing Escape
   useEffect(() => {
@@ -614,6 +638,8 @@ export const Chat: React.FC<ChatProps> = ({
       peerSecCacheRef.current = {};
       scopeSyncChainRef.current = {};
       scopeSyncPendingRef.current = {};
+      sendQueueRef.current.clear();
+      localOutboxRef.current = {};
       setVaultBoundUserId(null);
       setLocalDeviceId(null);
       setMyDevices([]);
@@ -642,6 +668,8 @@ export const Chat: React.FC<ChatProps> = ({
       peerSecCacheRef.current = {};
       scopeSyncChainRef.current = {};
       scopeSyncPendingRef.current = {};
+      sendQueueRef.current.clear();
+      localOutboxRef.current = {};
       setLocalDeviceId(null);
       setMyDevices([]);
       setDmConversations([]);
@@ -982,13 +1010,13 @@ export const Chat: React.FC<ChatProps> = ({
     const cached = syncCacheRef.current[cacheKey];
     if (cached) {
       const snapshot = [...cached.msgs];
-      setMessages((prev) => mergeLocalEntries(snapshot, prev, activeScope));
+      setMessages(mergeScopeMessages(snapshot, activeScope));
       setLoadedScopeKey(activeScope);
     } else {
-      setMessages((prev) => mergeLocalEntries([], prev, activeScope));
+      setMessages(mergeScopeMessages([], activeScope));
       setLoadedScopeKey(null);
     }
-  }, [activeScope, isVaultReadyForProfile, e2eeProfile?.user_id, localDeviceId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeScope, isVaultReadyForProfile, e2eeProfile?.user_id, localDeviceId, mergeScopeMessages]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Stable primitives for hooks: depending on the whole profile object would re-create the sync
   // loop and re-subscribe the realtime socket every time the profile is refreshed.
@@ -1147,7 +1175,7 @@ export const Chat: React.FC<ChatProps> = ({
           if (isStillCurrent()) {
             if (changed || newDmMessages.length > 0 || dmEntry.msgs.length === 0) {
               const dmServerMsgs = [...dmEntry.msgs];
-              setMessages((prev) => mergeLocalEntries(dmServerMsgs, prev, dmScope));
+              setMessages(mergeScopeMessages(dmServerMsgs, dmScope));
             }
             setLoadedScopeKey(scopeAtStart);
             conversationShown(`dm:${targetPeerId}`, maxSeq);
@@ -1278,7 +1306,7 @@ export const Chat: React.FC<ChatProps> = ({
           if (isStillCurrent()) {
             if (changed || newGrpMessages.length > 0 || grpEntry.msgs.length === 0) {
               const grpServerMsgs = [...grpEntry.msgs];
-              setMessages((prev) => mergeLocalEntries(grpServerMsgs, prev, grpScope));
+              setMessages(mergeScopeMessages(grpServerMsgs, grpScope));
             }
             setLoadedScopeKey(scopeAtStart);
             conversationShown(`group:${targetGroupId}`, grpMaxSeq);
@@ -1300,6 +1328,7 @@ export const Chat: React.FC<ChatProps> = ({
     selectedPeerId,
     selectedGroupId,
     syncSidebarLists,
+    mergeScopeMessages,
   ]);
 
   // Polling is a safety net. New messages, commits, invitations and receipts arrive instantly over the
@@ -2128,6 +2157,42 @@ export const Chat: React.FC<ChatProps> = ({
     );
   };
 
+  const sendEncryptedGroupWithEpochRetry = async (
+    myUserId: string,
+    devId: string,
+    groupId: string,
+    msgId: string,
+    plainEnvelope: E2EEPlaintextEnvelope,
+    attachmentIds: string[],
+    mentionIds: string[]
+  ) => {
+    const attemptSend = async () => {
+      const mlsEncrypted = await encryptMlsGroupMessage(myUserId, groupId, plainEnvelope);
+      await saveVaultDecryptedMessage(myUserId, msgId, plainEnvelope);
+      await submitServerMlsGroupMessage(groupId, {
+        message_id: msgId,
+        sender_device_id: devId,
+        epoch: mlsEncrypted.epoch,
+        mls_ciphertext_b64: mlsEncrypted.mlsCiphertextB64,
+        attachment_ids: attachmentIds,
+        mention_user_ids: mentionIds,
+      });
+    };
+    try {
+      await attemptSend();
+    } catch (err: any) {
+      if (err?.status !== 409) throw err;
+      // Group epoch advanced concurrently (e.g. admin added/removed someone): sync commits and retry once.
+      const secBefore = await getMlsGroupSecurityInfo(myUserId, groupId);
+      const localEpoch = secBefore?.epoch ?? 0;
+      const commitFeed = await fetchServerMlsCommits(groupId, localEpoch);
+      if (commitFeed.commits.length > 0) {
+        await processIncomingMlsCommits(myUserId, groupId, commitFeed.commits);
+      }
+      await attemptSend();
+    }
+  };
+
   const handleSendMessage = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!account) {
@@ -2137,7 +2202,7 @@ export const Chat: React.FC<ChatProps> = ({
 
     const text = inputMessage.trim();
     const files = pendingFiles;
-    if ((!text && files.length === 0) || sending) return;
+    if (!text && files.length === 0) return;
     if (!e2eeProfile || !localDeviceId) {
       alert('Please sign in first.');
       return;
@@ -2162,6 +2227,7 @@ export const Chat: React.FC<ChatProps> = ({
     const msgId = `emsg_${crypto.randomUUID().replace(/-/g, '')}`;
     const displayText = text;
     const myUserId = e2eeProfile.user_id;
+    const devId = localDeviceId;
     const sentAtIso = new Date().toISOString();
     const replyRef = replyTarget || undefined;
     // @mentions (groups): inside the encrypted message, and their ids to the server for the notice.
@@ -2169,27 +2235,27 @@ export const Chat: React.FC<ChatProps> = ({
       channelType === 'groups' && group
         ? findMentionedIds(text, group.members.filter((m) => m.status === 'active'), myUserId)
         : [];
+    const initialStatus: 'queued' | 'sending' =
+      sendQueueRef.current.pendingCount(scope) > 0 ? 'queued' : 'sending';
 
-    // 1) Show the message and free the input IMMEDIATELY. Encryption and the network call run
-    //    behind it, so the sender never waits on the server to see their own message.
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: msgId,
-        channel: targetId,
-        sender: myUserId,
-        recipient: channelType === 'dm' ? targetId : undefined,
-        message: displayText,
-        isEncrypted: true,
-        canDecrypt: true,
-        timestamp: sentAtIso,
-        protocolBadge: 'Encrypted',
-        sendStatus: 'sending',
-        localScope: scope,
-        localFiles: files.length ? files : undefined,
-        replyTo: replyRef,
-      },
-    ]);
+    // 1) Show the message and free the input IMMEDIATELY. Queued messages run strictly
+    //    one-by-one inside this conversation's FIFO queue.
+    const optimisticBubble: RichDisplayMessage = {
+      id: msgId,
+      channel: targetId,
+      sender: myUserId,
+      recipient: channelType === 'dm' ? targetId : undefined,
+      message: displayText,
+      isEncrypted: true,
+      canDecrypt: true,
+      timestamp: sentAtIso,
+      protocolBadge: 'Encrypted',
+      sendStatus: initialStatus,
+      localScope: scope,
+      localFiles: files.length ? files : undefined,
+      replyTo: replyRef,
+    };
+    updateOutboxForScope(scope, (prev) => [...prev, optimisticBubble]);
     setInputMessage('');
     setPendingFiles([]);
     setReplyTarget(null);
@@ -2210,7 +2276,7 @@ export const Chat: React.FC<ChatProps> = ({
           const uploaded = await uploadEncryptedAttachmentBlob({
             scope_type: channelType === 'dm' ? 'dm' : 'group',
             scope_id: targetId,
-            uploader_device_id: localDeviceId,
+            uploader_device_id: devId,
             ciphertext_b64: encAtt.ciphertextB64,
             ciphertext_sha256: encAtt.ciphertextSha256Hex,
           });
@@ -2267,23 +2333,24 @@ export const Chat: React.FC<ChatProps> = ({
             attachment_ids: attachmentIds,
           });
         } else {
-          const mlsEncrypted = await encryptMlsGroupMessage(myUserId, targetId, plainEnvelope);
-          await saveVaultDecryptedMessage(myUserId, msgId, plainEnvelope);
-          await submitServerMlsGroupMessage(targetId, {
-            message_id: msgId,
-            sender_device_id: localDeviceId,
-            epoch: mlsEncrypted.epoch,
-            mls_ciphertext_b64: mlsEncrypted.mlsCiphertextB64,
-            attachment_ids: attachmentIds,
-            mention_user_ids: mentionIds,
-          });
+          await sendEncryptedGroupWithEpochRetry(
+            myUserId,
+            devId,
+            targetId,
+            msgId,
+            plainEnvelope,
+            attachmentIds,
+            mentionIds
+          );
         }
 
-        setMessages((prev) =>
+        updateOutboxForScope(scope, (prev) =>
           prev.map((m) => (m.id === msgId ? { ...m, sendStatus: 'delivered' as const } : m))
         );
         // Incremental sync: fetches only what is new (including this message) - fast and non-blocking.
-        void loadActiveChannelMessages();
+        if (activeScopeRef.current === scope) {
+          void loadActiveChannelMessages();
+        }
       } catch (err: any) {
         console.warn('Encrypted transmission rejected or failed:', err);
         // Paid group whose subscription ended: open its payment window; the message stays with Retry.
@@ -2308,7 +2375,7 @@ export const Chat: React.FC<ChatProps> = ({
           files.length > 0 && !allFilesUploaded ? ' The files were not sent: attach them again.' : '';
 
         const failedEntry: RichDisplayMessage = {
-          id: `failed_${Date.now()}`,
+          id: `failed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           channel: channelType,
           sender: myUserId,
           recipient: channelType === 'dm' ? targetId : undefined,
@@ -2340,87 +2407,132 @@ export const Chat: React.FC<ChatProps> = ({
           },
         };
         // Replace the optimistic bubble with the failed one (which offers Retry).
-        setMessages((prev) => [...prev.filter((m) => m.id !== msgId), failedEntry]);
-        setTimeout(() => scrollToBottom(true), 20);
+        updateOutboxForScope(scope, (prev) => [...prev.filter((m) => m.id !== msgId), failedEntry]);
+        if (activeScopeRef.current === scope) {
+          setTimeout(() => scrollToBottom(true), 20);
+        }
       }
     };
-    // Run sends strictly one after another (ratchet safety) without ever blocking the UI.
-    sendQueueRef.current = sendQueueRef.current.then(job, job);
+
+    void sendQueueRef.current
+      .enqueue(scope, job, {
+        onStart: () => {
+          updateOutboxForScope(scope, (prev) =>
+            prev.map((m) => (m.id === msgId ? { ...m, sendStatus: 'sending' as const } : m))
+          );
+        },
+      })
+      .catch(() => { });
   };
 
-  const handleRetryFailedMessage = async (failedMsg: RichDisplayMessage) => {
-    if (!failedMsg.failedPayload || sending) return;
+  const handleDismissFailedMessage = (failedMsg: RichDisplayMessage) => {
+    const scope = failedMsg.localScope || activeScopeRef.current;
+    if (!scope) return;
+    updateOutboxForScope(scope, (prev) => prev.filter((m) => m.id !== failedMsg.id));
+  };
+
+  const handleRetryFailedMessage = (failedMsg: RichDisplayMessage) => {
+    if (!failedMsg.failedPayload || !e2eeProfile || !localDeviceId) return;
     const { channelType, targetId, plainEnvelope, createdAt } = failedMsg.failedPayload;
     const retryAttachmentIds = failedMsg.failedPayload.attachmentIds || [];
     // Mentions must survive a retry (older failed entries only have them inside the envelope).
     const retryMentionIds = failedMsg.failedPayload.mentionIds ?? plainEnvelope.mentions ?? [];
-    setSending(true);
-    try {
-      const isFresh = Date.now() - createdAt < 300000; // 5 min freshness
-      const retryMsgId = `emsg_${crypto.randomUUID().replace(/-/g, '')}`;
+    const scope = failedMsg.localScope || `${channelType}|${targetId}`;
+    const myUserId = e2eeProfile.user_id;
+    const devId = localDeviceId;
+    const nextStatus: 'queued' | 'sending' =
+      sendQueueRef.current.pendingCount(scope) > 0 ? 'queued' : 'sending';
 
-      if (channelType === 'dm') {
-        const [peerDevs, ownAccount] = await Promise.all([
-          fetchPeerActiveDevices(targetId),
-          fetchMyE2EEAccount(),
-        ]);
-        const targetDevices = [
-          ...peerDevs.devices,
-          ...ownAccount.devices.filter((d) => d.status === 'active'),
-        ];
-        if (!targetDevices || targetDevices.length === 0) {
-          throw new Error('This member has not signed in to chats yet, so the message was not sent.');
+    updateOutboxForScope(scope, (prev) =>
+      prev.map((m) =>
+        m.id === failedMsg.id
+          ? { ...m, sendStatus: nextStatus, sendError: undefined }
+          : m
+      )
+    );
+
+    const retryJob = async () => {
+      try {
+        const isFresh = Date.now() - createdAt < 300000; // 5 min freshness
+        const retryMsgId = `emsg_${crypto.randomUUID().replace(/-/g, '')}`;
+        const freshPlain = isFresh ? plainEnvelope : { ...plainEnvelope, sent_at: new Date().toISOString() };
+
+        if (channelType === 'dm') {
+          const [peerDevs, ownAccount] = await Promise.all([
+            fetchPeerActiveDevices(targetId),
+            fetchMyE2EEAccount(),
+          ]);
+          const targetDevices = [
+            ...peerDevs.devices,
+            ...ownAccount.devices.filter((d) => d.status === 'active'),
+          ];
+          if (!targetDevices || targetDevices.length === 0) {
+            throw new Error('This member has not signed in to chats yet, so the message was not sent.');
+          }
+          const olmEncrypted = await encryptOlmMultiDevicePayload(
+            myUserId,
+            freshPlain,
+            targetDevices,
+            (uid, devIds) => claimPeerOlmPrekeyBundles(uid, devIds)
+          );
+          await saveVaultDecryptedMessage(myUserId, retryMsgId, freshPlain);
+          await submitOlmDmCiphertext({
+            message_id: retryMsgId,
+            recipient_user_id: targetId,
+            sender_device_id: olmEncrypted.senderDeviceId,
+            protocol: OLM_PROTOCOL_ID,
+            device_ciphertexts: olmEncrypted.deviceCiphertexts,
+            attachment_ids: retryAttachmentIds,
+          });
+        } else {
+          await sendEncryptedGroupWithEpochRetry(
+            myUserId,
+            devId,
+            targetId,
+            retryMsgId,
+            freshPlain,
+            retryAttachmentIds,
+            retryMentionIds
+          );
         }
-        const freshPlain = isFresh ? plainEnvelope : { ...plainEnvelope, sent_at: new Date().toISOString() };
-        const olmEncrypted = await encryptOlmMultiDevicePayload(
-          e2eeProfile!.user_id,
-          freshPlain,
-          targetDevices,
-          (uid, devIds) => claimPeerOlmPrekeyBundles(uid, devIds)
-        );
-        await submitOlmDmCiphertext({
-          message_id: retryMsgId,
-          recipient_user_id: targetId,
-          sender_device_id: olmEncrypted.senderDeviceId,
-          protocol: OLM_PROTOCOL_ID,
-          device_ciphertexts: olmEncrypted.deviceCiphertexts,
-          attachment_ids: retryAttachmentIds,
-        });
-        await saveVaultDecryptedMessage(e2eeProfile!.user_id, retryMsgId, freshPlain);
-      } else {
-        const freshPlain = isFresh ? plainEnvelope : { ...plainEnvelope, sent_at: new Date().toISOString() };
-        const mlsEncrypted = await encryptMlsGroupMessage(
-          e2eeProfile!.user_id,
-          targetId,
-          freshPlain
-        );
-        await submitServerMlsGroupMessage(targetId, {
-          message_id: retryMsgId,
-          sender_device_id: localDeviceId!,
-          epoch: mlsEncrypted.epoch,
-          mls_ciphertext_b64: mlsEncrypted.mlsCiphertextB64,
-          attachment_ids: retryAttachmentIds,
-          mention_user_ids: retryMentionIds,
-        });
-        await saveVaultDecryptedMessage(e2eeProfile!.user_id, retryMsgId, freshPlain);
-      }
 
-      // Success! Clear failed message from state and reload active channel
-      setMessages((prev) => prev.filter((m) => m.id !== failedMsg.id));
-      await loadActiveChannelMessages();
-      scrollToBottom(true);
-    } catch (retryErr: any) {
-      console.warn('Retry failed:', retryErr);
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === failedMsg.id
-            ? { ...m, sendStatus: 'failed', sendError: retryErr?.message || 'Retry failed: message was not sent' }
-            : m
-        )
-      );
-    } finally {
-      setSending(false);
-    }
+        // Success! Remove the failed placeholder and reload active channel if visible.
+        updateOutboxForScope(scope, (prev) =>
+          prev.map((m) =>
+            m.id === failedMsg.id
+              ? { ...m, id: retryMsgId, sendStatus: 'delivered' as const, failedPayload: undefined }
+              : m
+          )
+        );
+        if (activeScopeRef.current === scope) {
+          await loadActiveChannelMessages();
+          scrollToBottom(true);
+        }
+      } catch (retryErr: any) {
+        console.warn('Retry failed:', retryErr);
+        updateOutboxForScope(scope, (prev) =>
+          prev.map((m) =>
+            m.id === failedMsg.id
+              ? {
+                ...m,
+                sendStatus: 'failed' as const,
+                sendError: friendlyError(retryErr, 'Retry failed: message was not sent'),
+              }
+              : m
+          )
+        );
+      }
+    };
+
+    void sendQueueRef.current
+      .enqueue(scope, retryJob, {
+        onStart: () => {
+          updateOutboxForScope(scope, (prev) =>
+            prev.map((m) => (m.id === failedMsg.id ? { ...m, sendStatus: 'sending' as const } : m))
+          );
+        },
+      })
+      .catch(() => { });
   };
 
   /** Downloads and decrypts one encrypted file on this device (used by image previews and downloads). */
@@ -3532,7 +3644,7 @@ export const Chat: React.FC<ChatProps> = ({
                           getTime={(msg) => msg.timestamp}
                           getSender={(msg) => msg.sender}
                           isMine={(msg) => msg.sender === myId}
-                          isPending={(msg) => msg.sendStatus === 'sending'}
+                          isPending={(msg) => msg.sendStatus === 'queued' || msg.sendStatus === 'sending'}
                           getMessageId={(msg) => msg.id}
                           showNames={activeTab === 'groups'}
                           getName={nameFor}
@@ -3620,17 +3732,23 @@ export const Chat: React.FC<ChatProps> = ({
                               <AlertCircle size={12} />
                               <span>{msg.sendError || 'Not sent'}</span>
                               {msg.canRetry && (
-                                <button type="button" onClick={() => handleRetryFailedMessage(msg)} disabled={sending}>
+                                <button type="button" onClick={() => handleRetryFailedMessage(msg)}>
                                   Retry
                                 </button>
                               )}
+                              <button type="button" onClick={() => handleDismissFailedMessage(msg)}>
+                                Dismiss
+                              </button>
                             </span>
                           );
                         }
-                        if (!ctx.mine || msg !== lastMine) return null;
-                        if (msg.sendStatus === 'sending') {
+                        if (ctx.mine && msg.sendStatus === 'queued') {
+                          return <span className="ig-footer">Queued…</span>;
+                        }
+                        if (ctx.mine && msg.sendStatus === 'sending') {
                           return <span className="ig-footer">{msg.localFiles?.length ? 'Encrypting and sending…' : 'Sending…'}</span>;
                         }
+                        if (!ctx.mine || msg !== lastMine) return null;
                         if (activeTab === 'dm') {
                           const seen = Boolean(msg.seq && peerLastReadSeq >= msg.seq);
                           return <span className="ig-footer">{seen ? 'Seen' : 'Sent'}</span>;
@@ -3639,7 +3757,11 @@ export const Chat: React.FC<ChatProps> = ({
                       }
                       function renderMessageActions(msg: DisplayMsg, ctx: { mine: boolean }) {
                         const sent =
-                          msg.canDecrypt && msg.sendStatus !== 'sending' && msg.sendStatus !== 'failed' && !msg.id.startsWith('failed_');
+                          msg.canDecrypt &&
+                          msg.sendStatus !== 'queued' &&
+                          msg.sendStatus !== 'sending' &&
+                          msg.sendStatus !== 'failed' &&
+                          !msg.id.startsWith('failed_');
                         const canReply = sent && !msg.deleted;
                         const now = Date.now();
                         const myReaction = Object.entries(msg.reactions || {}).find(([, ids]) => ids.includes(myId))?.[0];

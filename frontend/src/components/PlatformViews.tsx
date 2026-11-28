@@ -54,6 +54,7 @@ import { jumpToMessage } from './chat/jumpToMessage';
 import { ChatComposer } from './chat/ChatComposer';
 import { ReactionChips, ReactButton, PinnedBar, TypingLine, ChatSearchBar } from './chat/MessageExtras';
 import { searchMessages } from '../services/chatEvents';
+import { ScopedSendQueue } from '../services/messageQueue';
 import { reactToRoomMessage, sendRoomTyping, setRoomMessagePinned, type RoomPin } from '../services/platformApi';
 import { AttachmentTile } from './chat/AttachmentTile';
 import {
@@ -63,7 +64,18 @@ import {
   MAX_ROOM_FILE_BYTES,
 } from '../services/attachmentLimits';
 
-type RoomMessage = PublicChatMessageRecord & { isOptimistic?: boolean; localFiles?: File[] };
+type RoomMessage = PublicChatMessageRecord & {
+  isOptimistic?: boolean;
+  localFiles?: File[];
+  sendStatus?: 'queued' | 'sending' | 'failed';
+  sendError?: string;
+  failedPayload?: {
+    content: string;
+    files: File[];
+    uploadedAttachmentIds: string[];
+    replyTarget: { message_id: string; author_user_id: string | null; display_name: string; preview: string } | null;
+  };
+};
 
 interface PublicRoomCacheEntry {
   messages: RoomMessage[];
@@ -155,11 +167,9 @@ export const OpenPublicChatView: React.FC<{
         }
     );
     const [input, setInput] = useState('');
-    const [sending, setSending] = useState(false);
     const [editingId, setEditingId] = useState<string | null>(null);
     const [editText, setEditText] = useState('');
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
-    const [lastFailedText, setLastFailedText] = useState<string | null>(null);
     // Message being replied to, and a short "original not loaded" note after tapping a quote
     const [replyTarget, setReplyTarget] = useState<{ message_id: string; author_user_id: string | null; display_name: string; preview: string } | null>(null);
     const [replyJumpMissId, setReplyJumpMissId] = useState<string | null>(null);
@@ -168,6 +178,7 @@ export const OpenPublicChatView: React.FC<{
     const initialScrolledRef = useRef(Boolean(initialCached));
     const accountRef = useRef<string | null>(account);
     const wsSubRef = useRef<ReturnType<typeof connectPublicChatWebSocket> | null>(null);
+    const roomSendQueueRef = useRef(new ScopedSendQueue());
     accountRef.current = account;
 
     useEffect(() => {
@@ -199,7 +210,15 @@ export const OpenPublicChatView: React.FC<{
     const loadFeed = useCallback(async (walletAddr?: string | null) => {
       try {
         const feed = await fetchPublicChatFeed(null, 50, walletAddr ?? accountRef.current);
-        setMessages(feed.messages);
+        setMessages((prev) => {
+          const serverIds = new Set(feed.messages.map((m) => m.message_id));
+          const locals = prev.filter(
+            (m) =>
+              (m.isOptimistic || m.sendStatus === 'queued' || m.sendStatus === 'sending' || m.sendStatus === 'failed') &&
+              !serverIds.has(m.message_id)
+          );
+          return locals.length ? [...feed.messages, ...locals] : feed.messages;
+        });
         setRoomPins(feed.pins || []);
         setNextBeforeSeq(feed.next_before_seq);
         setOnlineStats(normalizeOnlineStats(feed.online));
@@ -269,7 +288,8 @@ export const OpenPublicChatView: React.FC<{
             }
             const optIdx = prev.findIndex(
               (m) =>
-                (m as any).isOptimistic &&
+                m.isOptimistic &&
+                m.sendStatus !== 'failed' &&
                 m.content === evt.message.content &&
                 m.author_user_id === evt.message.author_user_id
             );
@@ -347,6 +367,71 @@ export const OpenPublicChatView: React.FC<{
       )
     );
 
+    const enqueuePublicSend = (
+      tempId: string,
+      trimmed: string,
+      files: File[],
+      existingAttachmentIds: string[],
+      reply: { message_id: string; author_user_id: string | null; display_name: string; preview: string } | null
+    ) => {
+      void roomSendQueueRef.current.enqueue(
+        'public_room',
+        async () => {
+          const uploadedIds = [...existingAttachmentIds];
+          try {
+            if (uploadedIds.length < files.length) {
+              for (let i = uploadedIds.length; i < files.length; i += 1) {
+                const up = await uploadPublicChatAttachment(files[i]);
+                uploadedIds.push(up.attachment.attachment_id);
+              }
+            }
+            const res = await postPublicChatMessage(
+              trimmed,
+              Boolean(accountRef.current && e2eeProfile && !isWalletMismatch),
+              uploadedIds,
+              reply?.message_id || null
+            );
+            setMessages((prev) =>
+              // The live socket may have delivered it first: then just drop the placeholder.
+              prev.some((m) => m.message_id === res.message.message_id)
+                ? prev.filter((m) => m.message_id !== tempId)
+                : prev.map((m) => (m.message_id === tempId ? res.message : m))
+            );
+            setTimeout(() => {
+              streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: 'smooth' });
+            }, 30);
+          } catch (err: any) {
+            const msgText = friendlyError(err, 'Message was not sent (server rejected or storage failed)');
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.message_id === tempId
+                  ? {
+                    ...m,
+                    isOptimistic: true,
+                    sendStatus: 'failed',
+                    sendError: msgText,
+                    failedPayload: {
+                      content: trimmed,
+                      files,
+                      uploadedAttachmentIds: uploadedIds,
+                      replyTarget: reply && !/no longer available/i.test(String(err?.message || '')) ? reply : null,
+                    },
+                  }
+                  : m
+              )
+            );
+          }
+        },
+        {
+          onStart: () => {
+            setMessages((prev) =>
+              prev.map((m) => (m.message_id === tempId ? { ...m, sendStatus: 'sending' } : m))
+            );
+          },
+        }
+      );
+    };
+
     const handleSend = async (e?: React.FormEvent) => {
       e?.preventDefault();
       if (!account) {
@@ -359,14 +444,14 @@ export const OpenPublicChatView: React.FC<{
       }
       const trimmed = input.trim();
       const files = pendingFiles;
-      if ((!trimmed && files.length === 0) || sending) return;
+      if (!trimmed && files.length === 0) return;
       const reply = replyTarget;
-      setSending(true);
       setErrorMsg(null);
-      setLastFailedText(null);
 
-      // Shown straight away (with local previews of the picked files) while the upload runs.
+      // Enqueue immediately so the member can send multiple messages back-to-back without waiting.
       const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const initialStatus: 'queued' | 'sending' =
+        roomSendQueueRef.current.pendingCount('public_room') > 0 ? 'queued' : 'sending';
       const optimisticMsg: RoomMessage = {
         seq: Date.now(),
         message_id: tempId,
@@ -381,6 +466,7 @@ export const OpenPublicChatView: React.FC<{
         edited_at: null,
         created_at: new Date().toISOString(),
         isOptimistic: true,
+        sendStatus: initialStatus,
         localFiles: files,
         reply_to_message_id: reply?.message_id || null,
         reply_to: reply
@@ -409,45 +495,26 @@ export const OpenPublicChatView: React.FC<{
         streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: 'smooth' });
       }, 20);
 
-      try {
-        const attachmentIds: string[] = [];
-        for (const f of files) {
-          const up = await uploadPublicChatAttachment(f);
-          attachmentIds.push(up.attachment.attachment_id);
-        }
-        const res = await postPublicChatMessage(
-          trimmed,
-          Boolean(account && e2eeProfile && !isWalletMismatch),
-          attachmentIds,
-          reply?.message_id || null
-        );
-        setMessages((prev) =>
-          // The live socket may have delivered it first: then just drop the placeholder.
-          prev.some((m) => m.message_id === res.message.message_id)
-            ? prev.filter((m) => m.message_id !== tempId)
-            : prev.map((m) => (m.message_id === tempId ? res.message : m))
-        );
-        setTimeout(() => {
-          streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: 'smooth' });
-        }, 30);
-      } catch (err: any) {
-        setMessages((prev) => prev.filter((m) => m.message_id !== tempId));
-        setErrorMsg(friendlyError(err, 'Message was not sent (server rejected or storage failed)'));
-        setLastFailedText(trimmed || (files.length ? `${files.length} file(s)` : null));
-        setInput(trimmed);
-        setPendingFiles(files);
-        // Keep the reply unless its original is gone
-        if (reply && !/no longer available/i.test(String(err?.message || ''))) setReplyTarget(reply);
-      } finally {
-        setSending(false);
-      }
+      enqueuePublicSend(tempId, trimmed, files, [], reply);
     };
 
-    const handleRetryPublicSend = () => {
-      if (!lastFailedText) return;
-      setInput(lastFailedText);
-      setErrorMsg(null);
-      setLastFailedText(null);
+    const handleRetryRoomMessage = (failedMsg: RoomMessage) => {
+      if (!failedMsg.failedPayload) return;
+      const { content, files, uploadedAttachmentIds, replyTarget: savedReply } = failedMsg.failedPayload;
+      const nextStatus: 'queued' | 'sending' =
+        roomSendQueueRef.current.pendingCount('public_room') > 0 ? 'queued' : 'sending';
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.message_id === failedMsg.message_id
+            ? { ...m, isOptimistic: true, sendStatus: nextStatus, sendError: undefined }
+            : m
+        )
+      );
+      enqueuePublicSend(failedMsg.message_id, content, files, uploadedAttachmentIds, savedReply);
+    };
+
+    const dismissFailedRoomMessage = (messageId: string) => {
+      setMessages((prev) => prev.filter((m) => m.message_id !== messageId));
     };
 
     const canPost = Boolean(account && e2eeProfile && !isWalletMismatch);
@@ -667,23 +734,21 @@ export const OpenPublicChatView: React.FC<{
             }}
           >
             <span>{errorMsg}</span>
-            {lastFailedText && (
-              <button
-                type="button"
-                className="btn-outline"
-                onClick={handleRetryPublicSend}
-                style={{
-                  padding: '2px 8px',
-                  fontSize: '0.9rem',
-                  borderRadius: '4px',
-                  borderColor: 'currentColor',
-                  color: 'inherit',
-                  cursor: 'pointer',
-                }}
-              >
-                Retry
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn-outline"
+              onClick={() => setErrorMsg(null)}
+              style={{
+                padding: '2px 8px',
+                fontSize: '0.82rem',
+                borderRadius: '4px',
+                borderColor: 'currentColor',
+                color: 'inherit',
+                cursor: 'pointer',
+              }}
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
@@ -872,9 +937,24 @@ export const OpenPublicChatView: React.FC<{
                       onToggle={canPost ? (emoji) => void reactInRoom(m, emoji) : undefined}
                     />
                   )}
-                  {ctx.mine && ctx.isRunEnd && m.isOptimistic ? (
+                  {m.sendStatus === 'failed' ? (
+                    <span className="ig-footer ig-failed" role="alert">
+                      <AlertCircle size={12} />
+                      <span>{m.sendError || 'Not sent'}</span>
+                      <button type="button" onClick={() => handleRetryRoomMessage(m)}>
+                        Retry
+                      </button>
+                      <button type="button" onClick={() => dismissFailedRoomMessage(m.message_id)}>
+                        Dismiss
+                      </button>
+                    </span>
+                  ) : ctx.mine && m.isOptimistic ? (
                     <span className="ig-footer">
-                      {m.localFiles && m.localFiles.length > 0 ? 'Uploading…' : 'Sending…'}
+                      {m.sendStatus === 'queued'
+                        ? 'Queued…'
+                        : m.localFiles && m.localFiles.length > 0
+                          ? 'Uploading…'
+                          : 'Sending…'}
                     </span>
                   ) : null}
                 </>
@@ -1037,7 +1117,7 @@ export const OpenPublicChatView: React.FC<{
                 dailyLimitText={DAILY_LIMIT_TEXT_ROOM}
                 maxLength={policy.max_length}
                 disabled={!canPost}
-                sending={sending}
+                sending={false}
                 mentionCandidates={roomMentionCandidates}
                 onTyping={signalRoomTyping}
                 placeholder={

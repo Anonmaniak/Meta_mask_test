@@ -56,9 +56,17 @@ import capacity as _capacity  # noqa: E402  (sizes the pool to the plan this ser
 
 _DB_POOL_MAX = int(os.getenv("DB_POOL_MAX") or _capacity.default_pool_max())
 _DB_VALIDATE_AFTER_SECS = float(os.getenv("DB_POOL_VALIDATE_AFTER_SECS", "5"))
-_DB_CONNECT_RETRIES = int(os.getenv("DB_CONNECT_RETRIES", "3"))
+_DB_CONNECT_RETRIES = int(os.getenv("DB_CONNECT_RETRIES", "4"))
 # How long a request waits for a free database connection when all are busy, before giving up (503).
-_DB_POOL_WAIT_SECS = float(os.getenv("DB_POOL_WAIT_SECS", "10"))
+_DB_POOL_WAIT_SECS = float(os.getenv("DB_POOL_WAIT_SECS", "15"))
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """True for dropped/unreachable PostgreSQL connections or pool saturation."""
+    if not _HAS_PSYCOPG2:
+        return False
+    return isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError, pool.PoolError))
+
 
 if _HAS_PSYCOPG2:
     from psycopg2 import extensions as _pg_ext
@@ -79,7 +87,12 @@ if _HAS_PSYCOPG2:
                 return False
             idle = time.monotonic() - self._last_used.get(id(conn), 0.0)
             if idle < _DB_VALIDATE_AFTER_SECS:
-                return True  # used moments ago: skip the extra round-trip
+                try:
+                    if conn.get_transaction_status() != _pg_ext.TRANSACTION_STATUS_IDLE:
+                        conn.rollback()
+                    return not conn.closed
+                except Exception:
+                    return False
             try:
                 with conn.cursor() as cur:
                     cur.execute("SELECT 1")
@@ -129,6 +142,14 @@ if _HAS_PSYCOPG2:
             )
 
         def putconn(self, conn, key=None, close=False):
+            if conn is not None and not close and not conn.closed:
+                try:
+                    if conn.autocommit:
+                        conn.autocommit = False
+                    if conn.get_transaction_status() != _pg_ext.TRANSACTION_STATUS_IDLE:
+                        conn.rollback()
+                except Exception:
+                    close = True
             if conn is not None and (close or conn.closed):
                 self._last_used.pop(id(conn), None)
                 close = True

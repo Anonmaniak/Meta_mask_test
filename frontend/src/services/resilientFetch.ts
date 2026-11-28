@@ -16,16 +16,19 @@
 
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const RETRYABLE_STATUS = new Set([500, 502, 503, 504]);
+const TRANSIENT_503_STATUS = new Set([502, 503, 504]);
 /** A plain 500 is usually a real bug, so it only gets a couple of quick retries. */
 const MAX_RETRIES_FOR_500 = 2;
 
 export interface ResilientFetchOptions {
-  /** Total time (ms) to keep retrying before giving up. Default 30 000. */
+  /** Total time (ms) to keep retrying before giving up. Default 75 000 (covers cold starts). */
   budgetMs?: number;
-  /** Abort a single attempt after this many ms. Default 20 000. */
+  /** Abort a single attempt after this many ms. Default 35 000. */
   attemptTimeoutMs?: number;
   /** Force retrying on/off. Default: only for GET/HEAD/OPTIONS. */
   retry?: boolean;
+  /** Retry 502/503/504 (or Retry-After) responses even for non-idempotent methods (e.g. DB refresh / cold start). */
+  retryOn503?: boolean;
 }
 
 /** Thrown when the server could not be reached at all (after all retries). */
@@ -70,8 +73,9 @@ export async function resilientFetch(
 ): Promise<Response> {
   const method = (init.method || 'GET').toUpperCase();
   const canRetry = opts.retry ?? IDEMPOTENT_METHODS.has(method);
-  const budgetMs = opts.budgetMs ?? 30000;
-  const attemptTimeoutMs = opts.attemptTimeoutMs ?? 20000;
+  const canRetry503 = canRetry || Boolean(opts.retryOn503);
+  const budgetMs = opts.budgetMs ?? 75000;
+  const attemptTimeoutMs = opts.attemptTimeoutMs ?? 35000;
   const startedAt = Date.now();
   const callerSignal = init.signal ?? null;
 
@@ -80,16 +84,22 @@ export async function resilientFetch(
 
   for (; ;) {
     const controller = new AbortController();
-    const forwardAbort = () => controller.abort();
+    const forwardAbort = () => controller.abort(callerSignal?.reason);
     if (callerSignal) {
-      if (callerSignal.aborted) controller.abort();
+      if (callerSignal.aborted) controller.abort(callerSignal.reason);
       else callerSignal.addEventListener('abort', forwardAbort, { once: true });
     }
-    const timeout = canRetry ? setTimeout(() => controller.abort(), attemptTimeoutMs) : null;
+    const timeout = canRetry503
+      ? setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), attemptTimeoutMs)
+      : null;
 
     try {
       const res = await fetch(url, { ...init, signal: controller.signal });
-      if (!canRetry || !RETRYABLE_STATUS.has(res.status)) return res;
+      const serverAskedRetry = res.status === 503 && res.headers.has('retry-after');
+      const shouldRetryStatus =
+        (canRetry && RETRYABLE_STATUS.has(res.status)) ||
+        ((canRetry503 || serverAskedRetry) && TRANSIENT_503_STATUS.has(res.status));
+      if (!shouldRetryStatus) return res;
 
       if (res.status === 500 && ++count500 > MAX_RETRIES_FOR_500) return res;
       const delay = retryAfterMs(res) ?? backoffDelay(attempt);

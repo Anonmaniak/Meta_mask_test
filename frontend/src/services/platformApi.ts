@@ -12,8 +12,21 @@
  */
 
 import { getBaseApiUrl } from './api.ts';
-import { resilientFetch, backoffDelay, onWake, reconnectJitterMs, serverFullDelayMs } from './resilientFetch.ts';
-import { getE2EESessionId, getE2EESessionToken, type E2EEAccountProfile, type E2EEGroupAccessPolicy } from './e2eeApi.ts';
+import {
+  resilientFetch,
+  backoffDelay,
+  onWake,
+  reconnectJitterMs,
+  serverFullDelayMs,
+  type ResilientFetchOptions,
+} from './resilientFetch.ts';
+import {
+  getE2EESessionId,
+  getE2EESessionToken,
+  setE2EESessionToken,
+  type E2EEAccountProfile,
+  type E2EEGroupAccessPolicy,
+} from './e2eeApi.ts';
 
 export interface PublicChatMessageRecord {
   seq: number;
@@ -336,17 +349,23 @@ export function announcePaymentRequired(message: string): void {
 async function platformFetch<T>(
   path: string,
   init?: RequestInit,
-  adminToken?: string | null
+  adminToken?: string | null,
+  resilientOpts?: ResilientFetchOptions
 ): Promise<T> {
   const base = getBaseApiUrl();
-  const res = await resilientFetch(`${base}/platform${path}`, {
-    ...init,
-    credentials: 'include',
-    headers: {
-      ...buildPlatformHeaders(adminToken),
-      ...((init?.headers as Record<string, string>) || {}),
+  const hadToken = Boolean(!adminToken && (getE2EESessionToken() || getE2EESessionId()));
+  const res = await resilientFetch(
+    `${base}/platform${path}`,
+    {
+      ...init,
+      credentials: 'include',
+      headers: {
+        ...buildPlatformHeaders(adminToken),
+        ...((init?.headers as Record<string, string>) || {}),
+      },
     },
-  });
+    resilientOpts
+  );
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('text/html')) {
     throw new Error(
@@ -366,6 +385,12 @@ async function platformFetch<T>(
     const err: any = new Error(msg);
     err.status = res.status;
     err.detail = json.detail;
+    if (res.status === 401 && !adminToken && hadToken) {
+      setE2EESessionToken(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('zyphra:session-expired', { detail: { message: msg } }));
+      }
+    }
     // 402 = membership / group subscription expired: let the app send the member to Payments to renew.
     // Exception: joining a paid group they have never paid for. The caller opens that group's payment
     // window instead (see isGroupPaymentRequired), so do not navigate away.
@@ -471,15 +496,20 @@ export async function postPublicChatMessage(
   message: PublicChatMessageRecord;
 }> {
   const isAuthed = forceAuthed || Boolean(getE2EESessionToken());
-  return platformFetch('/public-chat/messages', {
-    method: 'POST',
-    body: JSON.stringify({
-      content,
-      guest_token: isAuthed ? undefined : getOrCreateGuestSessionToken(),
-      attachment_ids: attachmentIds.length ? attachmentIds : undefined,
-      reply_to_message_id: replyToMessageId || undefined,
-    }),
-  });
+  return platformFetch(
+    '/public-chat/messages',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        content,
+        guest_token: isAuthed ? undefined : getOrCreateGuestSessionToken(),
+        attachment_ids: attachmentIds.length ? attachmentIds : undefined,
+        reply_to_message_id: replyToMessageId || undefined,
+      }),
+    },
+    undefined,
+    { retryOn503: true }
+  );
 }
 
 function fileToBase64(file: Blob): Promise<string> {

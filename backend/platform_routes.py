@@ -38,6 +38,7 @@ from fastapi import (
 from web3 import Web3
 
 import admin_auth
+import chat_db
 import e2ee_db
 import platform_db
 import support_db
@@ -568,6 +569,8 @@ def post_open_public_chat_message(
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(ve))
     except Exception as exc:
+        if chat_db.is_connection_error(exc):
+            raise
         logger.error("Database error saving member public chat message: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

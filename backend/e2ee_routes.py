@@ -896,14 +896,14 @@ def request_e2ee_auth_challenge(
     return rec
 
 
-def _verify_and_consume_challenge(
+def _validate_challenge_signature(
     challenge_id: str,
     expected_wallet: str,
     expected_purpose: str,
     signature: str,
     expected_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    chal = e2ee_db.consume_auth_challenge_atomic(challenge_id)
+    chal = e2ee_db.get_auth_challenge(challenge_id)
     if not chal:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -962,13 +962,38 @@ def _verify_and_consume_challenge(
     return chal
 
 
+def _verify_and_consume_challenge(
+    challenge_id: str,
+    expected_wallet: str,
+    expected_purpose: str,
+    signature: str,
+    expected_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    _validate_challenge_signature(
+        challenge_id=challenge_id,
+        expected_wallet=expected_wallet,
+        expected_purpose=expected_purpose,
+        signature=signature,
+        expected_user_id=expected_user_id,
+    )
+    chal = e2ee_db.consume_auth_challenge_atomic(challenge_id)
+    if not chal:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Challenge not found or already consumed (replay rejected)",
+        )
+    return chal
+
+
 @router.post("/auth/verify")
 def verify_e2ee_auth_challenge(
     payload: AuthVerifyRequest,
     request: Request,
     response: Response,
 ):
-    _verify_and_consume_challenge(
+    # Validate signature & challenge fields BEFORE consuming, and prepare user/membership
+    # first so a transient DB refresh before session creation never burns the challenge.
+    _validate_challenge_signature(
         challenge_id=payload.challenge_id,
         expected_wallet=payload.wallet_address,
         expected_purpose="login",
@@ -987,6 +1012,13 @@ def verify_e2ee_auth_challenge(
         "is_platform_paid": is_paid,
         "platform_paid_until": (platform_sub or {}).get("paid_until"),
     }
+
+    consumed = e2ee_db.consume_auth_challenge_atomic(payload.challenge_id)
+    if not consumed:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Challenge not found or already consumed (replay rejected)",
+        )
 
     expires_at = (e2ee_db.now_utc() + timedelta(hours=SESSION_TTL_HOURS)).isoformat()
     raw_token, sess = e2ee_db.create_auth_session(

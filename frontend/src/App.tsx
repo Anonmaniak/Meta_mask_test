@@ -218,13 +218,29 @@ export const MainApp: React.FC = () => {
             setActiveSection('payments');
           }
         })
-        .catch(() => {
-          setAccessEntered(false);
-          setIsAdmissionModalOpen(true);
+        .catch((err: any) => {
+          // Only lock access if the server explicitly rejected the session/membership (401/402);
+          // transient 503/network errors must never kick a signed-in member out of the app.
+          if (err?.status === 401 || err?.status === 402) {
+            setAccessEntered(false);
+            if (err?.status === 402) setIsAdmissionModalOpen(true);
+          }
         });
     };
+    const onSessionExpired = () => {
+      if (!e2eeProfileRef.current) return;
+      setE2eeProfile(null);
+      setIsPlatformPaid(null);
+      setAccessEntered(false);
+      setIsAdmissionModalOpen(false);
+      setGateError('Your session expired. Please connect your wallet to sign in again.');
+    };
     window.addEventListener('zyphra:payment-required', onPaymentRequired);
-    return () => window.removeEventListener('zyphra:payment-required', onPaymentRequired);
+    window.addEventListener('zyphra:session-expired', onSessionExpired);
+    return () => {
+      window.removeEventListener('zyphra:payment-required', onPaymentRequired);
+      window.removeEventListener('zyphra:session-expired', onSessionExpired);
+    };
   }, [checkMembership]);
 
   // Hard invariant: never remain inside the app when membership is confirmed unpaid.
@@ -382,9 +398,25 @@ export const MainApp: React.FC = () => {
         setE2eeProfile(verified.user);
         userDeclinedAuthRef.current = false;
 
-        // Always verify authoritative payment status from the server before granting access.
+        // Always verify authoritative payment status from the server before granting access;
+        // if /membership/status fails transiently right after login, fall back to the fresh
+        // membership fields that /auth/verify just queried from the database.
         setGateBusyText('Verifying payment status...');
-        const membership = await checkMembership();
+        let membership: { paid: boolean; paidUntil: string | null };
+        try {
+          membership = await checkMembership();
+        } catch (statusErr: any) {
+          if (typeof verified.user.is_platform_paid === 'boolean' && statusErr?.status !== 401) {
+            membership = {
+              paid: verified.user.is_platform_paid,
+              paidUntil: verified.user.platform_paid_until ?? null,
+            };
+            setIsPlatformPaid(membership.paid);
+            setMembershipInfo({ active: membership.paid, paidUntil: membership.paidUntil });
+          } else {
+            throw statusErr;
+          }
+        }
         applyMembershipResult(membership.paid, membership.paidUntil, enterAfterAuthRef.current);
         enterAfterAuthRef.current = false;
 
@@ -542,6 +574,9 @@ export const MainApp: React.FC = () => {
         );
       } else {
         const newAddr = accs[0];
+        if (accountRef.current && newAddr.toLowerCase() === accountRef.current.toLowerCase()) {
+          return;
+        }
         userDisconnectedRef.current = false;
         sessionStorage.removeItem('zyphra_user_disconnected');
         setAccount(newAddr);

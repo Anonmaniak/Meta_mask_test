@@ -9,7 +9,14 @@
  */
 
 import { getBaseApiUrl } from './api.ts';
-import { resilientFetch, backoffDelay, onWake, reconnectJitterMs, serverFullDelayMs } from './resilientFetch.ts';
+import {
+  resilientFetch,
+  backoffDelay,
+  onWake,
+  reconnectJitterMs,
+  serverFullDelayMs,
+  type ResilientFetchOptions,
+} from './resilientFetch.ts';
 import type { ClaimedPeerPrekeyBundle, PeerActiveDeviceDescriptor } from './olmService.ts';
 
 export interface E2EEAccountProfile {
@@ -129,6 +136,7 @@ let inMemorySessionToken: string | null = getStoredSessionToken();
 let inMemorySessionId: string | null = getStoredSessionId();
 
 export function setE2EESessionId(sessionId: string | null): void {
+  const prevId = inMemorySessionId;
   inMemorySessionId = sessionId ? sessionId.trim() : null;
   if (typeof sessionStorage !== 'undefined') {
     if (inMemorySessionId) {
@@ -140,7 +148,7 @@ export function setE2EESessionId(sessionId: string | null): void {
   if (typeof localStorage !== 'undefined') {
     if (inMemorySessionId) {
       localStorage.setItem(SESSION_ID_KEY, inMemorySessionId);
-    } else {
+    } else if (!prevId || localStorage.getItem(SESSION_ID_KEY) === prevId) {
       localStorage.removeItem(SESSION_ID_KEY);
     }
   }
@@ -154,6 +162,7 @@ export function getE2EESessionId(): string | null {
 }
 
 export function setE2EESessionToken(token: string | null): void {
+  const prevToken = inMemorySessionToken;
   inMemorySessionToken = token ? token.trim() : null;
   if (!inMemorySessionToken) {
     setE2EESessionId(null);
@@ -168,7 +177,7 @@ export function setE2EESessionToken(token: string | null): void {
   if (typeof localStorage !== 'undefined') {
     if (inMemorySessionToken) {
       localStorage.setItem(LOCAL_STORAGE_KEY, inMemorySessionToken);
-    } else {
+    } else if (!prevToken || localStorage.getItem(LOCAL_STORAGE_KEY) === prevToken) {
       localStorage.removeItem(LOCAL_STORAGE_KEY);
     }
   }
@@ -201,13 +210,22 @@ function buildAuthHeaders(extra?: Record<string, string>): Record<string, string
   return headers;
 }
 
-async function e2eeFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function e2eeFetch<T>(
+  path: string,
+  init?: RequestInit,
+  resilientOpts?: ResilientFetchOptions
+): Promise<T> {
   const base = getBaseApiUrl();
-  const res = await resilientFetch(`${base}/e2ee${path}`, {
-    ...init,
-    credentials: 'include',
-    headers: buildAuthHeaders(init?.headers as Record<string, string> | undefined),
-  });
+  const hadToken = Boolean(getE2EESessionToken() || getE2EESessionId());
+  const res = await resilientFetch(
+    `${base}/e2ee${path}`,
+    {
+      ...init,
+      credentials: 'include',
+      headers: buildAuthHeaders(init?.headers as Record<string, string> | undefined),
+    },
+    resilientOpts
+  );
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('text/html')) {
     throw new Error(
@@ -216,9 +234,6 @@ async function e2eeFetch<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401) {
-      setE2EESessionToken(null);
-    }
     const err: any = new Error(
       typeof json.detail === 'string'
         ? json.detail
@@ -226,6 +241,13 @@ async function e2eeFetch<T>(path: string, init?: RequestInit): Promise<T> {
     );
     err.status = res.status;
     err.detail = json.detail;
+    const isAuthEndpoint = path.startsWith('/auth/');
+    if (res.status === 401 && !isAuthEndpoint) {
+      setE2EESessionToken(null);
+      if (hadToken && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('zyphra:session-expired', { detail: { message: err.message } }));
+      }
+    }
     // 402 = membership / subscription expired: the app re-checks and sends the member to Payments.
     // A paid GROUP refusal (code 'group_payment_required' + group id) is handled by the caller, which
     // opens that group's payment window instead, so do not also navigate away (same as platformFetch).
@@ -243,14 +265,18 @@ export async function requestE2EEAuthChallenge(
   purpose: 'login' | 'link_wallet' | 'reset_lost_identity' = 'login',
   chainId = 1
 ): Promise<{ challenge_id: string; message: string; expires_at: string }> {
-  return e2eeFetch('/auth/challenge', {
-    method: 'POST',
-    body: JSON.stringify({
-      wallet_address: walletAddress,
-      purpose,
-      chain_id: chainId,
-    }),
-  });
+  return e2eeFetch(
+    '/auth/challenge',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        wallet_address: walletAddress,
+        purpose,
+        chain_id: chainId,
+      }),
+    },
+    { retry: true, budgetMs: 75000, attemptTimeoutMs: 35000 }
+  );
 }
 
 export async function verifyE2EEAuthChallenge(
@@ -272,14 +298,18 @@ export async function verifyE2EEAuthChallenge(
     session_token: string;
     user: E2EEAccountProfile;
     devices: PeerActiveDeviceDescriptor[];
-  }>('/auth/verify', {
-    method: 'POST',
-    body: JSON.stringify({
-      challenge_id: challengeId,
-      wallet_address: walletAddress,
-      signature,
-    }),
-  });
+  }>(
+    '/auth/verify',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        challenge_id: challengeId,
+        wallet_address: walletAddress,
+        signature,
+      }),
+    },
+    { retryOn503: true, budgetMs: 75000, attemptTimeoutMs: 35000 }
+  );
   setE2EESessionToken(res.session_token);
   if (res.session_id) {
     setE2EESessionId(res.session_id);
@@ -392,10 +422,14 @@ export async function registerE2EEDeviceBundle(payload: {
   device: PeerActiveDeviceDescriptor;
   available_counts: { one_time_prekeys: number; mls_key_packages: number };
 }> {
-  return e2eeFetch('/devices/register', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return e2eeFetch(
+    '/devices/register',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    { retryOn503: true }
+  );
 }
 
 export async function replenishE2EEPrekeys(
@@ -422,10 +456,14 @@ export async function replenishE2EEPrekeys(
     one_time_keys: payload.one_time_keys,
     mls_key_packages: payload.mls_key_packages,
   };
-  return e2eeFetch(`/devices/${encodeURIComponent(deviceId)}/prekeys`, {
-    method: 'POST',
-    body: JSON.stringify(body),
-  });
+  return e2eeFetch(
+    `/devices/${encodeURIComponent(deviceId)}/prekeys`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+    { retryOn503: true }
+  );
 }
 
 export async function revokeE2EEDevice(deviceId: string): Promise<{ success: boolean }> {
@@ -482,10 +520,14 @@ export async function submitOlmDmCiphertext(payload: {
   attachment_ids?: string[];
   event_kind?: 'message' | 'control';
 }): Promise<{ success: boolean; seq: number; conversation_id: string; timestamp: string; expires_at?: string | null }> {
-  return e2eeFetch('/dm/messages', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return e2eeFetch(
+    '/dm/messages',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    { retryOn503: true }
+  );
 }
 
 export async function fetchOlmDmCiphertexts(
@@ -676,10 +718,14 @@ export async function submitServerMlsGroupMessage(
     mention_user_ids?: string[];
   }
 ): Promise<{ success: boolean; message: any }> {
-  return e2eeFetch(`/groups/${encodeURIComponent(groupId)}/messages`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return e2eeFetch(
+    `/groups/${encodeURIComponent(groupId)}/messages`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    { retryOn503: true }
+  );
 }
 
 export async function fetchServerMlsGroupMessages(
