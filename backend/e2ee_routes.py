@@ -2229,10 +2229,14 @@ def send_group_mls_message(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "admins_only", "message": "Only admins can send messages in this group."},
         )
+    grp_for_mentions = e2ee_db.get_mls_group(group_id)
+    active_member_set = {
+        m["user_id"] for m in (grp_for_mentions.get("members") or []) if m.get("status") == "active"
+    } if grp_for_mentions else set()
     mentioned: List[str] = []
-    if is_message:
+    if is_message and payload.mention_user_ids:
         for mid in dict.fromkeys(payload.mention_user_ids):
-            if mid != user_id and e2ee_db.is_active_group_member(group_id, mid):
+            if mid != user_id and mid in active_member_set:
                 mentioned.append(mid)
     _decode_b64_any(payload.mls_ciphertext_b64, "mls_ciphertext_b64")
 

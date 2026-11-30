@@ -121,25 +121,47 @@ _LOCAL_DEV_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 
 SELF_URL = (os.getenv("KEEP_ALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 KEEP_ALIVE_INTERVAL = max(60, int(os.getenv("KEEP_ALIVE_INTERVAL_SECS", "900") or "900"))
+# Neon PostgreSQL auto-suspends after 5 minutes (300 s) of inactivity on Free/default plans;
+# ping every 4 minutes (240 s) to keep the compute warm ahead of the sleep boundary.
+NEON_KEEP_ALIVE_INTERVAL = max(30, int(os.getenv("NEON_KEEP_ALIVE_INTERVAL_SECS", "240") or "240"))
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_bool_env(name: str) -> Optional[bool]:
+    raw = os.getenv(name, "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return None
+
+
+def _is_render_or_prod() -> bool:
+    return bool(_parse_bool_env("RENDER")) or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+
+
 def _keep_alive_enabled() -> bool:
     """Enable periodic self-pings automatically on Render/production, or when explicitly toggled."""
-    explicit = os.getenv("KEEP_ALIVE_ENABLED", "").strip().lower()
-    if explicit in ("1", "true", "yes"):
-        return True
-    if explicit in ("0", "false", "no"):
-        return False
+    explicit = _parse_bool_env("KEEP_ALIVE_ENABLED")
+    if explicit is not None:
+        return explicit
     if os.getenv("KEEP_ALIVE_URL", "").strip():
         return True
-    return (
-        os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
-        or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
-    )
+    return _is_render_or_prod()
+
+
+def _neon_keep_alive_enabled() -> bool:
+    """Enable periodic Neon PostgreSQL pings automatically on Render/production, or when explicitly toggled."""
+    explicit = _parse_bool_env("NEON_KEEP_ALIVE_ENABLED")
+    if explicit is not None:
+        return explicit
+    global_flag = _parse_bool_env("KEEP_ALIVE_ENABLED")
+    if global_flag is not None:
+        return global_flag
+    return _is_render_or_prod()
 
 
 def _ping_self_once(ping_url: str, timeout: float = 15.0) -> bool:
@@ -160,6 +182,19 @@ def _ping_self_once(ping_url: str, timeout: float = 15.0) -> bool:
         return False
 
 
+def _ping_neon_once() -> bool:
+    """Run SELECT 1 against the Neon PostgreSQL pool to prevent auto-suspend."""
+    import logging
+
+    ok = chat_db.ping_pg_health()
+    if not ok:
+        purged = chat_db.purge_idle_connections()
+        logging.getLogger("app").warning(
+            "Neon keep-alive ping failed; purged %d idle connection(s)", purged
+        )
+    return ok
+
+
 def _keep_alive_loop(
     stop_event: threading.Event,
     ping_url: Optional[str] = None,
@@ -174,6 +209,16 @@ def _keep_alive_loop(
         _ping_self_once(target)
 
 
+def _neon_keep_alive_loop(
+    stop_event: threading.Event,
+    interval: Optional[float] = None,
+) -> None:
+    """Periodically ping Neon PostgreSQL until stop_event is set."""
+    wait_secs = float(NEON_KEEP_ALIVE_INTERVAL if interval is None else interval)
+    while not stop_event.wait(wait_secs):
+        _ping_neon_once()
+
+
 # =============================================================
 # FASTAPI APPLICATION & LIFESPAN
 # =============================================================
@@ -182,7 +227,7 @@ def _keep_alive_loop(
 async def lifespan(app: FastAPI):
     is_testing = _is_test_env()
     keep_alive_stop = threading.Event()
-    ka_thread: Optional[threading.Thread] = None
+    ka_threads: list[threading.Thread] = []
     # Let sync route handlers (threadpool) hand real-time events to this loop.
     from e2ee_routes import capture_main_loop
     capture_main_loop()
@@ -210,14 +255,30 @@ async def lifespan(app: FastAPI):
 
         if SELF_URL and _keep_alive_enabled():
             ping_target = f"{SELF_URL}/api/ping"
-            ka_thread = threading.Thread(
+            t_render = threading.Thread(
                 target=_keep_alive_loop,
                 args=(keep_alive_stop, ping_target),
                 name="render-keep-alive",
                 daemon=True,
             )
-            ka_thread.start()
-            print(f"[KEEP-ALIVE] Self-ping active -> {ping_target} every {KEEP_ALIVE_INTERVAL}s")
+            t_render.start()
+            ka_threads.append(t_render)
+            print(f"[KEEP-ALIVE] Render self-ping active -> {ping_target} every {KEEP_ALIVE_INTERVAL}s")
+
+        if (
+            chat_db._pg_pool is not None
+            and not chat_db._use_sqlite_fallback
+            and _neon_keep_alive_enabled()
+        ):
+            t_neon = threading.Thread(
+                target=_neon_keep_alive_loop,
+                args=(keep_alive_stop,),
+                name="neon-keep-alive",
+                daemon=True,
+            )
+            t_neon.start()
+            ka_threads.append(t_neon)
+            print(f"[KEEP-ALIVE] Neon PostgreSQL ping active every {NEON_KEEP_ALIVE_INTERVAL}s")
 
         rpc_status = eth_rpc.get_cached_rpc_health_status(block_if_empty=True)  # one probe, seeds the cache
         print(
@@ -234,8 +295,8 @@ async def lifespan(app: FastAPI):
 
     yield
     keep_alive_stop.set()
-    if ka_thread is not None:
-        ka_thread.join(timeout=1.0)
+    for t in ka_threads:
+        t.join(timeout=1.0)
     if not is_testing:
         print("[STOP] Zyphra Chat Platform shutting down")
 

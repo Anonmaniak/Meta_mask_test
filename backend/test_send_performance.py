@@ -171,6 +171,81 @@ class SendPerformanceTests(unittest.TestCase):
         self.assertEqual(_post(self.client, tok1, "shared sentence").status_code, 200)
         self.assertEqual(_post(self.client, tok2, "shared sentence").status_code, 200)
 
+    def test_repeat_group_send_and_room_feed_skip_redundant_selects(self):
+        import base64
+        import chat_features_db
+        from test_e2ee_security import generate_signed_test_device
+
+        user, token = _session_for("0x" + "39" * 20)
+        uid = user["user_id"]
+        dev_id = "dev_perf_" + os.urandom(4).hex()
+        hdrs = {"Authorization": f"Bearer {token}"}
+        bundle, _ = generate_signed_test_device(uid, dev_id)
+        reg = self.client.post("/api/e2ee/devices/register", json=bundle, headers=hdrs)
+        self.assertEqual(reg.status_code, 200, reg.text)
+
+        grp = e2ee_db.create_mls_group(
+            mls_group_id_b64=base64.b64encode(b"g" * 16).decode(),
+            name="Perf Group",
+            creator_user_id=uid,
+            creator_device_id=dev_id,
+            ciphersuite="MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
+        )
+        gid = grp["group_id"]
+        ct_b64 = base64.b64encode(b"opaque_mls_ciphertext").decode()
+
+        warm = self.client.post(
+            f"/api/e2ee/groups/{gid}/messages",
+            json={
+                "message_id": "gmsg_warm_" + os.urandom(4).hex(),
+                "epoch": 0,
+                "sender_device_id": dev_id,
+                "mls_ciphertext_b64": ct_b64,
+            },
+            headers=hdrs,
+        )
+        self.assertEqual(warm.status_code, 200, warm.text)
+
+        stmts = []
+        chat_db._sqlite_conn.set_trace_callback(lambda s: stmts.append(s))
+        try:
+            hot = self.client.post(
+                f"/api/e2ee/groups/{gid}/messages",
+                json={
+                    "message_id": "gmsg_hot_" + os.urandom(4).hex(),
+                    "epoch": 0,
+                    "sender_device_id": dev_id,
+                    "mls_ciphertext_b64": ct_b64,
+                },
+                headers=hdrs,
+            )
+        finally:
+            chat_db._sqlite_conn.set_trace_callback(None)
+        self.assertEqual(hot.status_code, 200, hot.text)
+        reads = [s for s in stmts if s.lstrip().upper().startswith("SELECT")]
+        self.assertEqual(reads, [], f"Expected zero SELECTs on warm group send, got: {reads}")
+
+        # Setting admins-only or disappearing timer must invalidate immediately.
+        chat_features_db.set_disappearing_ttl(chat_features_db.group_scope_key(gid), 86400, uid)
+        self.assertEqual(chat_features_db.get_disappearing_ttl(chat_features_db.group_scope_key(gid)), 86400)
+        chat_features_db.set_admins_only(gid, True, uid)
+        self.assertTrue(chat_features_db.is_admins_only(gid))
+
+        # Warm public feed should cache pins and blocked user list across repeat reads.
+        self.assertEqual(self.client.get("/api/platform/public-chat/messages", headers=hdrs).status_code, 200)
+        feed_stmts = []
+        chat_db._sqlite_conn.set_trace_callback(lambda s: feed_stmts.append(s))
+        try:
+            res_feed = self.client.get("/api/platform/public-chat/messages", headers=hdrs)
+        finally:
+            chat_db._sqlite_conn.set_trace_callback(None)
+        self.assertEqual(res_feed.status_code, 200, res_feed.text)
+        feed_reads = [s for s in feed_stmts if s.lstrip().upper().startswith("SELECT")]
+        self.assertFalse(
+            any("chat_message_pins" in s or "user_blocks" in s for s in feed_reads),
+            f"pins/blocks were re-read from DB on repeat feed fetch: {feed_reads}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

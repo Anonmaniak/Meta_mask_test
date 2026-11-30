@@ -1188,7 +1188,7 @@ def admin_list_access_grants(
     return out
 
 
-@auth_cache.invalidates_auth_cache(namespaces=("paid", "user"))
+@auth_cache.invalidates_auth_cache(namespaces=("paid", "paid_group", "user", "ext_user"))
 def grant_access(
     user_id: str,
     scope_type: str,
@@ -1250,7 +1250,7 @@ def grant_access(
     return grant
 
 
-@auth_cache.invalidates_auth_cache(namespaces=("paid", "user"))
+@auth_cache.invalidates_auth_cache(namespaces=("paid", "paid_group", "user", "ext_user"))
 def revoke_access(user_id: str, scope_type: str, scope_id: Optional[str], actor_user_id: str) -> bool:
     """Switches a grant off. False when there was nothing switched on to revoke."""
     uid = (user_id or "").strip()
@@ -1416,19 +1416,26 @@ def _has_user_paid_platform_entry_uncached(user_id: str) -> bool:
 
 def has_user_paid_group_entry(user_id: str, group_id: str) -> bool:
     """True while the member's subscription to this group is active, an admin gave them free access,
-    or they are a platform/group admin."""
-    _ready()
+    or they are a platform/group admin. Positive results are cached briefly (30 s, cleared on
+    group payments, grants, role changes, and policy updates); negative results are never cached."""
     clean_uid = (user_id or "").strip()
     clean_gid = (group_id or "").strip()
     if not clean_uid or not clean_gid:
         return False
-    if get_admin_role(clean_uid) in ("superadmin", "moderator"):
+    cache_key = f"{clean_uid}|{clean_gid}"
+    if auth_cache.get("paid_group", cache_key) is True:
         return True
-    if is_group_admin(clean_gid, clean_uid):
-        return True
-    if has_active_subscription(clean_uid, "group", clean_gid):
-        return True
-    return has_active_access_grant(clean_uid, "group", clean_gid)  # free access from an admin
+    gen = auth_cache.generation()
+    _ready()
+    result = (
+        get_admin_role(clean_uid) in ("superadmin", "moderator")
+        or is_group_admin(clean_gid, clean_uid)
+        or has_active_subscription(clean_uid, "group", clean_gid)
+        or has_active_access_grant(clean_uid, "group", clean_gid)
+    )
+    if result:
+        auth_cache.put("paid_group", cache_key, True, gen)
+    return result
 
 
 @auth_cache.invalidates_auth_cache(namespaces=('settings', 'user', 'paid'))
@@ -1732,6 +1739,7 @@ def _membership_is_free() -> bool:
         return False
 
 
+@auth_cache.read_cached("ext_user")
 def get_extended_user_fields(user_id: str) -> Dict[str, Any]:
     _ready()
     cols = """
@@ -3493,7 +3501,7 @@ def search_users_directory(query: str, limit: int = 25, exclude_user_id: Optiona
     return results
 
 
-@auth_cache.invalidates_auth_cache(namespaces=('blocked',))
+@auth_cache.invalidates_auth_cache(namespaces=('blocked', 'blocked_list'))
 def block_user(blocker_user_id: str, blocked_user_id: str, reason: str = "") -> None:
     _ready()
     if blocker_user_id == blocked_user_id:
@@ -3528,7 +3536,7 @@ def block_user(blocker_user_id: str, blocked_user_id: str, reason: str = "") -> 
             chat_db._sqlite_conn.commit()
 
 
-@auth_cache.invalidates_auth_cache(namespaces=('blocked',))
+@auth_cache.invalidates_auth_cache(namespaces=('blocked', 'blocked_list'))
 def unblock_user(blocker_user_id: str, blocked_user_id: str) -> None:
     _ready()
     if _is_pg():
@@ -3552,6 +3560,7 @@ def unblock_user(blocker_user_id: str, blocked_user_id: str) -> None:
             chat_db._sqlite_conn.commit()
 
 
+@auth_cache.read_cached("blocked_list")
 def list_blocked_user_ids(blocker_user_id: str) -> List[str]:
     _ready()
     if _is_pg():
@@ -3957,7 +3966,7 @@ def get_group_access_policies_batch(group_ids: List[str]) -> Dict[str, Dict[str,
     return {gid: _policy_from_row(gid, rows.get(gid)) for gid in ids}
 
 
-@auth_cache.invalidates_auth_cache(namespaces=('group', 'group_policy', 'user_groups'))
+@auth_cache.invalidates_auth_cache(namespaces=('group', 'group_policy', 'user_groups', 'paid_group'))
 def upsert_group_access_policy(
     group_id: str,
     description: str,
@@ -4815,7 +4824,7 @@ def is_group_admin(group_id: str, user_id: str) -> bool:
     return False
 
 
-@auth_cache.invalidates_auth_cache(namespaces=('group', 'user_groups'))
+@auth_cache.invalidates_auth_cache(namespaces=('group', 'user_groups', 'paid_group'))
 def update_group_member_role(group_id: str, target_user_id: str, new_role: str, actor_user_id: str) -> None:
     _ready()
     if new_role not in ("admin", "member"):

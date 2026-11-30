@@ -30,7 +30,9 @@ This document details all environment variables used by the **Zyphra.in** Chat P
 | `BALANCE_REFRESH_SECS` | Optional | `600` | Age threshold (seconds) before a failed minimum-ETH group policy check triggers an on-demand RPC balance refresh (`60 s` per-user cooldown; never runs at login or per message send). |
 | `RENDER_EXTERNAL_URL` | Optional | `""` | Base URL (injected automatically on Render) for periodic self `/api/ping` keep-alive pings on Render. |
 | `KEEP_ALIVE_INTERVAL_SECS` | Optional | `900` | Interval in seconds between Render self-pings (default `900` = 15 minutes; minimum `60`). |
-| `KEEP_ALIVE_ENABLED` | Optional | Auto on `RENDER` | Explicitly enable (`1`) or disable (`0`) the self-ping background loop. |
+| `KEEP_ALIVE_ENABLED` | Optional | Auto on `RENDER` | Explicitly enable (`1`) or disable (`0`) the self-ping background loops. |
+| `NEON_KEEP_ALIVE_INTERVAL_SECS` | Optional | `240` | Interval in seconds between Neon PostgreSQL `SELECT 1` keep-alive pings (default `240` = 4 minutes, safely under Neon's 5-minute auto-suspend timeout; minimum `30`). |
+| `NEON_KEEP_ALIVE_ENABLED` | Optional | Auto on `RENDER` | Explicitly enable (`1`) or disable (`0`) the Neon PostgreSQL keep-alive loop. |
 | `CHAT_KEY_CHALLENGE_TTL_SECONDS` | Optional | `300` | Challenge expiration window (seconds) for legacy public-room key challenges. |
 | `ADMIN_WALLET_ADDRESSES` | Optional | `""` | Comma-separated `0x...` wallet addresses automatically granted `superadmin` RBAC on SIWE login. |
 | `ADMIN_TOKEN` | Optional | `""` | Break-glass administrative secret (`X-Admin-Token`); ignored unless at least 24 characters. |

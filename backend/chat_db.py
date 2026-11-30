@@ -55,7 +55,7 @@ _DB_POOL_MIN = int(os.getenv("DB_POOL_MIN", "3"))
 import capacity as _capacity  # noqa: E402  (sizes the pool to the plan this server runs on)
 
 _DB_POOL_MAX = int(os.getenv("DB_POOL_MAX") or _capacity.default_pool_max())
-_DB_VALIDATE_AFTER_SECS = float(os.getenv("DB_POOL_VALIDATE_AFTER_SECS", "5"))
+_DB_VALIDATE_AFTER_SECS = float(os.getenv("DB_POOL_VALIDATE_AFTER_SECS", "25"))
 _DB_CONNECT_RETRIES = int(os.getenv("DB_CONNECT_RETRIES", "4"))
 # How long a request waits for a free database connection when all are busy, before giving up (503).
 _DB_POOL_WAIT_SECS = float(os.getenv("DB_POOL_WAIT_SECS", "15"))

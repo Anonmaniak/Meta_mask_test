@@ -14,10 +14,14 @@ Scope keys: 'dm:<conversation_id>' (shared by both people), 'group:<group_id>', 
 Preference keys are from the member's point of view: 'dm:<peer_user_id>', 'group:<group_id>', 'room'.
 """
 
+import os
 import re
+import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+import auth_cache
 import chat_db
 import e2ee_db
 
@@ -209,11 +213,13 @@ def _pins_from_rows(rows) -> List[Dict[str, Any]]:
 _LIST_PINS_SQL = "SELECT message_id, pinned_by, pinned_at FROM chat_message_pins WHERE scope_key = {p}"
 
 
+@auth_cache.read_cached("pins")
 def list_pins(scope_key: str) -> List[Dict[str, Any]]:
     rows, _ = _run(_LIST_PINS_SQL, (scope_key,), fetch="all")
     return _pins_from_rows(rows)
 
 
+@auth_cache.invalidates_auth_cache(namespaces=("pins",))
 def set_pin(scope_key: str, message_id: str, user_id: str, pinned: bool) -> Dict[str, Any]:
     """Pins or unpins a message. Pinning a 4th replaces the oldest pin (returned as `replaced`).
 
@@ -248,17 +254,20 @@ def set_pin(scope_key: str, message_id: str, user_id: str, pinned: bool) -> Dict
     return _in_transaction(work, lock_key="pins:" + scope_key)
 
 
+@auth_cache.invalidates_auth_cache(namespaces=("pins",))
 def unpin_everywhere(message_id: str) -> None:
     """A deleted message cannot stay pinned."""
     _run("DELETE FROM chat_message_pins WHERE message_id = {p}", (message_id,))
 
 
 # ----------------------------------------------------------------------------- disappearing messages
+@auth_cache.read_cached("disappearing_ttl")
 def get_disappearing_ttl(scope_key: str) -> int:
     row, _ = _run("SELECT ttl_seconds FROM chat_disappearing WHERE scope_key = {p}", (scope_key,), fetch="one")
     return int(row[0]) if row else 0
 
 
+@auth_cache.invalidates_auth_cache(namespaces=("disappearing_ttl",))
 def set_disappearing_ttl(scope_key: str, ttl_seconds: int, user_id: str) -> int:
     ttl = int(ttl_seconds)
     if ttl not in DISAPPEARING_CHOICES:
@@ -279,11 +288,13 @@ def expires_at_for(scope_key: str) -> Optional[str]:
 
 
 # ----------------------------------------------------------------------------- announcement-only groups
+@auth_cache.read_cached("group_admins_only")
 def is_admins_only(group_id: str) -> bool:
     row, _ = _run("SELECT admins_only_posting FROM chat_group_settings WHERE group_id = {p}", (group_id,), fetch="one")
     return bool(row and row[0])
 
 
+@auth_cache.invalidates_auth_cache(namespaces=("group_admins_only",))
 def set_admins_only(group_id: str, value: bool, user_id: str) -> bool:
     _run(
         """INSERT INTO chat_group_settings (group_id, admins_only_posting, updated_by, updated_at) VALUES ({p}, {p}, {p}, {p})
@@ -294,6 +305,7 @@ def set_admins_only(group_id: str, value: bool, user_id: str) -> bool:
     return bool(value)
 
 
+@auth_cache.invalidates_auth_cache(namespaces=("pins", "disappearing_ttl", "group_admins_only"))
 def delete_group_features(group_id: str) -> None:
     """Called when a group is deleted."""
     key = group_scope_key(group_id)
@@ -491,18 +503,38 @@ def delete_public_reactions(message_id: str) -> None:
 
 # ----------------------------------------------------------------------------- housekeeping
 _last_purge = 0.0
+_purge_lock = threading.Lock()
+_purge_running = False
 
 
 def purge_expired_if_due(min_interval_sec: float = 60.0) -> Optional[Dict[str, int]]:
-    """Removes disappeared messages at most once a minute per server process (called from read paths)."""
+    """Removes disappeared messages at most once a minute per server process.
+
+    Runs asynchronously in production so message reads never stall waiting on DELETEs."""
     import time
 
-    global _last_purge
+    global _last_purge, _purge_running
     now = time.monotonic()
-    if now - _last_purge < min_interval_sec:
-        return None
-    _last_purge = now
-    try:
-        return e2ee_db.purge_expired_messages()
-    except Exception:  # never break a read because housekeeping failed
-        return None
+    with _purge_lock:
+        if now - _last_purge < min_interval_sec or _purge_running:
+            return None
+        _last_purge = now
+        if os.getenv("TESTING") == "1" or "unittest" in sys.modules or "pytest" in sys.modules:
+            try:
+                return e2ee_db.purge_expired_messages()
+            except Exception:
+                return None
+        _purge_running = True
+
+    def _run_purge() -> None:
+        global _purge_running
+        try:
+            e2ee_db.purge_expired_messages()
+        except Exception:
+            pass
+        finally:
+            with _purge_lock:
+                _purge_running = False
+
+    threading.Thread(target=_run_purge, name="expired-msg-purge", daemon=True).start()
+    return None

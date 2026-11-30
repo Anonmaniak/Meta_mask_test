@@ -80,6 +80,47 @@ class TestProductionHardening(unittest.TestCase):
             ],
         )
 
+    def test_neon_keepalive_under_sleep_timeout(self):
+        import threading
+        import app as app_mod
+
+        # Neon free/default compute auto-suspends after 300s (5 min); keep-alive must be strictly below 300s.
+        self.assertEqual(app_mod.NEON_KEEP_ALIVE_INTERVAL, 240)
+        self.assertLess(app_mod.NEON_KEEP_ALIVE_INTERVAL, 300)
+
+        with patch.dict(os.environ, {"RENDER": "true"}, clear=True):
+            self.assertTrue(app_mod._neon_keep_alive_enabled())
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(app_mod._neon_keep_alive_enabled())
+        with patch.dict(os.environ, {"NEON_KEEP_ALIVE_ENABLED": "1"}, clear=True):
+            self.assertTrue(app_mod._neon_keep_alive_enabled())
+        with patch.dict(os.environ, {"RENDER": "true", "NEON_KEEP_ALIVE_ENABLED": "0"}, clear=True):
+            self.assertFalse(app_mod._neon_keep_alive_enabled())
+
+        with patch("chat_db.ping_pg_health", return_value=True), \
+             patch("chat_db.purge_idle_connections") as purge_ok:
+            self.assertTrue(app_mod._ping_neon_once())
+            purge_ok.assert_not_called()
+
+        with patch("chat_db.ping_pg_health", return_value=False), \
+             patch("chat_db.purge_idle_connections", return_value=2) as purge_fail:
+            self.assertFalse(app_mod._ping_neon_once())
+            purge_fail.assert_called_once()
+
+        stop_ev = threading.Event()
+        ticks = []
+
+        def fake_neon_ping() -> bool:
+            ticks.append("ping")
+            if len(ticks) >= 2:
+                stop_ev.set()
+            return True
+
+        with patch("app._ping_neon_once", side_effect=fake_neon_ping):
+            app_mod._neon_keep_alive_loop(stop_ev, interval=0.005)
+
+        self.assertEqual(ticks, ["ping", "ping"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3486,7 +3486,12 @@ def insert_group_ciphertext(
     grp = get_mls_group(group_id)
     if not grp:
         raise ValueError("Group not found")
-    if not is_active_group_member(group_id, sender_user_id, sender_device_id):
+    if not any(
+        m.get("user_id") == sender_user_id
+        and m.get("device_id") == sender_device_id
+        and m.get("status") == "active"
+        for m in (grp.get("members") or [])
+    ):
         raise PermissionError("Sender device is not an active member of this encrypted group")
     if int(grp["current_epoch"]) != int(epoch):
         raise EpochConflictError(current_epoch=int(grp["current_epoch"]), expected_epoch=int(epoch))

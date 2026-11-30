@@ -2,7 +2,7 @@ services:
   - type: web
     name: zyphra-chat-api
     env: python
-    region: oregon
+    region: singapore
     buildCommand: pip install -r requirements.txt && python run_migrations.py
     startCommand: uvicorn app:app --host 0.0.0.0 --port 10000 --no-access-log
     plan: free
@@ -11,6 +11,8 @@ services:
         value: "10000"
       - key: KEEP_ALIVE_INTERVAL_SECS
         value: "900"
+      - key: NEON_KEEP_ALIVE_INTERVAL_SECS
+        value: "240"
       - key: PYTHON_VERSION
         value: "3.11.0"
       - key: APP_DOMAIN

@@ -519,6 +519,15 @@ export const Chat: React.FC<ChatProps> = ({
   const syncCacheRef = useRef<Record<string, ConversationSyncEntry>>({});
   const convStateCacheRef = useRef<Record<string, ConversationState>>({});
   const peerSecCacheRef = useRef<Record<string, PeerSecuritySnapshot>>({});
+  const peerDevicesCacheRef = useRef<
+    Record<string, { res: Awaited<ReturnType<typeof fetchPeerActiveDevices>>; at: number }>
+  >({});
+  const ownAccountCacheRef = useRef<{
+    res: Awaited<ReturnType<typeof fetchMyE2EEAccount>>;
+    at: number;
+  } | null>(null);
+  const dmReadReceiptDirtyRef = useRef<Record<string, boolean>>({});
+  const recentlySentIdsRef = useRef<Set<string>>(new Set());
   const forceSecurityRefreshRef = useRef(false);
   // Per-conversation FIFO queues so Olm/MLS ratchet state is strictly sequential per chat without blocking other chats.
   const sendQueueRef = useRef(new ScopedSendQueue());
@@ -636,6 +645,10 @@ export const Chat: React.FC<ChatProps> = ({
       convStateCacheRef.current = {};
       resolvedPeerCacheRef.current = {};
       peerSecCacheRef.current = {};
+      peerDevicesCacheRef.current = {};
+      ownAccountCacheRef.current = null;
+      dmReadReceiptDirtyRef.current = {};
+      recentlySentIdsRef.current.clear();
       scopeSyncChainRef.current = {};
       scopeSyncPendingRef.current = {};
       sendQueueRef.current.clear();
@@ -666,6 +679,10 @@ export const Chat: React.FC<ChatProps> = ({
       convStateCacheRef.current = {};
       resolvedPeerCacheRef.current = {};
       peerSecCacheRef.current = {};
+      peerDevicesCacheRef.current = {};
+      ownAccountCacheRef.current = null;
+      dmReadReceiptDirtyRef.current = {};
+      recentlySentIdsRef.current.clear();
       scopeSyncChainRef.current = {};
       scopeSyncPendingRef.current = {};
       sendQueueRef.current.clear();
@@ -1184,13 +1201,20 @@ export const Chat: React.FC<ChatProps> = ({
               dmEntry.lastReceiptSeq = maxSeq;
               sendDmReadReceipt(targetPeerId, maxSeq).catch(() => { });
             }
-            fetchDmReadReceipts(targetPeerId)
-              .then((r) => {
-                if (!isStillCurrent()) return;
-                const peerRec = r.receipts?.[targetPeerId];
-                setPeerLastReadSeq(peerRec ? peerRec.last_read_seq : 0);
-              })
-              .catch(() => { });
+            if (
+              dmEntry.lastSeq === 0 ||
+              newDmMessages.length > 0 ||
+              dmReadReceiptDirtyRef.current[targetPeerId]
+            ) {
+              delete dmReadReceiptDirtyRef.current[targetPeerId];
+              fetchDmReadReceipts(targetPeerId)
+                .then((r) => {
+                  if (!isStillCurrent()) return;
+                  const peerRec = r.receipts?.[targetPeerId];
+                  setPeerLastReadSeq(peerRec ? peerRec.last_read_seq : 0);
+                })
+                .catch(() => { });
+            }
           }
           return;
         }
@@ -1402,7 +1426,11 @@ export const Chat: React.FC<ChatProps> = ({
         evt.type === 'group_deleted' ||
         evt.type === 'identity_event'
       ) {
-        if (evt.type === 'identity_event') forceSecurityRefreshRef.current = true;
+        if (evt.type === 'identity_event') {
+          forceSecurityRefreshRef.current = true;
+          peerDevicesCacheRef.current = {};
+          ownAccountCacheRef.current = null;
+        }
         if (evt.type === 'group_deleted' && (evt as any).group_id && myProfileUserId) {
           // The group no longer exists: drop its keys from this device. The list refresh below removes it from view.
           void clearLocalMlsGroupState(myProfileUserId, String((evt as any).group_id)).catch(() => { });
@@ -1417,7 +1445,46 @@ export const Chat: React.FC<ChatProps> = ({
             by: (evt as any).invited_by_username ? String((evt as any).invited_by_username) : null,
           });
         }
-        void loadActiveChannelMessages();
+
+        const currentScope = activeScopeRef.current;
+        const evAny = evt as any;
+        const isEchoFromThisTab =
+          (evt.type === 'dm_ciphertext' || evt.type === 'group_ciphertext') &&
+          evAny.message_id &&
+          recentlySentIdsRef.current.has(String(evAny.message_id));
+
+        let affectsActiveScope = false;
+        if (currentScope?.startsWith('dm|')) {
+          const openPeer = currentScope.slice(3);
+          if (evt.type === 'dm_ciphertext') {
+            affectsActiveScope =
+              evAny.sender_user_id === openPeer || evAny.recipient_user_id === openPeer;
+          } else if (evt.type === 'dm_read_receipt') {
+            const reader = evAny.reader_user_id || evAny.user_id;
+            if (!reader || reader === openPeer) {
+              dmReadReceiptDirtyRef.current[openPeer] = true;
+              affectsActiveScope = true;
+            }
+          } else if (evt.type === 'identity_event') {
+            affectsActiveScope = !evAny.user_id || evAny.user_id === openPeer;
+          }
+        } else if (currentScope?.startsWith('groups|')) {
+          const openGroup = currentScope.slice(7);
+          if (
+            evt.type === 'group_ciphertext' ||
+            evt.type === 'group_commit' ||
+            evt.type === 'group_member_left' ||
+            evt.type === 'group_deleted'
+          ) {
+            affectsActiveScope = !evAny.group_id || evAny.group_id === openGroup;
+          } else if (evt.type === 'identity_event') {
+            affectsActiveScope = true;
+          }
+        }
+
+        if (affectsActiveScope && !isEchoFromThisTab) {
+          void loadActiveChannelMessages();
+        }
         const needsSidebarRefresh =
           evt.type !== 'dm_read_receipt' &&
           evt.type !== 'group_ciphertext' &&
@@ -2302,16 +2369,33 @@ export const Chat: React.FC<ChatProps> = ({
         };
 
         if (channelType === 'dm') {
-          const [peerDevs, ownAccount] = await Promise.all([
-            fetchPeerActiveDevices(targetId),
-            fetchMyE2EEAccount(),
-          ]);
+          const nowMs = Date.now();
+          const DEVICE_CACHE_TTL_MS = 20000;
+          const cachedPeerDevs = peerDevicesCacheRef.current[targetId];
+          const cachedOwnAcct = ownAccountCacheRef.current;
+          const peerDevsPromise =
+            cachedPeerDevs && nowMs - cachedPeerDevs.at < DEVICE_CACHE_TTL_MS
+              ? Promise.resolve(cachedPeerDevs.res)
+              : fetchPeerActiveDevices(targetId).then((res) => {
+                  peerDevicesCacheRef.current[targetId] = { res, at: Date.now() };
+                  return res;
+                });
+          const ownAcctPromise =
+            cachedOwnAcct && nowMs - cachedOwnAcct.at < DEVICE_CACHE_TTL_MS
+              ? Promise.resolve(cachedOwnAcct.res)
+              : fetchMyE2EEAccount().then((res) => {
+                  ownAccountCacheRef.current = { res, at: Date.now() };
+                  return res;
+                });
+
+          const [peerDevs, ownAccount] = await Promise.all([peerDevsPromise, ownAcctPromise]);
           const targetDevices = [
             ...peerDevs.devices,
             ...ownAccount.devices.filter((d) => d.status === 'active'),
           ];
 
           if (!targetDevices || targetDevices.length === 0) {
+            delete peerDevicesCacheRef.current[targetId];
             throw new Error('This member has not signed in to chats yet, so the message was not sent.');
           }
 
@@ -2324,6 +2408,8 @@ export const Chat: React.FC<ChatProps> = ({
 
           // Save our own readable copy first so the sender's view never races the server round trip.
           await saveVaultDecryptedMessage(myUserId, msgId, plainEnvelope);
+          if (recentlySentIdsRef.current.size > 200) recentlySentIdsRef.current.clear();
+          recentlySentIdsRef.current.add(msgId);
           await submitOlmDmCiphertext({
             message_id: msgId,
             recipient_user_id: targetId,
@@ -2333,6 +2419,7 @@ export const Chat: React.FC<ChatProps> = ({
             attachment_ids: attachmentIds,
           });
         } else {
+          recentlySentIdsRef.current.add(msgId);
           await sendEncryptedGroupWithEpochRetry(
             myUserId,
             devId,
@@ -2352,6 +2439,11 @@ export const Chat: React.FC<ChatProps> = ({
           void loadActiveChannelMessages();
         }
       } catch (err: any) {
+        recentlySentIdsRef.current.delete(msgId);
+        if (channelType === 'dm') {
+          delete peerDevicesCacheRef.current[targetId];
+          ownAccountCacheRef.current = null;
+        }
         console.warn('Encrypted transmission rejected or failed:', err);
         // Paid group whose subscription ended: open its payment window; the message stays with Retry.
         const paymentNeeded = isGroupPaymentRequired(err);
