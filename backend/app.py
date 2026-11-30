@@ -19,7 +19,7 @@ import threading
 import subprocess
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 from contextlib import asynccontextmanager
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -119,24 +119,59 @@ _ALLOWED_ORIGINS = (
 # Allow local dev/preview servers regardless of which ephemeral port Vite selects (e.g. 5174, 5175).
 _LOCAL_DEV_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 
-SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-KEEP_ALIVE_INTERVAL = 600
+SELF_URL = (os.getenv("KEEP_ALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+KEEP_ALIVE_INTERVAL = max(60, int(os.getenv("KEEP_ALIVE_INTERVAL_SECS", "900") or "900"))
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _keep_alive_loop() -> None:
-    if not SELF_URL:
+def _keep_alive_enabled() -> bool:
+    """Enable periodic self-pings automatically on Render/production, or when explicitly toggled."""
+    explicit = os.getenv("KEEP_ALIVE_ENABLED", "").strip().lower()
+    if explicit in ("1", "true", "yes"):
+        return True
+    if explicit in ("0", "false", "no"):
+        return False
+    if os.getenv("KEEP_ALIVE_URL", "").strip():
+        return True
+    return (
+        os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+        or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+    )
+
+
+def _ping_self_once(ping_url: str, timeout: float = 15.0) -> bool:
+    """Send one lightweight GET request to keep the Render instance awake."""
+    import logging
+
+    req = urllib.request.Request(
+        ping_url,
+        method="GET",
+        headers={"User-Agent": "zyphra-render-keepalive/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+            return 200 <= getattr(resp, "status", 200) < 400
+    except Exception as exc:
+        logging.getLogger("app").warning("Keep-alive ping to %s failed: %s", ping_url, exc)
+        return False
+
+
+def _keep_alive_loop(
+    stop_event: threading.Event,
+    ping_url: Optional[str] = None,
+    interval: Optional[float] = None,
+) -> None:
+    """Periodically ping this service's external URL until stop_event is set."""
+    target = (ping_url or (f"{SELF_URL}/api/ping" if SELF_URL else "")).strip()
+    if not target:
         return
-    ping_url = SELF_URL + "/api/health"
-    while True:
-        time.sleep(KEEP_ALIVE_INTERVAL)
-        try:
-            urllib.request.urlopen(ping_url, timeout=10)
-        except Exception:
-            pass
+    wait_secs = float(KEEP_ALIVE_INTERVAL if interval is None else interval)
+    while not stop_event.wait(wait_secs):
+        _ping_self_once(target)
 
 
 # =============================================================
@@ -146,6 +181,8 @@ def _keep_alive_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     is_testing = _is_test_env()
+    keep_alive_stop = threading.Event()
+    ka_thread: Optional[threading.Thread] = None
     # Let sync route handlers (threadpool) hand real-time events to this loop.
     from e2ee_routes import capture_main_loop
     capture_main_loop()
@@ -171,9 +208,16 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # never block startup on the self-check
             print(f"[WARN] Security self-check could not run: {exc}")
 
-        if SELF_URL:
-            ka_thread = threading.Thread(target=_keep_alive_loop, daemon=True)
+        if SELF_URL and _keep_alive_enabled():
+            ping_target = f"{SELF_URL}/api/ping"
+            ka_thread = threading.Thread(
+                target=_keep_alive_loop,
+                args=(keep_alive_stop, ping_target),
+                name="render-keep-alive",
+                daemon=True,
+            )
             ka_thread.start()
+            print(f"[KEEP-ALIVE] Self-ping active -> {ping_target} every {KEEP_ALIVE_INTERVAL}s")
 
         rpc_status = eth_rpc.get_cached_rpc_health_status(block_if_empty=True)  # one probe, seeds the cache
         print(
@@ -189,6 +233,9 @@ async def lifespan(app: FastAPI):
             pass
 
     yield
+    keep_alive_stop.set()
+    if ka_thread is not None:
+        ka_thread.join(timeout=1.0)
     if not is_testing:
         print("[STOP] Zyphra Chat Platform shutting down")
 
@@ -444,6 +491,18 @@ def _realtime_health() -> dict:
         }
     except Exception as exc:  # health must never fail because of a reporting problem
         return {"error": str(exc)[:120]}
+
+
+@app.get("/api/ping")
+@app.get("/ping")
+def ping_check():
+    """Ultra-lightweight liveness endpoint for periodic Render self-pings (no DB/RPC calls)."""
+    return {
+        "status": "ok",
+        "pong": True,
+        "service": "zyphra-chat-platform",
+        "timestamp": _now_iso(),
+    }
 
 
 @app.get("/api/health")

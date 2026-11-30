@@ -37,6 +37,49 @@ class TestProductionHardening(unittest.TestCase):
             os.environ["RENDER"] = "true"
             self.assertFalse(any("ENABLE_API_DOCS" in w for w in startup_checks.collect_warnings()))
 
+    def test_ping_endpoint_and_15m_render_keepalive(self):
+        import threading
+        import app as app_mod
+
+        for path in ("/api/ping", "/ping"):
+            res = self.client.get(path)
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertEqual(body["status"], "ok")
+            self.assertTrue(body["pong"])
+            self.assertEqual(body["service"], "zyphra-chat-platform")
+
+        self.assertEqual(app_mod.KEEP_ALIVE_INTERVAL, 900)
+
+        with patch.dict(os.environ, {"RENDER": "true"}, clear=True):
+            self.assertTrue(app_mod._keep_alive_enabled())
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(app_mod._keep_alive_enabled())
+        with patch.dict(os.environ, {"KEEP_ALIVE_ENABLED": "1"}, clear=True):
+            self.assertTrue(app_mod._keep_alive_enabled())
+        with patch.dict(os.environ, {"RENDER": "true", "KEEP_ALIVE_ENABLED": "0"}, clear=True):
+            self.assertFalse(app_mod._keep_alive_enabled())
+
+        stop_ev = threading.Event()
+        pinged = []
+
+        def fake_ping(url: str, timeout: float = 15.0) -> bool:
+            pinged.append(url)
+            if len(pinged) >= 2:
+                stop_ev.set()
+            return True
+
+        with patch("app._ping_self_once", side_effect=fake_ping):
+            app_mod._keep_alive_loop(stop_ev, ping_url="https://example.onrender.com/api/ping", interval=0.005)
+
+        self.assertEqual(
+            pinged,
+            [
+                "https://example.onrender.com/api/ping",
+                "https://example.onrender.com/api/ping",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

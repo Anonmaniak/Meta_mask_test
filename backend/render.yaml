@@ -9,6 +9,8 @@ services:
     envVars:
       - key: PORT
         value: "10000"
+      - key: KEEP_ALIVE_INTERVAL_SECS
+        value: "900"
       - key: PYTHON_VERSION
         value: "3.11.0"
       - key: APP_DOMAIN

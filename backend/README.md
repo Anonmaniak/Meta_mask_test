@@ -42,7 +42,7 @@ Copy `backend/.env.example` to `backend/.env`:
 | `AUTH_CACHE_TTL_SEC` | Optional | In-memory TTL in seconds for auth/session lookups (default: `30`). |
 | `BALANCE_REFRESH_SECS` | Optional | Minimum age (seconds) before a failed min-ETH group rule triggers an on-demand RPC balance refresh (default: `600`; throttled at `60 s` per member). |
 | `PORT` | No | Uvicorn HTTP & WebSocket server port (default: `10000`). |
-| `RENDER_EXTERNAL_URL` | Optional | Self health-check keep-alive base URL when deployed on Render. |
+| `RENDER_EXTERNAL_URL` | Optional | Self `/api/ping` keep-alive base URL (auto-set on Render; defaults to every `900` s / 15 min via `KEEP_ALIVE_INTERVAL_SECS`). |
 | `ADMIN_WALLET_ADDRESSES` | Optional | Comma-separated `0x...` wallet addresses automatically granted the `superadmin` role upon SIWE login. |
 | `ADMIN_TOKEN` | Optional | Break-glass header (`X-Admin-Token`) secret; ignored unless at least 24 characters. |
 | `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` | Optional | Server-only credentials for the `/Admin456` Admin Console login (`POST /api/platform/admin/login`, implemented in `admin_auth.py`). Login fails closed (`503`) if unset. |
