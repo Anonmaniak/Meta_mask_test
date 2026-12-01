@@ -617,9 +617,7 @@ export const OpenPublicChatView: React.FC<{
                   textOverflow: 'ellipsis',
                 }}
               >
-                {onlineStats.watching} viewing
-                {account && <>, {onlineStats.active_live} online now</>}
-                {' · '}
+                {account && <>{onlineStats.active_live} online now · </>}
                 {account ? (
                   <>
                     Posting as{' '}
