@@ -54,7 +54,7 @@ Server-side wallet balance and payment verification (`eth_rpc.py`) queries Ether
    | `RPC_URL_SEPOLIA` | Ethereum Sepolia HTTPS JSON-RPC URL (`chain_id = 11155111`) |
    | `PAYMENT_PRICE_TOLERANCE_PCT` | Optional quote-to-payment tolerance `%` (default `5`) |
    | `DB_POOL_MIN` / `DB_POOL_MAX` | Optional PostgreSQL pool bounds (default `3` / `10`) |
-   | `RENDER_EXTERNAL_URL` | Optional `https://<your-render-service>.onrender.com` (auto-set by Render) for periodic `/api/ping` keep-alive every `KEEP_ALIVE_INTERVAL_SECS` (default `900` s / 15 min); Neon PostgreSQL also self-pings every `NEON_KEEP_ALIVE_INTERVAL_SECS` (default `240` s / 4 min, under Neon's 5-min auto-suspend) |
+   | `RENDER_EXTERNAL_URL` | Optional `https://<your-render-service>.onrender.com` (auto-set by Render) for periodic `/api/ping` keep-alive every `KEEP_ALIVE_INTERVAL_SECS` (default `600` s / 10 min); Neon PostgreSQL also self-pings every `NEON_KEEP_ALIVE_INTERVAL_SECS` (default `240` s / 4 min, under Neon's 5-min auto-suspend) |
    | `ADMIN_WALLET_ADDRESSES` | Optional comma-separated `0x...` wallet addresses granted `superadmin` RBAC upon SIWE login |
    | `ADMIN_TOKEN` | Optional break-glass secret, honoured only if >= 24 chars (`python -c "import secrets; print(secrets.token_urlsafe(32))"`) |
    | `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` | Strong server-only credentials for the `/Admin456` Admin Console login page (login is disabled if unset) |

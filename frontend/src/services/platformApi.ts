@@ -134,6 +134,8 @@ export interface PaymentRecord {
   metadata: Record<string, any>;
   created_at: string;
   updated_at: string;
+  /** Admin payments list only: the member's @username (null if they have none). */
+  member_username?: string | null;
 }
 
 export interface DiscoverableGroupRecord {
@@ -206,6 +208,9 @@ export interface PlatformPricing {
   quoted_at?: string;
   authorized_payment_destination: string | null;
   allowed_payment_chain_ids: number[];
+  /** True for a few minutes after the admin changed the price, payment address or network. */
+  payments_updating?: boolean;
+  payments_updating_until?: string | null;
 }
 
 export interface SubscriptionRecord {
@@ -965,7 +970,8 @@ export async function submitPaymentForVerification(
   chainId?: number,
   purpose: 'platform_entry' | 'group_entry' = 'platform_entry',
   groupId?: string,
-  billingPeriod: BillingPeriod = 'monthly'
+  /** 'auto' = the server picks yearly if the amount covers a year, otherwise monthly. */
+  billingPeriod: BillingPeriod | 'auto' = 'monthly'
 ): Promise<{
   success: boolean;
   status: string;
@@ -1386,10 +1392,12 @@ export async function fetchAdminAuditLogs(
 export async function fetchAdminPayments(
   limit = 100,
   status?: string,
-  adminToken?: string | null
+  adminToken?: string | null,
+  search?: string
 ): Promise<{ payments: PaymentRecord[]; count: number }> {
   const query = new URLSearchParams({ limit: String(limit) });
   if (status) query.set('status', status);
+  if (search && search.trim()) query.set('q', search.trim());
   return platformFetch(`/admin/payments?${query.toString()}`, undefined, adminToken);
 }
 

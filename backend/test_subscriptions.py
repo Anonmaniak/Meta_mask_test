@@ -157,59 +157,6 @@ class TestSubscriptions(_Base):
         self.assertFalse(r.json()["success"], r.text)
         self.assertFalse(platform_db.has_active_subscription(uid, "platform", "platform"))
 
-    def test_paid_group_monthly_yearly_and_lapse(self):
-        self._enable_paywall(usd=0, rate=2000.0)  # platform free; group paid
-        _, admin_data, admin_h, admin_dev = self._make_admin()
-        g = self._create_group(admin_h, admin_dev, is_paid=True, entry_fee_usd=20, visibility="public")
-        gid = g.json()["group"]["group_id"]
-        # yearly defaults to 12 x monthly
-        gp = platform_db.get_group_pricing(gid)
-        self.assertEqual((gp["plans"]["monthly"]["usd"], gp["plans"]["yearly"]["usd"]), (20.0, 240.0))
-        self.assertEqual((gp["plans"]["monthly"]["eth"], gp["plans"]["yearly"]["eth"]), ("0.01", "0.12"))
-        # admin sets a yearly discount through the policy endpoint
-        policy = {"description": "x", "visibility": "public", "require_invitation": False,
-                  "is_paid": True, "entry_fee_usd": 20, "entry_fee_yearly_usd": 200}
-        up = self.client.put(f"/api/platform/groups/{gid}/policy", headers=admin_h, json=policy)
-        self.assertEqual(up.status_code, 200, up.text)
-        self.assertEqual(platform_db.get_group_pricing(gid)["plans"]["yearly"]["usd"], 200.0)
-        self.assertEqual(platform_db.get_group_pricing(gid)["plans"]["yearly"]["eth"], "0.1")
-
-        acc = Account.create()
-        c = self._siwe_login(acc)
-        uid = c["user"]["user_id"]
-        ch = {"Authorization": f"Bearer {c['session_token']}"}
-        self.assertFalse(platform_db.verify_user_meets_group_policy(gid, uid)[0])
-        # monthly amount does not buy the yearly plan
-        r = self._pay(ch, acc, "0.01", "yearly", purpose="group_entry", group_id=gid)
-        self.assertFalse(r.json()["success"])
-        # yearly amount buys 365 days
-        r = self._pay(ch, acc, "0.1", "yearly", purpose="group_entry", group_id=gid)
-        self.assertTrue(r.json()["success"], r.text)
-        self.assertEqual(r.json()["subscription"]["last_period"], "yearly")
-        self.assertTrue(platform_db.verify_user_meets_group_policy(gid, uid)[0])
-        self.assertEqual(self.client.post(f"/api/platform/groups/{gid}/join-request", headers=ch).status_code, 200)
-        # status endpoint lists the group subscription
-        st = self.client.get("/api/platform/membership/status", headers=ch).json()
-        self.assertEqual([s["group_id"] for s in st["group_subscriptions"]], [gid])
-        # lapse -> blocked again; renew -> back
-        self._expire(uid, "group", gid)
-        self.assertFalse(platform_db.verify_user_meets_group_policy(gid, uid)[0])
-        r = self._pay(ch, acc, "0.01", "monthly", purpose="group_entry", group_id=gid)
-        self.assertTrue(r.json()["success"], r.text)
-        self.assertTrue(platform_db.verify_user_meets_group_policy(gid, uid)[0])
-
-    def test_group_owner_cannot_change_yearly_price(self):
-        self._enable_paywall(usd=0, rate=2000.0)
-        _, admin_data, admin_h, admin_dev = self._make_admin()
-        g = self._create_group(admin_h, admin_dev, is_paid=True, entry_fee_usd=20, visibility="public")
-        gid = g.json()["group"]["group_id"]
-        before = platform_db.get_group_access_policy(gid)["entry_fee_yearly_usd"]
-        policy = {"description": "x", "visibility": "public", "require_invitation": False,
-                  "is_paid": True, "entry_fee_usd": 20, "entry_fee_yearly_usd": 1}
-        # superadmin console path is allowed; a plain owner is ignored (covered by existing price-lock tests)
-        self.client.put(f"/api/platform/groups/{gid}/policy", headers=admin_h, json=policy)
-        self.assertNotEqual(before, platform_db.get_group_access_policy(gid)["entry_fee_yearly_usd"])
-
 
 if __name__ == "__main__":
     unittest.main()

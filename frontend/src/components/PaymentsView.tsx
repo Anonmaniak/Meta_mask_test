@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CreditCard, RefreshCw, Users, Loader2, Wallet, Receipt } from 'lucide-react';
+import { CreditCard, RefreshCw, Loader2, Wallet, Receipt, Search } from 'lucide-react';
 import {
   fetchMembershipStatus,
   fetchMyPaymentHistory,
@@ -10,6 +10,7 @@ import {
 } from '../services/platformApi';
 import { formatAddress } from '../services/web3';
 import { PaymentsViewSkeleton } from './Skeleton';
+import { PasteTxHash } from './PasteTxHash';
 
 interface PaymentsViewProps {
   /** Connected wallet (null = not connected). */
@@ -19,7 +20,6 @@ interface PaymentsViewProps {
   /** True once the wallet has signed in (SIWE). Payments data needs a session. */
   signedIn: boolean;
   onRenewMembership: () => void;
-  onRenewGroup: (groupId: string, groupName: string) => void;
 }
 
 type Tone = 'ok' | 'warn' | 'bad';
@@ -61,7 +61,6 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   username,
   signedIn,
   onRenewMembership,
-  onRenewGroup,
 }) => {
   const [status, setStatus] = useState<PlatformMembershipStatus | null>(null);
   const [history, setHistory] = useState<PaymentRecord[]>([]);
@@ -206,58 +205,23 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             )}
             {status && free && (
               <p className="deck-subtitle" style={{ marginTop: 0 }}>
-                Membership is free right now, so there is nothing to pay. Some groups may have their own subscription.
+                Membership is free right now, so there is nothing to pay.
               </p>
             )}
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 28, minWidth: 0 }}>
-            <section>
-              <h2 style={{ fontSize: '1.5rem', display: 'flex', alignItems: 'center', gap: 10 }}>
-                <Users size={20} style={{ color: 'var(--accent)' }} /> Paid groups
-              </h2>
-              {status && status.group_subscriptions.length === 0 && (status.group_free_access || []).length === 0 ? (
-                <p className="deck-subtitle">
-                  You are not in any paid groups. When you join one, its renewal date will appear here.
-                </p>
-              ) : (
-                <div style={{ marginTop: 6 }}>
-                  {(status?.group_free_access || []).map((g) => (
-                    <div key={`free-${g.group_id}`} className="list-row">
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, fontSize: '1.02rem' }}>{g.group_name}</div>
-                        <div className="deck-subtitle" style={{ marginTop: 2 }}>
-                          Free access from an admin{g.lifetime ? ', no end date' : ` until ${formatDate(g.expires_at)}`}
-                        </div>
-                      </div>
-                      <Chip tone="ok">Free access</Chip>
-                    </div>
-                  ))}
-                  {status?.group_subscriptions
-                    .filter((g) => !(status.group_free_access || []).some((f) => f.group_id === g.group_id))
-                    .map((g) => {
-                      const st = standing(g.active, g.paid_until);
-                      return (
-                        <div key={g.group_id} className="list-row">
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 600, fontSize: '1.02rem' }}>{g.group_name}</div>
-                            <div className="deck-subtitle" style={{ marginTop: 2 }}>
-                              {g.active ? `Active until ${formatDate(g.paid_until)}` : `Expired on ${formatDate(g.paid_until)}`}
-                              {g.last_period === 'yearly' ? ', yearly plan' : ', monthly plan'}
-                            </div>
-                          </div>
-                          <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-                            <Chip tone={st.tone}>{st.label}</Chip>
-                            <button type="button" className="btn-outline" onClick={() => onRenewGroup(g.group_id, g.group_name)}>
-                              Renew
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                </div>
-              )}
-            </section>
+            {status && !free && (
+              <section>
+                <h2 style={{ fontSize: '1.5rem', display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <Search size={20} style={{ color: 'var(--accent)' }} /> Paid but not showing?
+                </h2>
+                <PasteTxHash
+                  walletAddress={account}
+                  onVerified={() => window.dispatchEvent(new Event('zyphra:groups-changed'))}
+                />
+              </section>
+            )}
 
             <section>
               <h2 style={{ fontSize: '1.5rem', display: 'flex', alignItems: 'center', gap: 10 }}>

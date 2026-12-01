@@ -35,9 +35,9 @@ import {
   fetchMembershipStatus,
   fetchSupportUnread,
   formatDate,
+  submitPaymentForVerification,
 } from './services/platformApi';
 import { PlatformAdmissionModal } from './components/PlatformAdmissionModal';
-import { PaidGroupAdmissionModal } from './components/PaidGroupAdmissionModal';
 import { UsernamePromptModal } from './components/UsernamePromptModal';
 import { AppResumeSkeleton } from './components/Skeleton';
 import WelcomeGate from './components/WelcomeGate';
@@ -157,14 +157,9 @@ export const MainApp: React.FC = () => {
   const userDeclinedAuthRef = useRef<boolean>(false);
   const siweInFlightRef = useRef<boolean>(false);
 
-  // Platform Admission Paywall & Paid Groups State
+  // Platform Admission Paywall State (groups are free: membership is the only payment)
   const [isAdmissionModalOpen, setIsAdmissionModalOpen] = useState(false);
   const [isPlatformPaid, setIsPlatformPaid] = useState<boolean | null>(null);
-  const [paidGroupTarget, setPaidGroupTarget] = useState<{
-    id: string;
-    name: string;
-    renewing?: boolean;
-  } | null>(null);
   // Renewal of an existing membership (opened from the Payments tab or after a 402)
   const [isRenewingMembership, setIsRenewingMembership] = useState(false);
   // What the server said about this wallet's membership the last time we asked (null = not checked yet).
@@ -647,7 +642,71 @@ export const MainApp: React.FC = () => {
     }
   }, [e2eeProfile, isPlatformPaid]);
 
-  // Keep topbar paid total in sync whenever a membership or group payment succeeds elsewhere.
+  // The moment a membership runs out while the app is open, re-check with the server and, if it has
+  // really ended (no renewal or free access in the meantime), lock the app and ask the member to pay.
+  const [expiryTick, setExpiryTick] = useState(0);
+  useEffect(() => {
+    if (!e2eeProfile || !accessEntered || !membershipInfo?.active || !membershipInfo.paidUntil) return;
+    const endsAt = new Date(membershipInfo.paidUntil).getTime();
+    if (!Number.isFinite(endsAt)) return;
+    const MAX_TIMER_MS = 24 * 60 * 60 * 1000; // re-arm daily (browsers cap long timers)
+    // A re-check that found the member still active (or failed) waits at least 30 s before trying again.
+    const wait = Math.min(Math.max(endsAt - Date.now() + 5000, expiryTick > 0 ? 30000 : 0), MAX_TIMER_MS);
+    const t = setTimeout(() => {
+      checkMembership()
+        .then((m) => {
+          if (!m.paid) {
+            setAccessEntered(false);
+            setGateNotice(describeMembership(false, m.paidUntil));
+            setIsAdmissionModalOpen(true);
+          } else {
+            setExpiryTick((n) => n + 1); // still a member (renewed, free access, or a daily re-arm)
+          }
+        })
+        .catch(() => setExpiryTick((n) => n + 1));
+    }, wait);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [e2eeProfile, accessEntered, membershipInfo?.active, membershipInfo?.paidUntil, checkMembership, expiryTick]);
+
+  // Group payments were removed. A group payment that an older version of the app sent but had not
+  // finished confirming is checked once here, so the money is recorded in Payment history (the
+  // server only accepts it if it was already submitted before; it never starts a new group payment).
+  useEffect(() => {
+    if (!e2eeProfile || !account) return;
+    const prefix = `zyphra_pending_group_tx:${account.toLowerCase()}:`;
+    let keys: string[] = [];
+    try {
+      keys = Object.keys(localStorage).filter((k) => k.startsWith(prefix));
+    } catch {
+      return;
+    }
+    keys.forEach((key) => {
+      let pending: { hash?: string; chainId?: number; period?: 'monthly' | 'yearly' } | null = null;
+      try {
+        pending = JSON.parse(localStorage.getItem(key) || 'null');
+      } catch {
+        pending = null;
+      }
+      const forget = () => {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // ignore
+        }
+      };
+      if (!pending?.hash || !pending.chainId) return forget();
+      submitPaymentForVerification(pending.hash, pending.chainId, 'group_entry', key.slice(prefix.length), pending.period || 'monthly')
+        .then((res) => {
+          if (res.status === 'verified' || res.status === 'failed') forget(); // pending: try again next visit
+        })
+        .catch((err: any) => {
+          if (err?.status === 400 || err?.status === 409) forget(); // never submitted / not this account
+        });
+    });
+  }, [e2eeProfile?.user_id, account]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Keep topbar paid total in sync whenever a membership payment succeeds elsewhere.
   useEffect(() => {
     if (!e2eeProfile) return;
     const onChanged = () => {
@@ -920,9 +979,6 @@ export const MainApp: React.FC = () => {
                 onVaultClosed={() => setOpenVaultModal(false)}
                 isPlatformPaid={isPlatformPaid}
                 onOpenAdmissionModal={() => setIsAdmissionModalOpen(true)}
-                onOpenPaidGroupModal={(groupId, groupName) =>
-                  setPaidGroupTarget({ id: groupId, name: groupName || 'Paid Group' })
-                }
               />
             )}
 
@@ -960,7 +1016,6 @@ export const MainApp: React.FC = () => {
               username={e2eeProfile?.username}
               signedIn={Boolean(e2eeProfile)}
               onRenewMembership={() => setIsRenewingMembership(true)}
-              onRenewGroup={(id, name) => setPaidGroupTarget({ id, name, renewing: true })}
             />
           )}
 
@@ -999,20 +1054,6 @@ export const MainApp: React.FC = () => {
         }}
       />
 
-      {/* Paid Group Admission Modal (Group ETH fee converted to USD) */}
-      <PaidGroupAdmissionModal
-        isOpen={Boolean(paidGroupTarget)}
-        onClose={() => setPaidGroupTarget(null)}
-        groupId={paidGroupTarget?.id || null}
-        groupName={paidGroupTarget?.name}
-        renewing={Boolean(paidGroupTarget?.renewing)}
-        walletAddress={account}
-        onSuccess={() => {
-          setPaidGroupTarget(null);
-          window.dispatchEvent(new Event('zyphra:groups-changed'));
-        }}
-      />
-
       {/* Prompt user to set a @username when authenticated without one */}
       <UsernamePromptModal
         isOpen={Boolean(
@@ -1021,8 +1062,7 @@ export const MainApp: React.FC = () => {
           !e2eeProfile.username?.trim() &&
           !usernamePromptDismissed &&
           !isAdmissionModalOpen &&
-          !isRenewingMembership &&
-          !paidGroupTarget
+          !isRenewingMembership
         )}
         onSuccess={(updatedUser) => {
           setE2eeProfile(updatedUser);

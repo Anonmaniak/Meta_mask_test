@@ -225,7 +225,7 @@ class TestAccessGrants(_Fixtures):
         self.assertEqual(self.client.post(url, headers=admin["h"], json={**ok, "user_id": "usr_doesnotexist"}).status_code, 404)
         self.assertEqual(self.client.post(url, headers=admin["h"], json={**ok, "scope_type": "group"}).status_code, 400)  # no group
         self.assertEqual(self.client.post(url, headers=admin["h"],
-                                          json={**ok, "scope_type": "group", "group_id": "grp_nope"}).status_code, 404)
+                                          json={**ok, "scope_type": "group", "group_id": "grp_nope"}).status_code, 400)
         for bad_days in (0, -5, 3651, 1.5):
             self.assertEqual(self.client.post(url, headers=admin["h"], json={**ok, "days": bad_days}).status_code, 422, bad_days)
         self.assertEqual(self.client.post(url, headers=admin["h"], json={**ok, "scope_type": "everything"}).status_code, 422)
@@ -236,134 +236,37 @@ class TestAccessGrants(_Fixtures):
         self.assertEqual(r.json()["grant"]["note"], "abc")
 
     # ------------------------------------------------------------------ groups
-    def test_group_grant_waives_the_fee_and_lets_a_group_admin_add_the_member(self):
-        self._enable_paywall(usd=0)  # membership free; the group is paid
-        admin, m = self._admin(), self._member()
-        gid = self._paid_group(admin, fee=20)
-
-        # Without a grant: not eligible, join refused with 402, and an admin cannot add them either.
-        self.assertFalse(platform_db.verify_user_meets_group_policy(gid, m["uid"])[0])
-        self.assertEqual(self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"]).status_code, 402)
-        self.assertEqual(self._add(admin, gid, m).status_code, 403)
-
-        self.assertEqual(self._grant(admin, m, scope="group", group_id=gid, note="vip").status_code, 200)
-        self.assertTrue(platform_db.verify_user_meets_group_policy(gid, m["uid"])[0])
-        gp = self.client.get(f"/api/platform/groups/{gid}/pricing", headers=m["h"]).json()
-        self.assertTrue(gp["has_paid"])
-        disc = self.client.get("/api/platform/groups/discover", headers=m["h"]).json()["groups"]
-        entry = next(x for x in disc if x["group_id"] == gid)
-        self.assertTrue(entry["eligible"] and entry["has_paid"])
-        st = self.client.get("/api/platform/membership/status", headers=m["h"]).json()
-        self.assertEqual([x["group_id"] for x in st["group_free_access"]], [gid])
-        self.assertEqual(st["group_subscriptions"], [])  # still not a payment
-
-        # The group admin adds them; they get the invitation (consent is kept), accept, and can read.
-        add = self._add(admin, gid, m)
-        self.assertEqual(add.status_code, 200, add.text)
-        acc = self.client.post(f"/api/e2ee/groups/{gid}/invitation/accept", headers=m["h"])
-        self.assertEqual(acc.status_code, 200, acc.text)
-        self.assertEqual(self.client.get(f"/api/e2ee/groups/{gid}/messages", headers=m["h"]).status_code, 200)
-
-        # They can send while the grant is on.
-        self.assertEqual(self._send(gid, m).status_code, 200)
-
-        # Revoke: reading AND sending are closed again, both with 402 + the group's id and name
-        # (sending used to answer 403, so the app never offered to renew).
-        self.assertEqual(self._revoke(admin, m, scope="group", group_id=gid).status_code, 200)
-        self.assertEqual(self.client.get(f"/api/e2ee/groups/{gid}/messages", headers=m["h"]).status_code, 402)
-        sent = self._send(gid, m)
-        self.assertEqual(sent.status_code, 402, sent.text)
-        self.assertEqual(sent.json()["detail"]["code"], "group_payment_required")
-        self.assertEqual(sent.json()["detail"]["group_id"], gid)
-        self.assertEqual(sent.json()["detail"]["group_name"], "VIP Alpha Traders")
-        self.assertFalse(platform_db.verify_user_meets_group_policy(gid, m["uid"])[0])
-
-    def test_group_grant_waives_minimum_balance_but_not_a_suspension(self):
-        self._enable_paywall(usd=0)
-        admin, m = self._admin(), self._member()
-        r = self._create_group(admin["h"], admin["dev"], visibility="public",
-                               min_eth_balance_wei="1000000000000000000")  # needs 1 ETH verified
-        self.assertEqual(r.status_code, 200, r.text)
-        gid = r.json()["group"]["group_id"]
-        ok, reason = platform_db.verify_user_meets_group_policy(gid, m["uid"])
-        self.assertFalse(ok)
-        self.assertIn("balance", reason)
-
-        self._grant(admin, m, scope="group", group_id=gid)
-        self.assertTrue(platform_db.verify_user_meets_group_policy(gid, m["uid"])[0])
-        disc = self.client.get("/api/platform/groups/discover", headers=m["h"]).json()["groups"]
-        self.assertTrue(next(x for x in disc if x["group_id"] == gid)["eligible"])
-
-        # A suspended account stays out whatever it was granted
-        platform_db.admin_moderate_user_account(m["uid"], "suspend", "test", admin["uid"], None)
-        ok, reason = platform_db.verify_user_meets_group_policy(gid, m["uid"])
-        self.assertFalse(ok)
-        self.assertIn("suspended", reason.lower())
-
-    def test_group_grant_lets_a_member_ask_to_join_an_invite_only_group(self):
-        self._enable_paywall(usd=0)
-        admin, m = self._admin(), self._member()
-        r = self._create_group(admin["h"], admin["dev"], visibility="invite_only")
-        gid = r.json()["group"]["group_id"]
-        self.assertEqual(self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"]).status_code, 403)
-        self._grant(admin, m, scope="group", group_id=gid)
-        self.assertEqual(self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"]).status_code, 200)
-
-    def test_grants_are_scoped(self):
-        self._enable_paywall(usd=10)
-        admin, m = self._admin(), self._member()
-        # a group grant is not a membership
-        self._enable_paywall(usd=0)
-        gid_a, gid_b = self._paid_group(admin, fee=20), self._paid_group(admin, fee=30)
-        self._enable_paywall(usd=10)
-        self._grant(admin, m, scope="group", group_id=gid_a)
-        self.assertEqual(self._room(m), 402)
-        # a group grant opens that group only
-        self._enable_paywall(usd=0)
-        self.assertTrue(platform_db.verify_user_meets_group_policy(gid_a, m["uid"])[0])
-        self.assertFalse(platform_db.verify_user_meets_group_policy(gid_b, m["uid"])[0])
-        # a membership grant does not pay for a group
-        self._enable_paywall(usd=10)
-        self._grant(admin, m)
-        self.assertEqual(self._room(m), 200)
-        self.assertFalse(platform_db.verify_user_meets_group_policy(gid_b, m["uid"])[0])
-
-    def test_deleting_a_group_removes_its_grants(self):
-        self._enable_paywall(usd=0)
-        admin, m = self._admin(), self._member()
-        gid = self._paid_group(admin)
-        self._grant(admin, m, scope="group", group_id=gid)
-        self.assertEqual(len(platform_db.admin_list_access_grants(scope_type="group", scope_id=gid)), 1)
-        r = self.client.delete(f"/api/platform/admin/groups/{gid}", headers=admin["h"])
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(platform_db.admin_list_access_grants(scope_type="group", scope_id=gid), [])
 
     # ------------------------------------------------------------------ records
-    def test_listing_names_people_and_groups_and_everything_is_audited(self):
+    def test_listing_and_everything_is_audited(self):
         self._enable_paywall(usd=0)
         admin, m = self._admin(), self._member()
-        gid = self._paid_group(admin)
         self._grant(admin, m, note="vip", days=10)
-        self._grant(admin, m, scope="group", group_id=gid)
         mine = f"/api/platform/admin/access-grants?user_id={m['uid']}"  # tests share one database
         rows = self.client.get(mine, headers=admin["h"]).json()["grants"]
-        self.assertEqual({(g["scope_type"], g["group_name"]) for g in rows}, {("platform", None), ("group", "VIP Alpha Traders")})
+        self.assertEqual([g["scope_type"] for g in rows], ["platform"])
         self.assertTrue(all(g["granted_by"] == admin["uid"] for g in rows))
-        only_group = self.client.get(f"/api/platform/admin/access-grants?scope_type=group&group_id={gid}",
-                                     headers=admin["h"]).json()["grants"]
-        self.assertEqual(len(only_group), 1)
 
         self._revoke(admin, m)
-        active = self.client.get(mine, headers=admin["h"]).json()["grants"]
-        self.assertEqual([g["scope_type"] for g in active], ["group"])
+        self.assertEqual(self.client.get(mine, headers=admin["h"]).json()["grants"], [])
         everything = self.client.get(mine + "&include_inactive=true", headers=admin["h"]).json()["grants"]
-        self.assertEqual(len(everything), 2)
+        self.assertEqual(len(everything), 1)
 
         logs = platform_db.list_audit_logs(limit=50)
         logs = logs["logs"] if isinstance(logs, dict) else logs
         actions = [(l["action"], l["entity_id"]) for l in logs]
         self.assertIn(("access_granted", m["uid"]), actions)
         self.assertIn(("access_revoked", m["uid"]), actions)
+
+    def test_group_grants_are_refused_because_groups_are_free(self):
+        admin, m = self._admin(), self._member()
+        self._enable_paywall(usd=0)
+        gid = self._paid_group(admin)
+        r = self.client.post("/api/platform/admin/access-grants", headers=admin["h"],
+                             json={"user_id": m["uid"], "scope_type": "group", "group_id": gid})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("free", r.json()["detail"])
+
 
 
 if __name__ == "__main__":

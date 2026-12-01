@@ -93,42 +93,6 @@ class TestAuditFixesRound2(_Fixtures):
         self.assertEqual(r.status_code, 200, r.text)
 
     # ------------------------------------------------------------------ 1. privilege escalation
-    def test_bogus_admin_token_cannot_change_group_pricing(self):
-        self._enable_paywall(usd=0, rate=2000.0)
-        owner = self._member()
-        gid = self._create_group(owner["h"], owner["dev"], visibility="public").json()["group"]["group_id"]
-        self.assertTrue(platform_db.is_group_admin(gid, owner["uid"]))
-
-        bad_headers = {**owner["h"], "X-Admin-Token": "totally-not-a-real-admin-token"}
-        r = self.client.put(f"/api/platform/groups/{gid}/policy", headers=bad_headers, json={
-            "description": "x", "visibility": "public", "require_invitation": False,
-            "is_paid": True, "entry_fee_usd": 50})
-        self.assertEqual(r.status_code, 403, r.text)
-        pol = platform_db.get_group_access_policy(gid)
-        self.assertFalse(pol.get("is_paid"))
-
-        # The yearly price is ignored for non-superadmins even when the request otherwise succeeds.
-        r = self.client.put(f"/api/platform/groups/{gid}/policy", headers=bad_headers, json={
-            "description": "still free", "visibility": "public", "require_invitation": False,
-            "entry_fee_yearly_usd": 999})
-        self.assertEqual(r.status_code, 200, r.text)
-        pol = platform_db.get_group_access_policy(gid)
-        self.assertFalse(pol.get("is_paid"))
-        self.assertNotEqual(float(pol.get("entry_fee_yearly_usd") or 0), 999.0)
-        self.assertEqual(pol.get("description"), "still free")  # normal edits still work
-
-    def test_real_superadmin_can_still_price_groups(self):
-        self._enable_paywall(usd=0, rate=2000.0)
-        _, _, admin_h, admin_dev = self._make_admin()
-        self.client.cookies.clear()
-        gid = self._create_group(admin_h, admin_dev, visibility="public").json()["group"]["group_id"]
-        r = self.client.put(f"/api/platform/groups/{gid}/policy", headers=admin_h, json={
-            "description": "paid", "visibility": "public", "require_invitation": False,
-            "is_paid": True, "entry_fee_usd": 25})
-        self.assertEqual(r.status_code, 200, r.text)
-        pol = platform_db.get_group_access_policy(gid)
-        self.assertTrue(pol["is_paid"])
-        self.assertEqual(float(pol["entry_fee_usd"]), 25.0)
 
     # ------------------------------------------------------------------ 2. DM attachment authorization
     def test_dm_attachment_upload_refused_when_blocked(self):

@@ -3,7 +3,6 @@ import { Gift, Search, X, Loader2, RefreshCw } from 'lucide-react';
 import { formatAddress } from '../services/web3';
 import {
   fetchAdminUsers,
-  fetchAdminGroups,
   fetchAdminAccessGrants,
   adminGrantAccess,
   adminRevokeAccess,
@@ -12,8 +11,8 @@ import {
 } from '../services/platformApi';
 
 /**
- * Admin456 "Free access": let a member in without paying, for the whole membership or one group.
- * A group grant also waives that group's minimum-balance rule. Only a superadmin can give or revoke;
+ * Admin456 "Free access": let a member in without paying their membership (groups are free).
+ * Older group grants still show in the list and can be revoked. Only a superadmin can give or revoke;
  * moderators see the list. Members are still added to encrypted groups by a group admin (the server
  * cannot add anyone to an encrypted group), and the member still accepts the invitation.
  */
@@ -51,14 +50,12 @@ export const AdminFreeAccess: React.FC<AdminFreeAccessProps> = ({ adminToken, ro
   const [results, setResults] = useState<PickedMember[]>([]);
   const [searching, setSearching] = useState(false);
   const [member, setMember] = useState<PickedMember | null>(null);
-  const [scope, setScope] = useState<string>('platform'); // 'platform' or a group id
   const [duration, setDuration] = useState<Duration>('none');
   const [customDays, setCustomDays] = useState('60');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
 
   // --- data ---
-  const [groups, setGroups] = useState<Array<{ group_id: string; name: string; is_paid: boolean }>>([]);
   const [grants, setGrants] = useState<AccessGrant[]>([]);
   const [showEnded, setShowEnded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -92,18 +89,6 @@ export const AdminFreeAccess: React.FC<AdminFreeAccessProps> = ({ adminToken, ro
     void loadGrants();
   }, [loadGrants]);
 
-  useEffect(() => {
-    fetchAdminGroups(adminToken)
-      .then((res) =>
-        setGroups(
-          (res.groups || [])
-            .map((g: any) => ({ group_id: g.group_id, name: g.name, is_paid: Boolean(g.policy?.is_paid) }))
-            .sort((a: any, b: any) => Number(b.is_paid) - Number(a.is_paid) || a.name.localeCompare(b.name))
-        )
-      )
-      .catch((err) => fail(err, 'Could not load the groups.'));
-  }, [adminToken, fail]);
-
   // Member search (debounced; only the latest answer is shown)
   useEffect(() => {
     if (member) return;
@@ -136,8 +121,6 @@ export const AdminFreeAccess: React.FC<AdminFreeAccessProps> = ({ adminToken, ro
     return Number.isInteger(n) && n >= 1 && n <= 3650 ? n : 'invalid';
   }, [duration, customDays]);
 
-  const scopeName = scope === 'platform' ? 'the membership' : `"${groups.find((g) => g.group_id === scope)?.name || 'this group'}"`;
-
   const give = async () => {
     if (!member || days === 'invalid' || saving) return;
     setSaving(true);
@@ -146,19 +129,14 @@ export const AdminFreeAccess: React.FC<AdminFreeAccessProps> = ({ adminToken, ro
       const res = await adminGrantAccess(
         {
           user_id: member.user_id,
-          scope_type: scope === 'platform' ? 'platform' : 'group',
-          ...(scope === 'platform' ? {} : { group_id: scope }),
+          scope_type: 'platform', // groups are free, so free access is for the membership only
           days,
           note: note.trim(),
         },
         adminToken
       );
       const ends = res.grant.lifetime ? 'with no end date' : `until ${formatDate(res.grant.expires_at)}`;
-      setNotice(
-        scope === 'platform'
-          ? `${memberLabel(member)} now has free membership ${ends}.`
-          : `${memberLabel(member)} now has free access to ${scopeName} ${ends}. A group admin can add them; they accept the invitation as usual.`
-      );
+      setNotice(`${memberLabel(member)} now has free membership ${ends}.`);
       setMember(null);
       setQuery('');
       setNote('');
@@ -213,8 +191,8 @@ export const AdminFreeAccess: React.FC<AdminFreeAccessProps> = ({ adminToken, ro
           <Gift size={18} /> Give free access
         </div>
         <div className="deck-subtitle" style={{ maxWidth: '72ch' }}>
-          Let a member in without paying. Membership opens the app. A group grant opens one group and also skips its
-          minimum-balance rule. Suspended accounts stay blocked.
+          Let a member in without paying their membership. Groups are free, so there is nothing else to give.
+          Suspended accounts stay blocked.
         </div>
 
         {!canEdit ? (
@@ -308,24 +286,6 @@ export const AdminFreeAccess: React.FC<AdminFreeAccessProps> = ({ adminToken, ro
                   )}
                 </>
               )}
-            </div>
-
-            <div className="admin-settings-field">
-              <label className="admin-settings-label" htmlFor="fa-scope">
-                Access to
-              </label>
-              <select id="fa-scope" className="admin-settings-input" value={scope} onChange={(e) => setScope(e.target.value)}>
-                <option value="platform">Membership (the whole app)</option>
-                {groups.map((g) => (
-                  <option key={g.group_id} value={g.group_id}>
-                    {g.name}
-                    {g.is_paid ? ' (paid group)' : ''}
-                  </option>
-                ))}
-              </select>
-              <div className="admin-settings-hint">
-                A group grant does not include the membership. If membership is paid, give both.
-              </div>
             </div>
 
             <div className="admin-settings-field">

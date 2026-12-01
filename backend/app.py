@@ -120,7 +120,7 @@ _ALLOWED_ORIGINS = (
 _LOCAL_DEV_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 
 SELF_URL = (os.getenv("KEEP_ALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
-KEEP_ALIVE_INTERVAL = max(60, int(os.getenv("KEEP_ALIVE_INTERVAL_SECS", "900") or "900"))
+KEEP_ALIVE_INTERVAL = max(60, int(os.getenv("KEEP_ALIVE_INTERVAL_SECS", "600") or "600"))
 # Neon PostgreSQL auto-suspends after 5 minutes (300 s) of inactivity on Free/default plans;
 # ping every 4 minutes (240 s) to keep the compute warm ahead of the sleep boundary.
 NEON_KEEP_ALIVE_INTERVAL = max(30, int(os.getenv("NEON_KEEP_ALIVE_INTERVAL_SECS", "240") or "240"))

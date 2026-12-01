@@ -1,6 +1,6 @@
 # Zyphra.in System Documentation
 
-Welcome to the system documentation for **Zyphra.in** — an **Ethereum Wallet-Linked Real-Time Chat Platform** combining **EIP-4361 Sign-In with Ethereum (SIWE)**, **permanent internal `user_id` accounts**, **an Admin-controlled Ethereum platform admission paywall with USD conversion**, **paid groups**, **server-verified on-chain payments**, **clean Paid Member status**, **Open Public Chat**, **Olm v2 Double Ratchet Private Chat**, and **RFC 9420 MLS Encrypted Group Chat** backed by **Neon PostgreSQL**.
+Welcome to the system documentation for **Zyphra.in** — an **Ethereum Wallet-Linked Real-Time Chat Platform** combining **EIP-4361 Sign-In with Ethereum (SIWE)**, **permanent internal `user_id` accounts**, **an Admin-controlled Ethereum platform admission paywall with USD conversion**, **server-verified on-chain payments**, **clean Paid Member status**, **Open Public Chat**, **Olm v2 Double Ratchet Private Chat**, and **RFC 9420 MLS Encrypted Group Chat** backed by **Neon PostgreSQL**.
 
 ---
 

@@ -18,7 +18,7 @@ The backend is an asynchronous **Python FastAPI + WebSockets** service backed by
 | `eth_rpc.py` | Server-side Ethereum JSON-RPC balance and payment verifier (`is_test_environment()`, immediate failure for pending `to=None` contract-creation txs, stale-while-revalidate `get_cached_rpc_health_status()` + zero-I/O `peek_rpc_health_status()`), supporting Mainnet (`chain_id=1`, `RPC_URL_MAINNET` + fallback) and Sepolia (`chain_id=11155111`, `RPC_URL_SEPOLIA`) per Admin `default_balance_chain_id`. |
 | `chat_features_db.py`, `read_markers_db.py` & `public_attachments_db.py` | Atomic pin management (`set_pin` inside `_in_transaction` with advisory/RLock + monotonic timestamps), connection-identity schema caching (`_ready_for`), disappearing timers, mute/archive prefs, announcement-only groups, `is_single_emoji` reaction validator, unread read markers, and Members' room attachments. |
 | `e2ee_db.py` & `e2ee_routes.py` | `/api/e2ee/*` & `/ws/e2ee`: SIWE challenge/verify, permanent `user_id` accounts, case-insensitive unique `@username` (`idx_chat_users_username_lower`), real-time availability check (`GET /account/username/check`), multi-wallet rotation, Ed25519-verified device bundles, atomic OTK & MLS `KeyPackage` claiming, Olm v2 DM relay (with `idx_dm_sender_seq` / `idx_dm_recipient_seq` indexes), RFC 9420 MLS group epoch commits/welcomes, active-member conversation pref guard, `AES-256-GCM` attachment storage (`_resolve_upload_attachment_scope` enforcing DM blocks, active participation, and muted-account rejection), and `E2EERealtimeHub`. |
-| `platform_db.py`, `support_db.py` & `platform_routes.py` | `/api/platform/*`, `/ws/public-chat` & `/ws/member-presence`: USD-denominated platform & paid-group pricing (`/pricing`, `/membership/status`, `/groups/{id}/pricing` with cookie & case-insensitive Bearer support, `/admin/pricing`), on-demand stale balance refresh (`BALANCE_REFRESH_SECS=600`), verified superadmin check on `update_group_policy_endpoint`, cached RPC health on `/admin/overview`, authoritative payment verification, "Talk to admin" support threads (`support_db.py` with connection-identity schema guard), Paid-Member Open Public Chat, single-query `admin_list_users`, access grants, reports, and RBAC admin endpoints. |
+| `platform_db.py`, `support_db.py` & `platform_routes.py` | `/api/platform/*`, `/ws/public-chat` & `/ws/member-presence`: USD-denominated platform membership pricing (`/pricing`, `/membership/status`, `/admin/pricing`), settings-change pause & grace window, multi-linked-wallet & Mainnet-confirmation payment verification, free encrypted groups, on-demand stale balance refresh (`BALANCE_REFRESH_SECS=600`), cached RPC health on `/admin/overview`, "Talk to admin" support threads (`support_db.py` with connection-identity schema guard), Paid-Member Open Public Chat, single-query `admin_list_users`, admin payment search, membership access grants, reports, and RBAC admin endpoints. |
 | `chat_db.py` | PostgreSQL `ThreadedConnectionPool` (`DB_POOL_MIN`/`MAX`, stale socket validation & `purge_idle_connections`) with a SQLite fallback for local development (refuses fallback in production unless `ALLOW_SQLITE_FALLBACK=1`). |
 
 ---
@@ -38,11 +38,13 @@ Copy `backend/.env.example` to `backend/.env`:
 | _(Admin console only)_ | - | Active network, membership price (USD) and payment destination wallet are managed in `/Admin456` (Platform Settings), not by environment variables. |
 | `PAYMENT_PRICE_TOLERANCE_PCT` | Optional | Allowed ETH/USD price movement (%) between quote and on-chain verification (default: `5`). |
 | `ETH_USD_PRICE` / `ETH_PRICE_CACHE_SECS` | Optional | Fallback fixed ETH/USD rate (`2500.0`) and live oracle cache TTL in seconds (`60`). |
-| `DB_POOL_MIN` / `DB_POOL_MAX` | Optional | PostgreSQL pool bounds (`3` / `10`) plus `DB_POOL_VALIDATE_AFTER_SECS` (`5`) and `DB_CONNECT_RETRIES` (`3`). |
-| `AUTH_CACHE_TTL_SEC` | Optional | In-memory TTL in seconds for auth/session lookups (default: `30`). |
+| `DB_POOL_MIN` / `DB_POOL_MAX` | Optional | PostgreSQL pool bounds (`3` / `10`) plus `DB_POOL_VALIDATE_AFTER_SECS` (`25`) and `DB_CONNECT_RETRIES` (`4`). |
+| `AUTH_CACHE_TTL_SEC` | Optional | In-memory TTL in seconds for auth/session/group/policy lookups (default: `30`). |
 | `BALANCE_REFRESH_SECS` | Optional | Minimum age (seconds) before a failed min-ETH group rule triggers an on-demand RPC balance refresh (default: `600`; throttled at `60 s` per member). |
 | `PORT` | No | Uvicorn HTTP & WebSocket server port (default: `10000`). |
-| `RENDER_EXTERNAL_URL` | Optional | Self `/api/ping` keep-alive base URL (auto-set on Render; `KEEP_ALIVE_INTERVAL_SECS=900` / 15 min). Neon PostgreSQL also pings every `NEON_KEEP_ALIVE_INTERVAL_SECS=240` (4 min, under Neon's 5-min auto-suspend). |
+| `RENDER_EXTERNAL_URL` | Optional | Self `/api/ping` keep-alive base URL (auto-set on Render; `KEEP_ALIVE_INTERVAL_SECS=600` / 10 min). Neon PostgreSQL also pings every `NEON_KEEP_ALIVE_INTERVAL_SECS=240` (4 min, under Neon's 5-min auto-suspend). |
+| `PAYMENT_MAINNET_CONFIRMATIONS` | Optional | Minimum block confirmations required on Ethereum Mainnet (`chain_id=1`, default: `3`; Sepolia requires `1`). |
+| `PAYMENT_UPDATE_LOCK_MINUTES` / `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` | Optional | Quote pause duration (`5` min) and prior-settings grace period (`30` min) after changing price, treasury address, or network. |
 | `ADMIN_WALLET_ADDRESSES` | Optional | Comma-separated `0x...` wallet addresses automatically granted the `superadmin` role upon SIWE login. |
 | `ADMIN_TOKEN` | Optional | Break-glass header (`X-Admin-Token`) secret; ignored unless at least 24 characters. |
 | `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` | Optional | Server-only credentials for the `/Admin456` Admin Console login (`POST /api/platform/admin/login`, implemented in `admin_auth.py`). Login fails closed (`503`) if unset. |
@@ -79,7 +81,7 @@ curl http://localhost:10000/api/health
 
 ---
 
-## Automated Test Suite (267 Tests + Live Neon Probe)
+## Automated Test Suite (283 Tests + Live Neon Probe)
 
 Run all backend unit and security integration tests (runs hermetically against isolated in-memory SQLite without touching production Neon data):
 
@@ -88,10 +90,11 @@ TESTING=1 python -m pytest backend -k "not test_neon_conn" -v
 ```
 
 ### Test Suites Included
-- `test_audit_fixes_round2.py` (21 tests): group-policy superadmin privilege check, DM attachment block/participant checks, pricing cookie/lowercase-Bearer auth, former-member pref denial, cached admin RPC health, pending contract-creation failure, concurrent `set_pin` atomicity & object-identity schema cache, keycap/script reaction emoji validation, and test-env detection.
+- `test_audit_fixes_round2.py` (19 tests): DM attachment block/participant checks, pricing cookie/lowercase-Bearer auth, former-member pref denial, cached admin RPC health, pending contract-creation failure, concurrent `set_pin` atomicity & object-identity schema cache, keycap/script reaction emoji validation, and test-env detection.
+- `test_payment_settings_change.py` (15 tests): payment settings change pause/grace window, prior treasury/price/Mainnet carryover (and Sepolia rejection), `"auto"` billing period, admin payment search, and Mainnet 3-confirmation gating.
 - `test_rpc_on_demand.py` (6 tests): on-demand RPC balance refresh on min-ETH group join/retry cooldown, RPC outage fail-closed handling, zero RPC calls during group sends and login, and zero-RPC `/api/health` peek.
 - `test_user_isolation.py` (5 tests): cross-user access isolation across private groups, DMs, attachments, devices, support threads, payment history, and admin routes.
-- `test_paid_membership_and_groups.py` (6 tests), `test_subscriptions.py` (21 tests), `test_verified_payments.py` (16 tests), `test_access_grants.py` (12 tests): USD pricing, monthly/yearly subscriptions, free access grants, and strict on-chain payment verification.
-- `test_platform_features.py` (7 tests), `test_group_invitations.py` (6 tests), `test_group_join_fixes.py` (15 tests), `test_chat_features.py` (19 tests), `test_chat_files.py` (16 tests), `test_public_chat_replies.py` (5 tests), `test_unread_notifications.py` (5 tests): identity, invitations, join requests, pins/timers/polls/reactions, attachments, replies, and unread counters.
-- `test_admin_hardening.py` (16 tests), `test_admin_login.py` (8 tests), `test_admin_stats_and_sessions.py` (22 tests), `test_production_hardening.py` (6 tests), `test_postgres_compat.py` (4 tests): admin security, session limits, overview stats, production DB enforcement, and PostgreSQL compatibility.
-- `test_e2ee_security.py` (7 tests), `test_group_dm_speed.py` (13 tests), `test_send_performance.py` (10 tests), `test_support.py` (6 tests), `test_capacity.py` (15 tests): E2EE security, DM/group speed, support inbox, and capacity estimates.
+- `test_paid_membership_and_groups.py`, `test_subscriptions.py`, `test_verified_payments.py`, `test_access_grants.py`: USD pricing, monthly/yearly subscriptions, free groups, membership access grants, and strict on-chain payment verification.
+- `test_platform_features.py`, `test_group_invitations.py`, `test_group_join_fixes.py`, `test_chat_features.py`, `test_chat_files.py`, `test_public_chat_replies.py`, `test_unread_notifications.py`: identity, invitations, join requests, pins/timers/polls/reactions, attachments, replies, and unread counters.
+- `test_admin_hardening.py`, `test_admin_login.py`, `test_admin_stats_and_sessions.py`, `test_production_hardening.py`, `test_postgres_compat.py`, `test_reliability_fixes.py`: admin security, session limits, overview stats, Render/Neon keep-alive, DB pool/503 recovery, and PostgreSQL compatibility.
+- `test_e2ee_security.py`, `test_group_dm_speed.py`, `test_send_performance.py`, `test_support.py`, `test_capacity.py`: E2EE security, DM/group speed, hot-path caching, support inbox, and capacity estimates.

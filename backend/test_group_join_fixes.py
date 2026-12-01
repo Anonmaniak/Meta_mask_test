@@ -25,24 +25,6 @@ class TestGroupJoinFixes(_Base):
         self.client.post("/api/e2ee/devices/register", json=b, headers=h)
         return acc, d["user"]["user_id"], h
 
-    def test_superadmin_saving_description_keeps_group_paid(self):
-        """The in-app Access Policy form sends no is_paid; that must not turn a paid group free."""
-        self._enable_paywall(usd=0, rate=2000.0)
-        _, _, admin_h, admin_dev = self._make_admin()
-        g = self._create_group(admin_h, admin_dev, is_paid=True, entry_fee_usd=20, visibility="public")
-        gid = g.json()["group"]["group_id"]
-        r = self.client.put(f"/api/platform/groups/{gid}/policy", headers=admin_h, json={
-            "description": "New rules", "visibility": "public", "min_eth_balance_eth": "0", "require_invitation": False})
-        self.assertEqual(r.status_code, 200, r.text)
-        pol = platform_db.get_group_access_policy(gid)
-        self.assertTrue(pol["is_paid"])
-        self.assertEqual(float(pol["entry_fee_usd"]), 20.0)
-        self.assertEqual(pol["description"], "New rules")
-        # Explicitly making it free still works
-        r = self.client.put(f"/api/platform/groups/{gid}/policy", headers=admin_h, json={
-            "description": "Free now", "visibility": "public", "require_invitation": False, "is_paid": False})
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertFalse(platform_db.get_group_access_policy(gid)["is_paid"])
 
     def test_invite_links_are_removed(self):
         """Invite links are gone: creating, listing, revoking and redeeming all answer 410 with a clear message.

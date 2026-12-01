@@ -419,26 +419,6 @@ class TestChatFeatures(_Fixtures):
         self._set_platform_until(other["uid"], timedelta(days=2))
         self.assertEqual(self.client.get("/api/platform/reminders", headers=other["h"]).json()["reminders"], [])
 
-    def test_paid_group_reminder(self):
-        self._enable_paywall(usd=0)
-        admin, m = self._member(admin=True), self._member()
-        gid = self._create_group(admin["h"], admin["dev"], is_paid=True, entry_fee_usd=20, visibility="public").json()["group"]["group_id"]
-        until = (platform_db._now() + timedelta(hours=20)).isoformat()
-        self._sql("INSERT INTO member_subscriptions (user_id, scope_type, scope_id, paid_until, last_period, updated_at) "
-                  "VALUES (?, 'group', ?, ?, 'monthly', ?)", (m["uid"], gid, until, until))
-        platform_db.auth_cache.invalidate_all()
-        # not in the group yet: nothing to remind about
-        self.assertEqual(self.client.get("/api/platform/reminders", headers=m["h"]).json()["reminders"], [])
-        self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"])
-        epoch = e2ee_db.get_mls_group(gid)["current_epoch"]
-        self.client.post(f"/api/e2ee/groups/{gid}/commits", headers=admin["h"], json={
-            "committer_device_id": admin["dev"], "expected_epoch": epoch, "commit_type": "add",
-            "mls_commit_b64": _b64(secrets.token_bytes(96)),
-            "added_members": [{"user_id": m["uid"], "device_id": m["dev"], "role": "member"}],
-            "welcomes": [{"target_user_id": m["uid"], "target_device_id": m["dev"], "mls_welcome_b64": _b64(secrets.token_bytes(120))}]})
-        rs = self.client.get("/api/platform/reminders", headers=m["h"]).json()["reminders"]
-        self.assertEqual([(r["scope_type"], r["scope_id"], r["stage"]) for r in rs], [("group", gid, "1d")])
-        self.assertEqual(rs[0]["name"], "VIP Alpha Traders")
 
     def test_deleting_a_group_clears_its_chat_settings(self):
         admin, a = self._member(admin=True), self._member()

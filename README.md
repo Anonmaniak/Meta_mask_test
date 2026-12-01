@@ -1,6 +1,6 @@
 # Zyphra.in — Ethereum Wallet-Linked Real-Time Chat Platform
 
-**Zyphra.in** is a full-stack, real-time messaging platform linking **Ethereum wallets (MetaMask via EIP-4361 SIWE)** to **permanent internal user identities (`usr_<uuid>`)**, **an Admin-controlled Ethereum platform admission paywall with USD conversion**, **paid groups**, **verified on-chain payments**, **Open Public Chat**, **Olm v2 Double Ratchet Private Chat**, and **IETF RFC 9420 MLS Encrypted Group Chat**.
+**Zyphra.in** is a full-stack, real-time messaging platform linking **Ethereum wallets (MetaMask via EIP-4361 SIWE)** to **permanent internal user identities (`usr_<uuid>`)**, **an Admin-controlled Ethereum platform admission paywall with USD conversion**, **verified on-chain payments**, **Open Public Chat**, **Olm v2 Double Ratchet Private Chat**, and **IETF RFC 9420 MLS Encrypted Group Chat**.
 
 > **Scope & Security Notice**: Zyphra.in is a pure **chat platform** backed by **Neon PostgreSQL** with client-side End-to-End Encryption (E2EE) for private and group conversations. The platform incorporates a **server-side verified on-chain payment record system** (`payment_records`) where transactions are validated on-chain against an Admin-controlled authorized treasury destination. Zero custodial private keys or payment secrets are stored on the server. Private 1-to-1 chats and group conversations use client-side E2EE, whereas Open Public Chat is intentionally public, non-confidential, and moderated.
 
@@ -23,19 +23,20 @@
    - **USD-Anchored Pricing**: Administrators configure the platform admission fee in US Dollars (`platform_entry_fee_usd`, default `$0` (free) until set in `/Admin456`; no environment variable).
    - **Live ETH/USD Price Oracle (`price_oracle.py`)**: Quotes convert the USD fee into ETH at the live spot rate (Coinbase, with Kraken as fallback, cached briefly and falling back to `eth_usd_price` if live sources are unreachable). On-chain verification (`POST /api/platform/payments/verify`) applies `PAYMENT_PRICE_TOLERANCE_PCT` (default `5%`) for price movement between quote and confirmation.
    - **Welcome Gate, First-Visit Splash & Admission Paywall**: First-time visitors see the `1 in 10,000` dot-field `WelcomeSplash` once per browser, followed by `WelcomeGate` (`Welcome to Zyphra.in — For 1% of 1%`) with zero page overflow until MetaMask is connected and platform admission is verified via `PlatformAdmissionModal.tsx`.
-4. **Paid Groups with USD Entry Fees**
-   - **Admin Paid Group Tagging**: Administrators can designate any group as "Paid Members Only" (`is_paid: true`) and assign an individual entry fee in USD (`entry_fee_usd`, migration `007`).
-   - **In-App Fee Display & Admission Modal**: Discoverable paid groups display their fee in USD and live ETH equivalent. Members wishing to join are prompted with `PaidGroupAdmissionModal.tsx` to pick a **monthly or yearly** plan, and access is granted for that period once the on-chain transaction is verified with `purpose: "group_entry"`. Without an active group subscription a member cannot join, send or read in a paid group.
+4. **Free Groups, Payment Settings Grace Period & Tx-Hash Recovery**
+   - **Groups Are Always Free**: Group payments and `PaidGroupAdmissionModal` have been removed—membership is the only paid tier (`monthly` 30-day or `yearly` 365-day). Legacy `group_entry` records are preserved in payment history, and groups still enforce optional `min_eth_balance_wei` policies and `invite_only` vs `public` visibility.
+   - **Payment Settings Grace Period & Confirmations**: Changing the price, treasury destination, or network pauses new quotes for `PAYMENT_UPDATE_LOCK_MINUTES` (default `5` min) while accepting in-flight payments sent under the prior settings for `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` (default `30` min; Sepolia is never accepted once Mainnet is active). Mainnet payments wait for `PAYMENT_MAINNET_CONFIRMATIONS` (default `3`), while Sepolia confirms in `1`.
+   - **MetaMask "Speed up" Recovery (`PasteTxHash.tsx`)**: Members whose transaction was replaced or left pending can paste the new `0x...` hash on the Membership page or in `PlatformAdmissionModal` (`billing_period="auto"` automatically grants yearly when the amount covers a year).
 5. **Clean Membership Status & Streamlined Topbar (`Header.tsx`)**
    - Legacy `Level 7+` UI, routes, and qualification logic have been completely removed across the backend and frontend in favor of clean **Paid Member** / **Member** status.
    - For signed-in members, a clickable Paid Amount pill (`.topbar-paid-badge`) directly to the left of the circular theme toggle displays their total verified ETH paid (`Paid: <amount> ETH`) and navigates to Membership/Payments; the circular theme toggle button sits next to `Settings` (and next to `Connect MetaMask` when disconnected), and the Account Pill dropdown displays only the clickable profile header (`View & Edit Profile →`) and `Disconnect Wallet`.
    - Active Ethereum Network switching (`Ethereum Mainnet (1)` / `Sepolia Testnet (11155111)`) is exclusively controlled by administrators inside `/Admin456`.
 6. **Server-Side Verified Payment Record System**
-   - Authoritative `payment_records` storage tracking `payment_id`, `user_id`, `wallet_address`, `amount_atomic`, `currency`, `network`, `chain_id`, `status`, `transaction_reference`, `purpose` (`platform_entry` vs `group_entry`), `target_id`, and verification timestamps.
+   - Authoritative `payment_records` storage tracking `payment_id`, `user_id`, `wallet_address`, `amount_atomic`, `currency`, `network`, `chain_id`, `status`, `transaction_reference`, `purpose` (`platform_entry`; legacy `group_entry` preserved for history), `target_id`, and verification timestamps.
    - **Strict On-Chain Verification**:
-     1. Transaction succeeded on-chain (`status == 1`).
-     2. Sender matches the authenticated user's wallet address.
-     3. Recipient matches the server-controlled authorized treasury destination (`authorized_payment_destination`).
+     1. Transaction succeeded on-chain (`status == 1`, with `PAYMENT_MAINNET_CONFIRMATIONS=3` on Mainnet).
+     2. Sender matches any active linked wallet of the authenticated user (`allowed_senders`).
+     3. Recipient matches the server-controlled authorized treasury destination (`authorized_payment_destination`, plus prior destination during the 30-min settings-change grace window).
      4. Transaction is on an allowed chain/network.
    - **Strict Idempotency & Anti-Replay**: Database uniqueness on `transaction_reference` ensures a transaction is never counted twice.
    - **Fail-Closed Security**: Missing or invalid treasury configuration, wrong recipients, or RPC failures fail closed.
@@ -51,7 +52,7 @@
 8. **High-Security E2EE Private & Group Messaging**
    - **Member-Gated `+Add` Control**: Connected members click **`+Add`** to either **Create Group** (RFC 9420 MLS) or **Chat Individual** (Olm v2 1-to-1).
    - **1-to-1 & Multi-Device Private Chat**: Matrix Foundation **Vodozemac** (`@towns-protocol/vodozemac@0.1.0`) Olm v2 Double Ratchet (`X25519` + `Ed25519`), integrated `@username` directory, infinite cursor pagination (`after_seq`), 60-digit Safety Numbers, interactive Short Authentication Strings (SAS), opt-in read receipts, and peer blocking.
-   - **Encrypted Group Chat**: **IETF RFC 9420 MLS** (`ts-mls@1.6.4`) TreeKEM ratcheting with strict pre-join secrecy (`epoch >= joined_epoch`), post-removal rekeying, optimistic concurrency (`HTTP 409` epoch reconciliation), **Leave Group**, integrated public group discovery & invite-code redemption, join-request queues, and server-enforced **Paid Group / Minimum ETH** access policies.
+   - **Encrypted Group Chat**: **IETF RFC 9420 MLS** (`ts-mls@1.6.4`) TreeKEM ratcheting with strict pre-join secrecy (`epoch >= joined_epoch`), post-removal rekeying, optimistic concurrency (`HTTP 409` epoch reconciliation), **Leave Group**, integrated public group discovery, join-request queues, and server-enforced **Minimum ETH** access policies (all groups are free).
    - **Encrypted File Attachments & Local Vault**: On-device `AES-256-GCM` + `SHA-256` encrypted attachments (`e2eeAttachmentCrypto.ts`) with 14 MB limit, and non-extractable WebCrypto IndexedDB key storage (`e2eeVault.ts`) with inflight promise deduplication. (The paperclip attachment icon is hidden across all chats in the current UI via `canAttach = false` to keep conversations streamlined).
 9. **"Contact Admin" Support Conversations (`/support`)**
    - Dedicated **Contact Admin** tab (`/support`, `SupportView.tsx` + `SupportConversation.tsx`) with unread reply badge in the top navigation bar, allowing signed-in users (paid or unpaid) to open up to 5 concurrent support threads (`support_threads`, `support_messages`) and receive live `support_reply` notifications.
@@ -61,8 +62,8 @@
     - **Profile**: Accessed by clicking the profile header (`View & Edit Profile →`) in the Account Pill dropdown. Provides permanent identity review (`usr_...`), `@username` editor with real-time availability check, bio, and chronological audit trails for username and wallet changes.
 11. **Login-Gated Admin Console (`/Admin456`) & Live Polling Dashboard**
     - Standalone **`/Admin456`** page (unlinked from the public UI) protected by server-side `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` verification (`admin_auth.py`: constant-time comparison, global brute-force slowdown (no IP is ever read, and no lockout), 256-bit hashed sessions with idle/absolute expiry).
-    - **8-Tab RBAC Console** (`Overview`, `Users & Wallets`, `Groups & Policies` with monthly + yearly paid-group prices, `Payments` with Retry for stuck payments, `Moderation & Reports`, `Support Inbox`, `Platform Settings`, `Audit Logs`) with **automatic 5-second background polling** (no manual Refresh button needed) and instant single-query user filtering (`admin_list_users`).
-    - Role-based administrators (`superadmin`, `moderator`) configure **Active Ethereum Network** (`Ethereum Mainnet (1)` vs `Sepolia Testnet (11155111)` selecting `RPC_URL_MAINNET` / `RPC_URL_SEPOLIA`), **`Username change Hrs`**, monthly + yearly USD membership pricing (`platform_entry_fee_usd`, `platform_yearly_fee_usd`), live/fixed ETH valuation (`use_live_eth_price`, `eth_usd_price`), authorized treasury destination, paid group tagging with monthly + yearly USD prices, **Support Inbox**, public chat moderation, user mutes/suspensions, group access policies, abuse reports, and `audit_logs`.
+    - **RBAC Console** (`Overview`, `Users & Wallets`, `Groups & Policies`, `Payments` with search by `@username`/wallet/tx hash + Retry, `Free access` for membership, `Moderation & Reports`, `Support Inbox`, `Platform Settings`, `Activity log`) with **automatic 5-second background polling** (no manual Refresh button needed) and instant single-query user filtering (`admin_list_users`).
+    - Role-based administrators (`superadmin`, `moderator`) configure **Active Ethereum Network** (`Ethereum Mainnet (1)` vs `Sepolia Testnet (11155111)` selecting `RPC_URL_MAINNET` / `RPC_URL_SEPOLIA`), **`Username change Hrs`**, monthly + yearly USD membership pricing (`platform_entry_fee_usd`, `platform_yearly_fee_usd`), live/fixed ETH valuation (`use_live_eth_price`, `eth_usd_price`), authorized treasury destination, **Support Inbox**, public chat moderation, user mutes/suspensions, group access policies, abuse reports, and `audit_logs`.
     - **Reorganized Platform Settings UI**: Structured into 3 clear cards with uniform 42px controls and `align-items: start`: (1) **Usernames & Identity** (cooldown hours & quarantine days), (2) **Members' Room** (max length, edit window, and retention days with live WebSocket sync to connected clients), and (3) **Membership, Pricing & Payments** (network toggle, treasury destination, USD pricing, and live ETH oracle toggles).
 12. **Cold-Start, Smart Polling & On-Demand RPC Resilience**
     - Frontend `warmUpBackend()` (`GET /api/health?deep=1`) wakes Neon/Render on page load while skipping hidden-tab health polls; `resilientFetch.ts` automatically retries idempotent `GET`/`HEAD`/`OPTIONS` requests with backoff (`onWake` reconnects WebSockets immediately on online/tab focus); `e2eeRealtime.ts` tracks live `/ws/e2ee` authentication so `Chat.tsx` polls every `30 s` as a safety net while connected and drops to `4.5 s` only when disconnected.
@@ -85,19 +86,19 @@ MetaMask_chatonly/
 │   ├── public_attachments_db.py # Members' room non-encrypted attachment storage & retention purge
 │   ├── e2ee_db.py               # Permanent identity, SIWE sessions, Olm prekeys, MLS group store & DM sender/recipient indexes
 │   ├── e2ee_routes.py           # /api/e2ee/* REST endpoints + /ws/e2ee hub (active-member pref guard, DM upload block/participant check)
-│   ├── platform_db.py           # Admission paywall, paid groups, on-demand balance refresh, access grants, Open Chat, RBAC & audit DB
+│   ├── platform_db.py           # Admission paywall, on-demand balance refresh, access grants, Open Chat, RBAC & audit DB
 │   ├── platform_routes.py       # /api/platform/* REST endpoints + /ws/public-chat & /ws/member-presence
 │   ├── support_db.py            # "Talk to admin" support threads & messages persistence
 │   ├── chat_db.py               # Database connection pool (PostgreSQL / SQLite fallback)
 │   ├── migrations/              # Versioned PostgreSQL SQL migrations (001 through 015)
 │   ├── run_migrations.py        # Idempotent PostgreSQL migration runner & default settings seeder
-│   └── test_*.py                # 267 automated backend unit & end-to-end security integration tests (+1 live Neon test)
+│   └── test_*.py                # 283 automated backend unit & end-to-end security integration tests (+1 live Neon test)
 ├── frontend/                    # React 19 + TypeScript + Tailwind CSS v4 + Vite 8 SPA
 │   ├── public/favicon.svg       # Circular brass "Z" browser tab favicon
-│   ├── src/components/          # Responsive UI: WelcomeGate/Splash, Header, Messages, Membership, Contact Admin, Settings & /Admin456
+│   ├── src/components/          # Responsive UI: WelcomeGate/Splash, Header, Messages, Membership, PasteTxHash, Contact Admin, Settings & /Admin456
 │   ├── src/services/            # SIWE, Web3, Payments, Pricing, Olm v2, RFC 9420 MLS, Vault, deviceProvisioning/Revocation, chatEvents, e2eeRealtime & resilientFetch
 │   ├── vercel.json              # SPA route rewrite rules (/, /settings, /payments, /support, /Admin456)
-│   └── tests/                   # 56 automated Node.js cryptographic, vault, CSP, notification, chat-event, revocation & sync tests
+│   └── tests/                   # 62 automated Node.js cryptographic, vault, CSP, notification, chat-event, revocation & sync tests
 └── docs/                        # Threat model, system architecture, API reference, and workflows
 ```
 
@@ -127,10 +128,10 @@ npm run dev
 
 ### 3. Run All Automated Tests
 ```bash
-# Backend (267 unit/integration tests across permanent identity, SIWE, verified payments, paid membership/groups, RPC on-demand, data isolation, chat features, Olm v2, MLS, /Admin456 login & RBAC)
+# Backend (283 unit/integration tests across permanent identity, SIWE, verified payments, payment settings grace, free groups, RPC on-demand, data isolation, chat features, Olm v2, MLS, /Admin456 login & RBAC)
 TESTING=1 python -m pytest backend -k "not test_neon_conn" -q
 
-# Frontend (56 cryptographic, vault, revocation, MLS, sync, CSP, notification & chat-event tests + linter + production build)
+# Frontend (62 cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event tests + linter + production build)
 npm --prefix frontend test
 npm --prefix frontend run lint
 npm --prefix frontend run build

@@ -285,7 +285,9 @@ class PaymentVerifyRequest(StrictModel):
     chain_id: Optional[int] = Field(None, ge=1)
     purpose: Optional[str] = Field("platform_entry", max_length=32)
     group_id: Optional[str] = Field(None, max_length=128)
-    billing_period: Optional[str] = Field("monthly", pattern=r"^(monthly|yearly)$")
+    # "auto" (used by "Paste your transaction hash"): yearly if the amount covers the yearly price,
+    # otherwise monthly, so a member never gets fewer days than they paid for.
+    billing_period: Optional[str] = Field("monthly", pattern=r"^(monthly|yearly|auto)$")
 
 
 class GroupPolicyUpdateRequest(StrictModel):
@@ -734,7 +736,9 @@ async def open_public_chat_websocket(websocket: WebSocket):
         return
     # Premium-only stream: the first frame must authenticate a PAID member
     # ({"type": "auth", "token": "<session token>"}), unless a session cookie/header is present.
-    sess_uid = _extract_ws_session_user_id(websocket)
+    # Database lookups run in a worker thread: calling them directly here would block the
+    # event loop, freezing every other request on the server while the query runs.
+    sess_uid = await asyncio.to_thread(_extract_ws_session_user_id, websocket)
     if not sess_uid:
         try:
             first = await asyncio.wait_for(websocket.receive_json(), timeout=10.0)
@@ -742,12 +746,12 @@ async def open_public_chat_websocket(websocket: WebSocket):
             await websocket.close(code=4401)
             return
         tok = str(first.get("token") or "") if isinstance(first, dict) and first.get("type") == "auth" else ""
-        sess = e2ee_db.get_session_by_token(tok) if tok else None
+        sess = await asyncio.to_thread(e2ee_db.get_session_by_token, tok) if tok else None
         sess_uid = sess["user_id"] if sess else None
     if not sess_uid:
         await websocket.close(code=4401)
         return
-    if not platform_db.has_user_paid_platform_entry(sess_uid):
+    if not await asyncio.to_thread(platform_db.has_user_paid_platform_entry, sess_uid):
         await websocket.close(code=4402)
         return
     initial_member: Optional[str] = f"user:{sess_uid}"
@@ -773,7 +777,8 @@ async def open_public_chat_websocket(websocket: WebSocket):
                 })
             elif mtype == "presence_status":
                 w_norm = _normalize_wallet_addr(msg.get("wallet_address"))
-                realtime_hub.set_public_member_wallet(websocket, w_norm)
+                ident = await realtime_hub.resolve_identity_async(w_norm) if w_norm else None
+                realtime_hub.set_public_member_wallet(websocket, ident)
                 await realtime_hub.broadcast_public_presence()
     except (WebSocketDisconnect, Exception):
         pass
@@ -794,13 +799,16 @@ async def member_system_presence_websocket(websocket: WebSocket):
         return
     registered = False
     try:
-        sess_uid = _extract_ws_session_user_id(websocket)
+        sess_uid = await asyncio.to_thread(_extract_ws_session_user_id, websocket)
         raw_first = await asyncio.wait_for(websocket.receive_json(), timeout=10.0)
         if not isinstance(raw_first, dict) or raw_first.get("type") != "member_online":
             await websocket.close(code=4401)
             return
         w_norm = _normalize_wallet_addr(raw_first.get("wallet_address"))
-        ident = w_norm or (f"user:{sess_uid}" if sess_uid else None)
+        if w_norm:
+            ident = await realtime_hub.resolve_identity_async(w_norm)
+        else:
+            ident = f"user:{sess_uid}" if sess_uid else None
         if not ident:
             await websocket.close(code=4401)
             return
@@ -826,7 +834,8 @@ async def member_system_presence_websocket(websocket: WebSocket):
             elif mtype == "member_online":
                 next_w = _normalize_wallet_addr(msg.get("wallet_address"))
                 if next_w:
-                    realtime_hub.register_member_presence(websocket, next_w)
+                    next_ident = await realtime_hub.resolve_identity_async(next_w)
+                    realtime_hub.register_member_presence(websocket, next_ident)
                     await realtime_hub.broadcast_public_presence()
     except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
         pass
@@ -1050,6 +1059,42 @@ def verify_my_wallet_balance_via_rpc(
 # AUTHORITATIVE SERVER-SIDE VERIFIED PAYMENT RECORDS
 # ============================================================================
 
+def _allowed_chains_with_previous(prev: Optional[Dict[str, Any]]) -> List[int]:
+    """The active network, plus the previous one shortly after the admin switched networks."""
+    chains = list(platform_db.get_allowed_payment_chain_ids())
+    # Only real-money Mainnet is carried over. After switching FROM the Sepolia test network to Mainnet,
+    # free test ETH must never be accepted, not even for a minute.
+    if 1 in platform_db.previous_chain_ids(prev) and 1 not in chains:
+        chains.append(1)
+    return chains
+
+
+def _accepted_destinations(current: Optional[str], prev: Optional[Dict[str, Any]]) -> List[str]:
+    """The treasury address, plus the previous one shortly after the admin changed it."""
+    out = [current] if current else []
+    for old in platform_db.previous_destinations(prev):
+        if Web3.is_address(old) and old.lower() not in {d.lower() for d in out}:
+            out.append(old)
+    return out
+
+
+def _previous_plan_wei(prev: Optional[Dict[str, Any]], period: str) -> int:
+    try:
+        return int((prev or {}).get(f"{period}_wei") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _active_wallets_of(user: Optional[Dict[str, Any]]) -> List[str]:
+    """Wallets a member may pay from: every wallet actively linked to the account."""
+    out: List[str] = []
+    for w in (user or {}).get("wallets") or []:
+        addr = (w or {}).get("wallet_address")
+        if addr and (w.get("status") or "active") == "active":
+            out.append(addr)
+    return out
+
+
 @router.post("/payments/verify")
 def submit_and_verify_payment(
     payload: PaymentVerifyRequest,
@@ -1080,9 +1125,12 @@ def submit_and_verify_payment(
     clean_ref = payload.transaction_reference.strip().lower()
     settings = platform_db.get_platform_settings()
     cid = int(payload.chain_id or settings.get("default_balance_chain_id") or 1)
+    # Settings in force before the admin's last change (only shortly after a change): a payment that
+    # was already on its way to the old address / network / price is still accepted.
+    prev_settings = platform_db.get_previous_payment_settings()
 
     # 1. Enforce allowed chain / network
-    allowed_chains = platform_db.get_allowed_payment_chain_ids()
+    allowed_chains = _allowed_chains_with_previous(prev_settings)
     if cid not in allowed_chains:
         logger.warning("Payment verification rejected: chain_id %s is not in allowed chains %s", cid, allowed_chains)
         try:
@@ -1117,6 +1165,7 @@ def submit_and_verify_payment(
 
     # 2. Enforce authorized payment destination (Fail closed if missing or invalid)
     authorized_dest = platform_db.get_authorized_payment_destination()
+    accepted_dests = _accepted_destinations(authorized_dest, prev_settings)
     if not authorized_dest or not Web3.is_address(authorized_dest):
         logger.error(
             "Payment verification fail-closed: server authorized payment destination is missing or invalid (%s)",
@@ -1157,38 +1206,59 @@ def submit_and_verify_payment(
 
     # 3. Create or fetch payment submission record (enforces unique transaction reference)
     req_purpose = payload.purpose or "platform_entry"
-    if req_purpose not in ("platform_entry", "group_entry"):
+    req_group_id = payload.group_id
+    legacy_group = None
+    if req_purpose == "group_entry":
+        # Groups are free now and the app no longer asks for group payments. But ETH that an older
+        # version of the app already sent for a group must never vanish: it is confirmed and RECORDED
+        # (member's history + admin Payments, so the admin can refund it). It unlocks nothing.
+        existing_rec = platform_db.get_payment_by_tx_ref(clean_ref)
+        if existing_rec and existing_rec.get("user_id") == uid and existing_rec.get("purpose") != "group_entry":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This transaction was submitted as a membership payment.",
+            )
+        legacy_group = existing_rec if (existing_rec and existing_rec.get("user_id") == uid) else {}
+        req_group_id = legacy_group.get("target_id") or req_group_id
+    elif req_purpose != "platform_entry":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="purpose must be 'platform_entry' or 'group_entry'",
+            detail="purpose must be 'platform_entry'",
         )
-    req_group_id = payload.group_id
+    auto_period = (payload.billing_period == "auto") and not legacy_group
     try:
-        req_period = platform_db.normalize_billing_period(payload.billing_period)
+        req_period = platform_db.normalize_billing_period(
+            (legacy_group.get("metadata") or {}).get("billing_period") or payload.billing_period
+            if legacy_group
+            else ("monthly" if auto_period else payload.billing_period)
+        )
     except ValueError as pe:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(pe))
     req_wei = 0
+    if legacy_group:
+        try:  # minimum stored when it was first submitted (none stored = 0: the money is just recorded)
+            req_wei = int(((legacy_group.get("metadata") or {}).get("required_wei")) or 0)
+        except (TypeError, ValueError):
+            req_wei = 0
     grp_pol: Optional[Dict[str, Any]] = None
+    yearly_req_wei = 0  # only used with billing_period "auto"
     if req_purpose == "platform_entry":
         # Minimum acceptable payment = the chosen plan's USD price in ETH, minus a small tolerance
         # for ETH price movement between the quote and the transaction being mined.
         tol_pct = float(os.getenv("PAYMENT_PRICE_TOLERANCE_PCT", "5"))
-        quoted_wei = int(platform_db.get_platform_pricing()["plans"][req_period]["wei"] or 0)
-        req_wei = int(quoted_wei * (100.0 - tol_pct) / 100.0)
-    if req_purpose == "group_entry":
-        if not req_group_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="group_id is required when purpose is group_entry",
-            )
-        grp_pol = platform_db.get_group_pricing(req_group_id)
-        if not grp_pol.get("is_paid"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This group is free; no entry payment is needed.",
-            )
-        tol_pct_g = float(os.getenv("PAYMENT_PRICE_TOLERANCE_PCT", "5"))
-        req_wei = int(int(grp_pol["plans"][req_period]["wei"] or 0) * (100.0 - tol_pct_g) / 100.0)
+        plans_now = platform_db.get_platform_pricing()["plans"]
+
+        def _min_for(period: str) -> int:
+            quoted = int(plans_now[period]["wei"] or 0)
+            # Just after a price change, a member who paid the old quoted price is still accepted.
+            prev_w = _previous_plan_wei(prev_settings, period)
+            if prev_w > 0 and quoted > 0:
+                quoted = min(quoted, prev_w)
+            return int(quoted * (100.0 - tol_pct) / 100.0)
+
+        req_wei = _min_for(req_period)
+        if auto_period:
+            yearly_req_wei = _min_for("yearly")
 
     try:
         payment, created = platform_db.create_or_submit_payment_record(
@@ -1224,6 +1294,17 @@ def submit_and_verify_payment(
             "user": e2ee_db.get_user_by_id(uid),
         }
 
+    # The ETH price can move while a transaction waits to be mined. If this payment was already
+    # submitted for the same period, keep the lower of the two minimums so a member who paid the
+    # quoted amount is not failed just because ETH rose (or the admin raised the price) meanwhile.
+    try:
+        prev_meta = payment.get("metadata") or {}
+        prev_req = int(prev_meta.get("required_wei") or 0)
+        if prev_req > 0 and prev_meta.get("billing_period") == req_period:
+            req_wei = min(req_wei, prev_req)
+    except (TypeError, ValueError):
+        pass
+
     # Remember the minimum amount + period on the record: every later verification (including the admin
     # retry button) enforces exactly this, so an under-payment can never be credited.
     try:
@@ -1239,6 +1320,8 @@ def submit_and_verify_payment(
             expected_sender=user_wallet,
             expected_recipient=authorized_dest,
             allowed_chain_ids=allowed_chains,
+            allowed_senders=_active_wallets_of(user),
+            allowed_recipients=accepted_dests,
         )
     except eth_rpc.EthereumRpcUnavailableError as rpc_err:
         logger.warning("Payment RPC service unavailable for tx %s: %s", clean_ref, rpc_err)
@@ -1299,7 +1382,7 @@ def submit_and_verify_payment(
     try:
         if v_res.get("status") == "verified":
             recip = v_res.get("recipient_address")
-            if recip and recip.lower() != authorized_dest.lower():
+            if recip and recip.lower() not in {d.lower() for d in accepted_dests}:
                 failed_record = platform_db.record_failed_payment(
                     payment_id=payment["payment_id"],
                     error_message=f"Recipient mismatch (expected {authorized_dest}, found {recip})",
@@ -1329,6 +1412,11 @@ def submit_and_verify_payment(
                         "payment": failed_record,
                         "reason": f"Insufficient payment: expected at least {need_eth} ETH",
                     }
+
+            # "auto": the amount covers a year, so it buys a year (never fewer days than paid for).
+            if auto_period and yearly_req_wei > 0 and int(v_res.get("amount_atomic") or 0) >= yearly_req_wei:
+                req_period = "yearly"
+                platform_db.set_payment_requirement(payment["payment_id"], yearly_req_wei, "yearly")
 
             verified_record = platform_db.record_verified_payment(
                 payment_id=payment["payment_id"],
@@ -1409,10 +1497,13 @@ def get_my_payment_history(
 @router.get("/admin/payments")
 def admin_list_payments_endpoint(
     limit: int = Query(100, ge=1, le=300),
-    status: Optional[str] = Query(None),
+    status: Optional[str] = Query(None, max_length=16),
+    q: Optional[str] = Query(None, max_length=100),
     _admin_ctx: Dict[str, Any] = Depends(require_moderator),
 ):
-    records = platform_db.admin_list_payment_records(limit=limit, status_filter=status)
+    """Every payment with who paid (@username) and the wallet it came from. `q` searches by
+    @username, wallet, transaction hash or user id."""
+    records = platform_db.admin_list_payment_records(limit=limit, status_filter=status, query=q)
     return {"payments": records, "count": len(records)}
 
 
@@ -1427,6 +1518,8 @@ def admin_retry_payment_verification_endpoint(
 
     if record["status"] == "verified":
         return {"success": True, "already_verified": True, "payment": record}
+    # An old group payment (from before groups became free) can still be confirmed, so money that was
+    # really sent is recorded in the member's history. It unlocks nothing extra: groups are free.
 
     if int(record.get("retry_count") or 0) >= 10:
         raise HTTPException(
@@ -1444,7 +1537,9 @@ def admin_retry_payment_verification_endpoint(
             detail="Authorized payment destination is not configured by administrator. Cannot verify payment.",
         )
 
-    allowed_chains = platform_db.get_allowed_payment_chain_ids()
+    retry_prev = platform_db.get_previous_payment_settings()
+    allowed_chains = _allowed_chains_with_previous(retry_prev)
+    retry_dests = _accepted_destinations(authorized_dest, retry_prev)
     if cid not in allowed_chains:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1458,6 +1553,8 @@ def admin_retry_payment_verification_endpoint(
             expected_sender=record.get("wallet_address"),
             expected_recipient=authorized_dest,
             allowed_chain_ids=allowed_chains,
+            allowed_senders=_active_wallets_of(e2ee_db.get_user_by_id(record.get("user_id") or "")),
+            allowed_recipients=retry_dests,
         )
     except eth_rpc.EthereumRpcUnavailableError as rpc_err:
         platform_db.record_pending_payment_retry(payment_id, error_message=str(rpc_err))
@@ -1501,10 +1598,7 @@ def admin_retry_payment_verification_endpoint(
             except ValueError:
                 p_period = "monthly"
             tol = float(os.getenv("PAYMENT_PRICE_TOLERANCE_PCT", "5"))
-            if record.get("purpose") == "group_entry" and record.get("target_id"):
-                base_wei = int(platform_db.get_group_pricing(record["target_id"])["plans"][p_period]["wei"] or 0)
-            else:
-                base_wei = int(platform_db.get_platform_pricing()["plans"][p_period]["wei"] or 0)
+            base_wei = int(platform_db.get_platform_pricing()["plans"][p_period]["wei"] or 0)
             stored_req = int(base_wei * (100.0 - tol) / 100.0)
         if stored_req > 0 and int(v_res.get("amount_atomic") or 0) < stored_req:
             updated = platform_db.record_failed_payment(
@@ -1637,38 +1731,7 @@ def update_group_policy_endpoint(
 
     min_wei = _eth_or_wei_to_wei_str(payload.min_eth_balance_wei, payload.min_eth_balance_eth)
 
-    # Only the platform's superadmin decides whether a group is paid and what it costs.
-    # Group owners can still edit everything else; their payment fields are ignored.
-    is_superadmin = admin_verified or platform_db.get_admin_role(actor_uid) == "superadmin"
-    current = platform_db.get_group_access_policy(group_id)
-    if is_superadmin:
-        eff_paid = bool(current.get("is_paid")) if payload.is_paid is None else bool(payload.is_paid)
-        eff_fee_eth = (
-            str(current.get("entry_fee_eth") or "0") if payload.entry_fee_eth is None else str(payload.entry_fee_eth or "0")
-        )
-        eff_fee_usd = payload.entry_fee_usd
-        if eff_paid and eff_fee_usd is None and float(eff_fee_eth or 0) <= 0:
-            try:
-                eff_fee_usd = float(current.get("entry_fee_usd") or 0) or None  # keep the existing price
-            except Exception:
-                eff_fee_usd = None
-    else:
-        wants_paid = bool(payload.is_paid)
-        changes_fee = payload.entry_fee_usd is not None and float(payload.entry_fee_usd) != float(
-            current.get("entry_fee_usd") or 0
-        )
-        if wants_paid and (not current.get("is_paid") or changes_fee):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the platform admin can make a group paid or change its price.",
-            )
-        eff_paid = bool(current.get("is_paid"))
-        eff_fee_eth = str(current.get("entry_fee_eth") or "0")
-        try:
-            usd_now = float(current.get("entry_fee_usd") or 0)
-        except Exception:
-            usd_now = 0.0
-        eff_fee_usd = usd_now if usd_now > 0 else None
+    # Groups are always free: any price fields an older app version still sends are ignored.
 
     try:
         pol = platform_db.upsert_group_access_policy(
@@ -1678,11 +1741,6 @@ def update_group_policy_endpoint(
             min_eth_balance_wei=min_wei,
             require_invitation=payload.require_invitation,
             actor_user_id=actor_uid,
-            is_paid=eff_paid,
-            entry_fee_eth=eff_fee_eth,
-            entry_fee_usd=eff_fee_usd,
-            # Only the platform admin sets prices; group owners' payload is ignored (None = keep current).
-            entry_fee_yearly_usd=payload.entry_fee_yearly_usd if is_superadmin else None,
         )
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
@@ -2025,8 +2083,11 @@ def admin_grant_access_endpoint(
     admin_ctx: Dict[str, Any] = Depends(require_superadmin),
 ):
     """Admin456: let a member in without paying. Superadmin only, because it gives away paid access."""
-    if payload.scope_type == "group" and not payload.group_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose a group for a group grant.")
+    if payload.scope_type == "group":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Groups are free, so free access can only be given for the membership.",
+        )
     try:
         grant = platform_db.grant_access(
             user_id=payload.user_id,
@@ -2320,19 +2381,9 @@ def get_membership_status(ctx: Dict[str, Any] = Depends(require_authenticated_se
     ext = platform_db.get_extended_user_fields(uid)
     pricing = platform_db.get_platform_pricing()
     platform_sub = platform_db.get_subscription(uid, "platform", "platform")
-    subs = platform_db.list_user_subscriptions(uid)
     total_verified_wei = platform_db.get_user_verified_payment_total_wei(uid)
     free_grants = platform_db.list_user_access_grants(uid)
     platform_grant = next((g for g in free_grants if g["scope_type"] == "platform"), None)
-    group_names: Dict[str, str] = {}
-    for g in free_grants:
-        if g["scope_type"] == "group":
-            gg = e2ee_db.get_mls_group(g["scope_id"])
-            group_names[g["scope_id"]] = (gg or {}).get("name") or "Group"
-    for s in subs:
-        if s["scope_type"] == "group":
-            g = e2ee_db.get_mls_group(s["scope_id"])
-            group_names[s["scope_id"]] = (g or {}).get("name") or "Group"
     return {
         "user_id": uid,
         "wallet_address": user.get("primary_wallet"),
@@ -2345,23 +2396,11 @@ def get_membership_status(ctx: Dict[str, Any] = Depends(require_authenticated_se
         "platform_free_access": (
             {"expires_at": platform_grant["expires_at"], "lifetime": platform_grant["lifetime"]} if platform_grant else None
         ),
-        "group_free_access": [
-            {
-                "group_id": g["scope_id"],
-                "group_name": group_names.get(g["scope_id"], "Group"),
-                "expires_at": g["expires_at"],
-                "lifetime": g["lifetime"],
-            }
-            for g in free_grants
-            if g["scope_type"] == "group"
-        ],
+        # Groups are free: these stay empty (kept so older app versions keep working).
+        "group_free_access": [],
         "total_verified_wei": str(total_verified_wei),
         "total_verified_eth": str(Web3.from_wei(total_verified_wei, "ether")),
-        "group_subscriptions": [
-            {**s, "group_id": s["scope_id"], "group_name": group_names.get(s["scope_id"], "Group")}
-            for s in subs
-            if s["scope_type"] == "group"
-        ],
+        "group_subscriptions": [],
         "pricing": pricing,
     }
 

@@ -9,6 +9,7 @@ import {
 import { isMetaMaskInstalled } from '../services/web3';
 import { X, ShieldCheck, Loader2, AlertCircle, CheckCircle2, Wallet } from 'lucide-react';
 import { PricingModalSkeleton } from './Skeleton';
+import { PasteTxHash } from './PasteTxHash';
 
 interface PlatformAdmissionModalProps {
   isOpen: boolean;
@@ -28,9 +29,12 @@ const CHAIN_NAMES: Record<number, string> = {
   11155111: 'Sepolia (test network)',
 };
 
-const POLL_EVERY_MS = 4000;
+const POLL_EVERY_MS = 7000; // under the server's limit of 10 checks a minute per member
 const POLL_FOR_MS = 5 * 60 * 1000;
 const QUOTE_REFRESH_MS = 30000;
+/** While the admin is changing payment settings, re-check often so the button comes back quickly. */
+const UPDATING_REFRESH_MS = 10000;
+const UPDATING_MESSAGE = 'Payments are being updated. Please try again in a few minutes.';
 
 type Phase = 'quote' | 'wallet' | 'confirming' | 'success';
 
@@ -76,8 +80,12 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
   const [phase, setPhase] = useState<Phase>('quote');
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
+  const [confirmNote, setConfirmNote] = useState<string | null>(null);
   const aliveRef = useRef(false);
   const busyRef = useRef(false);
+  // Bumped to stop a running confirmation loop (e.g. once a pasted transaction hash is confirmed).
+  const confirmRunRef = useRef(0);
+  const [showPaste, setShowPaste] = useState(false);
 
   const loadPricing = useCallback(async (): Promise<PlatformPricing | null> => {
     try {
@@ -98,9 +106,11 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
       if (!walletAddress) return;
       setPhase('confirming');
       setTxHash(hash);
+      setConfirmNote(null);
+      const myRun = ++confirmRunRef.current;
       const startedAt = Date.now();
       let lastReason = '';
-      while (aliveRef.current && Date.now() - startedAt < POLL_FOR_MS) {
+      while (aliveRef.current && confirmRunRef.current === myRun && Date.now() - startedAt < POLL_FOR_MS) {
         try {
           const res = await submitPaymentForVerification(hash, chainId, 'platform_entry', undefined, billingPeriod);
           if (res.success && res.status === 'verified') {
@@ -128,6 +138,7 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
             return;
           }
           lastReason = res.reason || '';
+          if (aliveRef.current) setConfirmNote(lastReason || null);
         } catch (err: any) {
           // 409 = hash belongs to another account; other errors: keep trying briefly, then surface
           if (err?.status === 409 || err?.status === 400) {
@@ -143,10 +154,12 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
         }
         await new Promise((r) => setTimeout(r, POLL_EVERY_MS));
       }
-      if (aliveRef.current) {
+      if (aliveRef.current && confirmRunRef.current === myRun) {
+        setShowPaste(true);
         setError(
           `Still waiting for the network to confirm your payment${lastReason ? ` (${lastReason})` : ''}. ` +
-          'You can close this window; it will keep checking next time you connect.'
+          'You can close this window; it will keep checking next time you connect. ' +
+          'If you used Speed up in MetaMask, paste the new transaction hash below.'
         );
       }
     },
@@ -184,6 +197,28 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, walletAddress]);
 
+  const updating = Boolean(pricing?.payments_updating);
+
+  /** A pasted transaction hash was confirmed: stop waiting on the old one and let the member in. */
+  const handlePasteVerified = () => {
+    confirmRunRef.current += 1;
+    if (walletAddress) writePending(walletAddress, null);
+    setError(null);
+    setPhase('success');
+    setTimeout(() => {
+      if (!aliveRef.current) return;
+      onSuccess();
+      onClose();
+    }, 1400);
+  };
+  useEffect(() => {
+    if (!isOpen || !updating) return;
+    const t = setInterval(() => {
+      if (!busyRef.current && aliveRef.current) void loadPricing();
+    }, UPDATING_REFRESH_MS);
+    return () => clearInterval(t);
+  }, [isOpen, updating, loadPricing]);
+
   if (!isOpen) return null;
 
   const handlePay = async () => {
@@ -202,6 +237,9 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
       const fresh = (await loadPricing()) || pricing;
       if (!fresh || !fresh.authorized_payment_destination) {
         throw new Error('The payment address is not configured yet. Please contact the administrator.');
+      }
+      if (fresh.payments_updating) {
+        throw new Error(UPDATING_MESSAGE);
       }
       const plan = fresh.plans?.[period];
       const valueWei = BigInt(plan?.wei || fresh.platform_entry_fee_wei || '0');
@@ -442,6 +480,9 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                   <Loader2 size={18} className="wg__spin" style={{ flexShrink: 0, marginTop: 2 }} />
                   <div>
                     Waiting for the network to confirm your payment. This usually takes under a minute.
+                    {confirmNote && (
+                      <div style={{ marginTop: 4, color: 'var(--text-secondary)' }}>{confirmNote}</div>
+                    )}
                     {txHash && (
                       <div
                         style={{
@@ -479,15 +520,44 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                 </div>
               )}
 
+              {updating && phase === 'quote' && (
+                <div
+                  role="status"
+                  style={{
+                    display: 'flex',
+                    gap: 10,
+                    alignItems: 'flex-start',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 14,
+                    padding: '0.8rem 1rem',
+                    fontSize: '0.92rem',
+                    lineHeight: 1.45,
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <Loader2 size={16} className="wg__spin" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>
+                    {UPDATING_MESSAGE}
+                    {pricing?.payments_updating_until
+                      ? ` Payments reopen by ${new Date(pricing.payments_updating_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
+                      : ''}
+                  </span>
+                </div>
+              )}
+
               {phase !== 'confirming' && (
                 <button
                   type="button"
                   className="btn-solid"
                   onClick={handlePay}
-                  disabled={working || !pricing}
+                  disabled={working || !pricing || updating}
                   style={{ justifyContent: 'center', padding: '1rem 1.2rem', fontSize: '1.02rem', gap: 10 }}
                 >
-                  {phase === 'wallet' ? (
+                  {updating && phase === 'quote' ? (
+                    <>
+                      <Loader2 size={16} className="wg__spin" /> Payments are updating
+                    </>
+                  ) : phase === 'wallet' ? (
                     <>
                       <Loader2 size={16} className="wg__spin" /> Confirm in MetaMask...
                     </>
@@ -497,6 +567,29 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                     </>
                   )}
                 </button>
+              )}
+
+              {phase !== 'wallet' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowPaste((v) => !v)}
+                    aria-expanded={showPaste}
+                    style={{
+                      alignSelf: 'flex-start',
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      color: 'var(--accent)',
+                      cursor: 'pointer',
+                      fontSize: '0.9rem',
+                      textDecoration: 'underline',
+                    }}
+                  >
+                    Already paid? Paste your transaction hash
+                  </button>
+                  {showPaste && <PasteTxHash walletAddress={walletAddress} onVerified={handlePasteVerified} />}
+                </div>
               )}
 
               <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)', lineHeight: 1.55 }}>

@@ -158,8 +158,8 @@ class E2EERealtimeHub:
         raw = (wallet_or_ident or "").strip()
         if not raw or raw == "pending_member":
             return "pending_member"
-        if raw.startswith("user:"):
-            return raw
+        if raw.startswith("user:") or raw.startswith("wallet:"):
+            return raw  # already resolved (see resolve_identity_async)
         w_low = raw.lower()
         hit = auth_cache.get("wallet_ident", w_low)
         if hit:
@@ -176,6 +176,13 @@ class E2EERealtimeHub:
         except Exception:
             pass
         return f"wallet:{w_low}"
+
+    async def resolve_identity_async(self, wallet_or_ident: str) -> str:
+        """Same as _resolve_wallet_identity, but the possible database lookup runs in a worker
+        thread. WebSocket handlers run on the single event loop: a database call made directly
+        there freezes every request on the server until it returns (seconds while Neon wakes up,
+        up to DB_POOL_WAIT_SECS when the pool is busy)."""
+        return await asyncio.to_thread(self._resolve_wallet_identity, wallet_or_ident)
 
     def register(self, user_id: str, ws: WebSocket) -> None:
         capture_main_loop()
@@ -1860,17 +1867,7 @@ def create_encrypted_group_endpoint(
         )
     _decode_b64_any(payload.mls_group_id_b64, "mls_group_id_b64")
 
-    if payload.is_paid:
-        if platform_db.get_admin_role(user_id) != "superadmin":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the platform admin can create a paid group.",
-            )
-        if not payload.entry_fee_usd or payload.entry_fee_usd <= 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="A paid group needs an entry fee greater than $0.",
-            )
+    # Groups are always free: price fields an older app version may still send are ignored.
 
     grp = e2ee_db.create_mls_group(
         mls_group_id_b64=payload.mls_group_id_b64,
@@ -1887,9 +1884,6 @@ def create_encrypted_group_endpoint(
         min_eth_balance_wei=payload.min_eth_balance_wei,
         require_invitation=payload.require_invitation,
         actor_user_id=user_id,
-        is_paid=bool(payload.is_paid),
-        entry_fee_usd=payload.entry_fee_usd if payload.is_paid else None,
-        entry_fee_yearly_usd=payload.entry_fee_yearly_usd if payload.is_paid else None,
     )
     grp["policy"] = saved_policy
     return {"success": True, "group": grp}

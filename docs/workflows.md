@@ -45,30 +45,26 @@ sequenceDiagram
 
 ---
 
-## 2. Paid Group Admission & On-Chain Verification Workflow
+## 2. Membership Payment Recovery ("Speed up") & Settings-Change Grace Workflow
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Member as Connected Member
-    participant UI as Zyphra SPA
+    participant UI as Zyphra SPA (PasteTxHash)
     participant API as FastAPI (/api/platform)
     participant RPC as Ethereum RPC Node
     participant PG as Neon PostgreSQL
 
-    Member->>UI: Clicks "Pay & Join Group" on Paid Group card
-    UI->>API: GET /api/platform/groups/{group_id}/pricing
-    API-->>UI: { is_paid: true, entry_fee_usd, entry_fee_eth, eth_usd_price, rate_source, authorized_payment_destination }
-    UI->>Member: Displays PaidGroupAdmissionModal (Group USD fee converted to live ETH)
-    Member->>Member: MetaMask eth_sendTransaction(to: authorized_destination, value: entry_fee_wei)
-    Member-->>UI: Returns tx_hash
-    UI->>API: POST /api/platform/payments/verify { tx_hash, purpose: "group_entry", group_id }
-    API->>RPC: eth_getTransactionReceipt(tx_hash) + eth_getTransaction(tx_hash)
-    RPC-->>API: On-chain tx receipt & details
-    API->>API: Verify: status==1, from==member_wallet, to==authorized_destination, amount>=fee
-    API->>PG: Record payment in payment_records (purpose="group_entry", target_id=group_id)
-    API-->>UI: { success: true, status: "verified", has_paid: true }
-    UI->>UI: Modal closes; member admitted into the Paid Group!
+    Member->>UI: Pastes replacement tx hash (e.g. after MetaMask Speed up)
+    UI->>API: GET /api/platform/pricing
+    API-->>UI: { allowed_payment_chain_ids, payments_updating, plans }
+    UI->>API: POST /api/platform/payments/verify { tx_hash, purpose: "platform_entry", billing_period: "auto" }
+    API->>RPC: Verify tx receipt, block confirmations (3 Mainnet / 1 Sepolia), linked sender, & destination (+30m grace)
+    RPC-->>API: Verified receipt & amount_atomic
+    API->>PG: Grant yearly if amount >= yearly_req_wei else monthly (serialized via pg_advisory_xact_lock)
+    API-->>UI: { success: true, status: "verified", billing_period, subscription }
+    UI->>UI: Membership unlocked; pending old tx hash cleared from localStorage!
 ```
 
 ---
@@ -105,20 +101,19 @@ sequenceDiagram
 
 ---
 
-## 5. RFC 9420 MLS Group Chat, Paid Groups & Join Queue
+## 5. RFC 9420 MLS Group Chat, Access Policies & Join Queue
 
-Groups are created and managed directly inside the **Chats** console.
+Groups are created and managed directly inside the **Chats** console (all groups are free).
 
 1. **Group Creation via `+Add`**:
    - A connected member clicks **`+Add` → Create Group**.
-   - The creator enters a group name, optional description, privacy setting (`invite_only` or `public`), and initial members.
+   - The creator enters a group name, optional description, privacy setting (`invite_only` or `public`), optional minimum ETH balance policy, and initial members.
    - The client creates a local MLS group (`epoch = 0`), claims MLS `KeyPackage`s for all selected members and the creator's secondary devices, and atomically registers the group (`POST /api/e2ee/groups`) and submits the Epoch 1 `Add` Commit with encrypted `Welcome` packages.
-2. **Paid Group Access Policies**:
-   - Groups tagged as Paid Groups require an on-chain fee in ETH.
-   - Members pay via `PaidGroupAdmissionModal` and verify with `purpose: "group_entry"` before being admitted into the group.
+2. **Access Policies (Minimum ETH Balance & Visibility)**:
+   - Groups are always free of entry fees; group admins can configure `visibility` (`public` vs `invite_only`) and optional `min_eth_balance_wei` checked when joining.
 3. **Discovery & Join Requests**:
-   - Public discoverable groups appear under **Browse Groups & Invites** (`GET /api/platform/groups/discover`).
-   - Eligible users submit join requests or redeem invite tokens (`POST /api/platform/groups/join-by-invite/{invite_code}`).
+   - Public discoverable groups appear under **Browse Groups** (`GET /api/platform/groups/discover`).
+   - Eligible users submit join requests (`POST /api/platform/groups/{group_id}/join-request`; invite links were removed).
 4. **1-Click MLS Onboarding**:
    - Group Admin reviews applicants in **Group Security & Policy → Join Requests** and clicks **Approve & Add**.
    - The admin's client claims the applicant's single-use MLS `KeyPackage`, executes an RFC 9420 `Add` Commit, and uploads the welcome bundle.

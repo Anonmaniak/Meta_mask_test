@@ -71,7 +71,37 @@ DEFAULT_PLATFORM_SETTINGS: Dict[str, Any] = {
     "announcement_level": "info",  # 'info' | 'warning'
     "announcement_id": "",
     "announcement_ends_at": "",  # ISO time after which it is hidden; "" = until removed
+    # Set automatically when the admin changes the price, treasury address or network: new payments
+    # show "Payments are being updated" until this time (see payments_updating_status).
+    "payments_updating_until": "",
+    # The payment settings in force just before the last change. For a while after a change, a payment
+    # that was already on its way (sent to the old address / network / price) is still accepted.
+    "payment_settings_previous": None,
 }
+
+# Payment settings whose change pauses new payments for a short while.
+PAYMENT_SETTING_KEYS = (
+    "platform_entry_fee_usd",
+    "platform_yearly_fee_usd",
+    "authorized_payment_destination",
+    "default_balance_chain_id",
+    "eth_usd_price",
+    "use_live_eth_price",
+)
+
+
+def _payment_update_lock_minutes() -> float:
+    try:
+        return max(0.0, float(os.getenv("PAYMENT_UPDATE_LOCK_MINUTES", "5")))
+    except ValueError:
+        return 5.0
+
+
+def _previous_settings_grace_minutes() -> float:
+    try:
+        return max(0.0, float(os.getenv("PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES", "30")))
+    except ValueError:
+        return 30.0
 
 
 def _now() -> datetime:
@@ -839,6 +869,10 @@ def _extend_subscription_cur(cur: Any, pg: bool, user_id: str, scope_type: str, 
     """Extends (or starts) a subscription INSIDE the caller's transaction. Paying early never loses time:
     the new period is added on top of whatever is left. Returns the new paid_until (ISO)."""
     ph = "%s" if pg else "?"
+    if pg:
+        # Two payments for the same subscription verified at the same moment must both add their
+        # time: serialize them (the lock is released when the caller's transaction ends).
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"sub:{user_id}:{scope_type}:{scope_id}",))
     cur.execute(
         f"SELECT paid_until FROM member_subscriptions WHERE user_id = {ph} AND scope_type = {ph} AND scope_id = {ph}",
         (user_id, scope_type, scope_id),
@@ -977,6 +1011,7 @@ def get_platform_pricing() -> Dict[str, Any]:
     import price_oracle
 
     settings = get_platform_settings()
+    _upd = payments_updating_status(settings)
     try:
         fee_usd = Decimal(str(settings.get("platform_entry_fee_usd") or "0").strip())
         if fee_usd < 0:
@@ -1027,6 +1062,9 @@ def get_platform_pricing() -> Dict[str, Any]:
         "quoted_at": _now_iso(),
         "authorized_payment_destination": get_authorized_payment_destination(),
         "allowed_payment_chain_ids": get_allowed_payment_chain_ids(),
+        # True for a few minutes after the admin changed the price, address or network.
+        "payments_updating": _upd["updating"],
+        "payments_updating_until": _upd["until"],
     }
 
 
@@ -1438,11 +1476,97 @@ def has_user_paid_group_entry(user_id: str, group_id: str) -> bool:
     return result
 
 
+def _setting_differs(
+    key: str, new_val: Any, old_val: Any, old_settings: Dict[str, Any], updates: Dict[str, Any]
+) -> bool:
+    """Did the admin really change this payment setting? (Saving the form unchanged must not pause payments.)"""
+    if key == "eth_usd_price":
+        # The fixed rate only affects prices while live pricing is off.
+        live_after = bool(updates.get("use_live_eth_price", old_settings.get("use_live_eth_price", True)))
+        if live_after:
+            return False
+    if key in ("platform_entry_fee_usd", "platform_yearly_fee_usd", "eth_usd_price"):
+        try:
+            return round(float(new_val or 0), 6) != round(float(old_val or 0), 6)
+        except (TypeError, ValueError):
+            return True
+    if key == "authorized_payment_destination":
+        return str(new_val or "").lower() != str(old_val or "").lower()
+    if key == "default_balance_chain_id":
+        try:
+            return int(new_val) != int(old_val)
+        except (TypeError, ValueError):
+            return True
+    return bool(new_val) != bool(old_val) if key == "use_live_eth_price" else new_val != old_val
+
+
+def clear_payment_change_state(actor_user_id: str = "system") -> None:
+    """Ends the "payments are updating" pause and forgets the previous settings right away."""
+    update_platform_settings(
+        {"payments_updating_until": "", "payment_settings_previous": None}, actor_user_id, _internal=True
+    )
+
+
+def previous_destinations(prev: Optional[Dict[str, Any]]) -> List[str]:
+    """Treasury addresses from before the recent change(s)."""
+    p = prev or {}
+    out = [d for d in (p.get("destinations") or []) if d]
+    if p.get("authorized_payment_destination") and p["authorized_payment_destination"] not in out:
+        out.append(p["authorized_payment_destination"])  # snapshot written by an earlier version
+    return out
+
+
+def previous_chain_ids(prev: Optional[Dict[str, Any]]) -> List[int]:
+    """Networks from before the recent change(s)."""
+    p = prev or {}
+    raw = list(p.get("chain_ids") or [])
+    if p.get("chain_id"):
+        raw.append(p["chain_id"])
+    out: List[int] = []
+    for c in raw:
+        try:
+            ci = int(c)
+        except (TypeError, ValueError):
+            continue
+        if ci not in out:
+            out.append(ci)
+    return out
+
+
+def payments_updating_status(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Whether new payments are paused because the admin just changed the payment settings."""
+    s = settings if settings is not None else get_platform_settings()
+    until = _to_dt(s.get("payments_updating_until"))
+    if until and until > _now():
+        return {"updating": True, "until": until.isoformat()}
+    return {"updating": False, "until": None}
+
+
+def get_previous_payment_settings() -> Optional[Dict[str, Any]]:
+    """The payment settings in force before the admin's last change, while still inside the grace
+    window. A payment already on its way when the change was made is checked against these too."""
+    prev = get_platform_settings().get("payment_settings_previous")
+    if not isinstance(prev, dict):
+        return None
+    changed = _to_dt(prev.get("changed_at"))
+    if not changed or _now() - changed > timedelta(minutes=_previous_settings_grace_minutes()):
+        return None
+    return prev
+
+
 @auth_cache.invalidates_auth_cache(namespaces=('settings', 'user', 'paid'))
-def update_platform_settings(updates: Dict[str, Any], actor_user_id: str) -> Dict[str, Any]:
+def update_platform_settings(
+    updates: Dict[str, Any], actor_user_id: str, _internal: bool = False
+) -> Dict[str, Any]:
     _ready()
     ts = _now_iso()
     old_dest = get_authorized_payment_destination()
+    old_settings = get_platform_settings()
+    # Snapshot of what members were being quoted, taken BEFORE the change (see payment_settings_previous).
+    try:
+        old_pricing = get_platform_pricing() if any(k in updates for k in PAYMENT_SETTING_KEYS) else None
+    except Exception:
+        old_pricing = None
 
     # Normalize & validate platform_entry_fee_usd (the price the admin actually sets)
     if "platform_entry_fee_usd" in updates:
@@ -1532,6 +1656,46 @@ def update_platform_settings(updates: Dict[str, Any], actor_user_id: str) -> Dic
             updates["authorized_payment_destination"] = Web3.to_checksum_address(raw_dest_str)
         else:
             updates["authorized_payment_destination"] = None
+
+    # The admin may not set these two directly: they follow from a change to the payment settings.
+    if not _internal:
+        updates.pop("payments_updating_until", None)
+        updates.pop("payment_settings_previous", None)
+    changed_payment_keys = [
+        k for k in PAYMENT_SETTING_KEYS
+        if k in updates and _setting_differs(k, updates[k], old_settings.get(k), old_settings, updates)
+    ]
+    if changed_payment_keys and old_pricing is not None:
+        lock_until = (_now() + timedelta(minutes=_payment_update_lock_minutes())).isoformat()
+        updates["payments_updating_until"] = lock_until
+        old_dest_q = old_pricing.get("authorized_payment_destination")
+        old_chain_q = (old_pricing.get("allowed_payment_chain_ids") or [None])[0]
+        snap = {
+            "changed_at": ts,
+            "changed_keys": changed_payment_keys,
+            "destinations": [old_dest_q] if old_dest_q else [],
+            "chain_ids": [old_chain_q] if old_chain_q else [],
+            "monthly_wei": str(old_pricing["plans"]["monthly"]["wei"]),
+            "yearly_wei": str(old_pricing["plans"]["yearly"]["wei"]),
+        }
+        # Two changes in quick succession: a payment made under the settings before the FIRST change
+        # must still be accepted, so keep what the earlier snapshot allowed as well.
+        earlier = get_previous_payment_settings()
+        if earlier:
+            for d in previous_destinations(earlier):
+                if d and d.lower() not in {x.lower() for x in snap["destinations"]}:
+                    snap["destinations"].append(d)
+            for c in previous_chain_ids(earlier):
+                if c not in snap["chain_ids"]:
+                    snap["chain_ids"].append(c)
+            for k in ("monthly_wei", "yearly_wei"):
+                try:
+                    a, b = int(snap[k] or 0), int(earlier.get(k) or 0)
+                    if a > 0 and b > 0:
+                        snap[k] = str(min(a, b))
+                except (TypeError, ValueError):
+                    pass
+        updates["payment_settings_previous"] = snap
 
     if _is_pg():
         conn = chat_db._pg_pool.getconn()
@@ -2997,42 +3161,67 @@ def list_user_payment_records(user_id: str, limit: int = 50) -> List[Dict[str, A
 def admin_list_payment_records(
     limit: int = 100,
     status_filter: Optional[str] = None,
+    query: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
+    """Admin payments list, newest first, with WHO paid (@username) and FROM WHICH wallet.
+
+    `query` (optional) finds payments by @username, by any wallet (the wallet a payment came from, or
+    any wallet linked to the member), by transaction hash, or by user id. One query with a join, capped
+    at 300 rows, so it stays cheap even as payments grow.
+    """
     _ready()
     lim = max(1, min(limit, 300))
     stat = status_filter.strip().lower() if status_filter else None
+    q = (query or "").strip().lower().lstrip("@")[:100] or None
 
-    if _is_pg():
+    pg = _is_pg()
+    ph = "%s" if pg else "?"
+    where: List[str] = []
+    params: List[Any] = []
+    if stat:
+        where.append(f"p.status = {ph}")
+        params.append(stat)
+    if q:
+        like = f"%{q}%"
+        where.append(
+            "("
+            f"LOWER(COALESCE(u.username, '')) LIKE {ph}"
+            f" OR LOWER(COALESCE(p.wallet_address, '')) LIKE {ph}"
+            f" OR LOWER(p.transaction_reference) LIKE {ph}"
+            f" OR p.user_id = {ph}"
+            f" OR p.user_id IN (SELECT w.user_id FROM chat_user_wallets w WHERE LOWER(w.wallet_address) = {ph})"
+            ")"
+        )
+        params.extend([like, like, like, q, q])
+    sql = (
+        "SELECT p.*, u.username AS member_username FROM payment_records p "
+        "LEFT JOIN chat_users u ON u.user_id = p.user_id"
+        + (" WHERE " + " AND ".join(where) if where else "")
+        + f" ORDER BY p.created_at DESC LIMIT {ph}"
+    )
+    params.append(lim)
+
+    def _row(r: Any) -> Dict[str, Any]:
+        rec = _serialize_payment_record(r)
+        try:
+            rec["member_username"] = r["member_username"]
+        except Exception:
+            rec["member_username"] = None
+        return rec
+
+    if pg:
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor(cursor_factory=chat_db.RealDictCursor) as cur:
-                if stat:
-                    cur.execute(
-                        "SELECT * FROM payment_records WHERE status = %s ORDER BY created_at DESC LIMIT %s;",
-                        (stat, lim),
-                    )
-                else:
-                    cur.execute(
-                        "SELECT * FROM payment_records ORDER BY created_at DESC LIMIT %s;",
-                        (lim,),
-                    )
-                return [_serialize_payment_record(r) for r in cur.fetchall()]
+                cur.execute(sql + ";", tuple(params))
+                return [_row(r) for r in cur.fetchall()]
         finally:
             chat_db._pg_pool.putconn(conn)
 
     with chat_db._sqlite_lock:
         cur = chat_db._sqlite_conn.cursor()
-        if stat:
-            cur.execute(
-                "SELECT * FROM payment_records WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                (stat, lim),
-            )
-        else:
-            cur.execute(
-                "SELECT * FROM payment_records ORDER BY created_at DESC LIMIT ?",
-                (lim,),
-            )
-        return [_serialize_payment_record(r) for r in cur.fetchall()]
+        cur.execute(sql, tuple(params))
+        return [_row(r) for r in cur.fetchall()]
 
 
 # ============================================================================
@@ -3893,40 +4082,10 @@ def _policy_from_row(group_id: str, row: Optional[Any]) -> Dict[str, Any]:
             "entry_fee_wei": "0",
         }
 
+    # Groups are always free (group payments were removed). Old databases may still hold a price in
+    # these columns; it is ignored everywhere, so no group can ask for payment again.
     is_paid = False
-    try:
-        if "is_paid" in row.keys() and row["is_paid"]:
-            is_paid = bool(row["is_paid"])
-    except Exception:
-        pass
-
-    fee_eth = "0"
-    try:
-        if "entry_fee_eth" in row.keys() and row["entry_fee_eth"]:
-            fee_eth = str(row["entry_fee_eth"])
-    except Exception:
-        pass
-
-    fee_wei = "0"
-    try:
-        if "entry_fee_wei" in row.keys() and row["entry_fee_wei"]:
-            fee_wei = str(row["entry_fee_wei"])
-    except Exception:
-        pass
-
-    fee_usd_str = "0"
-    try:
-        if "entry_fee_usd" in row.keys() and row["entry_fee_usd"]:
-            fee_usd_str = str(row["entry_fee_usd"])
-    except Exception:
-        pass
-
-    fee_yearly_str = "0"
-    try:
-        if "entry_fee_yearly_usd" in row.keys() and row["entry_fee_yearly_usd"]:
-            fee_yearly_str = str(row["entry_fee_yearly_usd"])
-    except Exception:
-        pass
+    fee_eth = fee_wei = fee_usd_str = fee_yearly_str = "0"
 
     return {
         "group_id": row["group_id"],
@@ -3980,6 +4139,8 @@ def upsert_group_access_policy(
     entry_fee_yearly_usd: Optional[Any] = None,
 ) -> Dict[str, Any]:
     _ready()
+    # Groups are always free: whatever a caller passes, no price is stored.
+    is_paid, entry_fee_eth, entry_fee_usd, entry_fee_yearly_usd = False, "0", None, "0"
     # Old columns that no longer mean anything (levels / group avatars were removed): kept so old databases
     # keep working, always written with these constants.
     min_level = 7

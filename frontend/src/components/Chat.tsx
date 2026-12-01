@@ -128,10 +128,8 @@ import {
   searchUsers,
   discoverPublicGroups,
   requestJoinPublicGroup,
-  isGroupPaymentRequired,
   type DirectoryUserRecord,
   type DiscoverableGroupRecord,
-  formatGroupFee,
 } from '../services/platformApi';
 import {
   MlsGroupSecurityModal,
@@ -202,7 +200,6 @@ interface ChatProps {
   onVaultClosed?: () => void;
   isPlatformPaid?: boolean | null;
   onOpenAdmissionModal?: () => void;
-  onOpenPaidGroupModal?: (groupId: string, groupName?: string) => void;
 }
 
 interface ResolvedPeerTarget {
@@ -340,7 +337,6 @@ export const Chat: React.FC<ChatProps> = ({
   onVaultClosed,
   isPlatformPaid,
   onOpenAdmissionModal,
-  onOpenPaidGroupModal,
 }) => {
   const [activeTab, setActiveChannelTab] = useState<ChatChannelMode>(forcedMode || 'open_chat');
   const [mobileRailOpen, setMobileRailOpen] = useState(false);
@@ -453,9 +449,6 @@ export const Chat: React.FC<ChatProps> = ({
   const [newGroupVisibility, setNewGroupVisibility] = useState<'invite_only' | 'public'>('invite_only');
   const [newGroupMinEth, setNewGroupMinEth] = useState<string>('0');
   // Platform superadmin only: create the group as a paid group (price in USD)
-  const [newGroupPaid, setNewGroupPaid] = useState(false);
-  const [newGroupFeeUsd, setNewGroupFeeUsd] = useState<string>('10');
-  const [newGroupYearlyFeeUsd, setNewGroupYearlyFeeUsd] = useState<string>('0');
   const [showGroupOpts, setShowGroupOpts] = useState(false);
 
   // Composer, attachments, & modals
@@ -977,12 +970,7 @@ export const Chat: React.FC<ChatProps> = ({
         `Request sent to join "${g.name}". A group admin will add you soon.`
       );
     } catch (err: any) {
-      if (isGroupPaymentRequired(err) && onOpenPaidGroupModal) {
-        onOpenPaidGroupModal(err.detail.group_id, err.detail.group_name);
-        setInviteStatusMsg(`"${err.detail.group_name}" is a paid group. Choose a plan to continue.`);
-      } else {
-        setInviteStatusMsg(friendlyError(err, 'Join request denied by group policy'));
-      }
+      setInviteStatusMsg(friendlyError(err, 'Join request denied by group policy'));
     }
   };
 
@@ -1708,7 +1696,6 @@ export const Chat: React.FC<ChatProps> = ({
     try {
       await fn();
     } catch (err: any) {
-      if (isGroupPaymentRequired(err) && onOpenPaidGroupModal) onOpenPaidGroupModal(err.detail.group_id, err.detail.group_name);
       setFeatureNotice(err?.detail?.code === 'admins_only' ? 'Only admins can send messages in this group.' : friendlyError(err, fallback));
     }
   };
@@ -1997,13 +1984,6 @@ export const Chat: React.FC<ChatProps> = ({
       return;
     }
 
-    const isSuperadmin = e2eeProfile.admin_role === 'superadmin';
-    const feeUsd = Number(newGroupFeeUsd);
-    if (isSuperadmin && newGroupPaid && !(feeUsd > 0)) {
-      setCreateGroupError('Enter a monthly price greater than $0 for a paid group.');
-      return;
-    }
-
     setCreatingGroupBusy(true);
     setCreateGroupError(null);
     try {
@@ -2072,9 +2052,6 @@ export const Chat: React.FC<ChatProps> = ({
           visibility: newGroupVisibility,
           min_eth_balance_wei: parseEthStringToWeiString(newGroupMinEth),
           require_invitation: true,
-          ...(isSuperadmin && newGroupPaid
-            ? { is_paid: true, entry_fee_usd: feeUsd, entry_fee_yearly_usd: Number(newGroupYearlyFeeUsd) || 0 }
-            : {}),
         });
         await localInit.finalizeWithServerGroupId(created.group.group_id);
         // From here on the group exists: remember it and show it, so a failure below is retried
@@ -2106,8 +2083,6 @@ export const Chat: React.FC<ChatProps> = ({
       halfCreatedGroupRef.current = null;
       claimedKeyPackagesRef.current = {}; // used by the successful commit
       setNewGroupName('');
-      setNewGroupPaid(false);
-      setNewGroupYearlyFeeUsd('0');
       setGroupMemberInput('');
       setPendingGroupMembers([]);
       setShowGroupOpts(false);
@@ -2171,7 +2146,7 @@ export const Chat: React.FC<ChatProps> = ({
     return after.some((m) => m.status === 'invited') ? 'invited' : 'active';
   };
 
-  const handleAcceptGroupInvitation = async (groupId: string, groupName: string) => {
+  const handleAcceptGroupInvitation = async (groupId: string, _groupName?: string) => {
     if (invitationBusyId) return;
     setInvitationBusyId(groupId);
     setInvitationNotice(null);
@@ -2182,13 +2157,8 @@ export const Chat: React.FC<ChatProps> = ({
       openGroupWhenReadyRef.current = { id: groupId, at: syncIterationRef.current };
       await syncSidebarLists();
     } catch (err: any) {
-      if (isGroupPaymentRequired(err) && onOpenPaidGroupModal) {
-        onOpenPaidGroupModal(err.detail.group_id, err.detail.group_name);
-        setInvitationNotice(`"${groupName}" is a paid group. Choose a plan in the payment window, then press Accept again.`);
-      } else {
-        setInvitationNotice(friendlyError(err, 'Could not join the group. Please try again.'));
-        void syncSidebarLists();
-      }
+      setInvitationNotice(friendlyError(err, 'Could not join the group. Please try again.'));
+      void syncSidebarLists();
     } finally {
       setInvitationBusyId(null);
     }
@@ -2377,16 +2347,16 @@ export const Chat: React.FC<ChatProps> = ({
             cachedPeerDevs && nowMs - cachedPeerDevs.at < DEVICE_CACHE_TTL_MS
               ? Promise.resolve(cachedPeerDevs.res)
               : fetchPeerActiveDevices(targetId).then((res) => {
-                  peerDevicesCacheRef.current[targetId] = { res, at: Date.now() };
-                  return res;
-                });
+                peerDevicesCacheRef.current[targetId] = { res, at: Date.now() };
+                return res;
+              });
           const ownAcctPromise =
             cachedOwnAcct && nowMs - cachedOwnAcct.at < DEVICE_CACHE_TTL_MS
               ? Promise.resolve(cachedOwnAcct.res)
               : fetchMyE2EEAccount().then((res) => {
-                  ownAccountCacheRef.current = { res, at: Date.now() };
-                  return res;
-                });
+                ownAccountCacheRef.current = { res, at: Date.now() };
+                return res;
+              });
 
           const [peerDevs, ownAccount] = await Promise.all([peerDevsPromise, ownAcctPromise]);
           const targetDevices = [
@@ -2445,23 +2415,15 @@ export const Chat: React.FC<ChatProps> = ({
           ownAccountCacheRef.current = null;
         }
         console.warn('Encrypted transmission rejected or failed:', err);
-        // Paid group whose subscription ended: open its payment window; the message stays with Retry.
-        const paymentNeeded = isGroupPaymentRequired(err);
-        if (paymentNeeded && onOpenPaidGroupModal) {
-          onOpenPaidGroupModal(err.detail.group_id, err.detail.group_name);
-        }
         const isKeyError =
-          !paymentNeeded &&
           (err?.message?.toLowerCase().includes('key') ||
             err?.message?.toLowerCase().includes('device') ||
             err?.message?.toLowerCase().includes('epoch'));
-        const safeError = paymentNeeded
-          ? 'Your access to this group has ended. Renew it, then press Retry.'
-          : err?.detail?.code === 'admins_only'
-            ? 'Only admins can send messages in this group.'
-            : isKeyError
-              ? 'The message could not be sent securely right now. Please try again in a moment.'
-              : (friendlyError(err, 'Message was not sent (server rejected or database failed)'));
+        const safeError = err?.detail?.code === 'admins_only'
+          ? 'Only admins can send messages in this group.'
+          : isKeyError
+            ? 'The message could not be sent securely right now. Please try again in a moment.'
+            : (friendlyError(err, 'Message was not sent (server rejected or database failed)'));
         const allFilesUploaded = attachments.length === files.length;
         const fileNote =
           files.length > 0 && !allFilesUploaded ? ' The files were not sent: attach them again.' : '';
@@ -2871,7 +2833,6 @@ export const Chat: React.FC<ChatProps> = ({
                         <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
                           {inv.invited_by_username ? `@${inv.invited_by_username} added you` : 'You were added'}
                           {` · ${inv.member_count} ${inv.member_count === 1 ? 'member' : 'members'}`}
-                          {inv.is_paid ? ' · Paid group' : ''}
                         </div>
                         <div style={{ display: 'flex', gap: '6px' }}>
                           <button
@@ -3204,9 +3165,7 @@ export const Chat: React.FC<ChatProps> = ({
                       <span>{selectedGroup ? selectedGroup.name : 'Groups'}</span>
                       {selectedGroup && (
                         <span className="audit-status">
-                          {selectedGroup.policy?.is_paid
-                            ? `Paid group: ${formatGroupFee(selectedGroup.policy)}`
-                            : 'Free group'}
+                          Free group
                         </span>
                       )}
                     </>
@@ -3452,21 +3411,6 @@ export const Chat: React.FC<ChatProps> = ({
                         <div>
                           <div style={{ fontWeight: 600, fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
                             <span>{g.name}</span>
-                            {g.is_paid && (
-                              <span
-                                style={{
-                                  fontSize: '0.86rem',
-                                  fontWeight: 700,
-                                  padding: '1px 6px',
-                                  borderRadius: '4px',
-                                  backgroundColor: 'rgba(234, 179, 8, 0.15)',
-                                  color: 'var(--accent)',
-                                  border: '1px solid rgba(234, 179, 8, 0.3)',
-                                }}
-                              >
-                                PAID &bull; {formatGroupFee(g)}
-                              </span>
-                            )}
                           </div>
                           <div
                             style={{
@@ -3475,14 +3419,7 @@ export const Chat: React.FC<ChatProps> = ({
                               marginTop: '2px',
                             }}
                           >
-                            {g.is_paid ? (
-                              <>
-                                Paid Group &bull; <strong>{formatGroupFee(g)}</strong> &bull;{' '}
-                                {g.active_member_count} members
-                              </>
-                            ) : (
-                              <>Free Group &bull; {g.active_member_count} members</>
-                            )}
+                            <>Free Group &bull; {g.active_member_count} members</>
                           </div>
                           {g.description && (
                             <div
@@ -3505,25 +3442,6 @@ export const Chat: React.FC<ChatProps> = ({
                             onClick={() => handleOpenDiscoverableGroup(g)}
                           >
                             Open Group
-                          </button>
-                        ) : g.is_paid && !g.has_paid ? (
-                          <button
-                            type="button"
-                            className="btn-solid"
-                            style={{
-                              padding: '6px 14px',
-                              fontSize: '0.86rem',
-                              backgroundColor: 'var(--accent)',
-                              color: '#000000',
-                              fontWeight: 600,
-                            }}
-                            onClick={() => {
-                              if (onOpenPaidGroupModal) {
-                                onOpenPaidGroupModal(g.group_id, g.name);
-                              }
-                            }}
-                          >
-                            Pay &amp; Join Group
                           </button>
                         ) : (
                           <button
@@ -4469,73 +4387,6 @@ export const Chat: React.FC<ChatProps> = ({
                 </div>
               )}
 
-              {e2eeProfile?.admin_role === 'superadmin' && (
-                <div
-                  style={{
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: '10px',
-                    padding: '10px 12px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '8px',
-                    fontSize: '0.86rem',
-                  }}
-                >
-                  <div style={{ display: 'flex', gap: '14px', alignItems: 'center' }}>
-                    <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>Entry</span>
-                    <label style={{ display: 'flex', gap: '5px', alignItems: 'center', cursor: 'pointer' }}>
-                      <input type="radio" name="group-entry" checked={!newGroupPaid} onChange={() => setNewGroupPaid(false)} />
-                      Free
-                    </label>
-                    <label style={{ display: 'flex', gap: '5px', alignItems: 'center', cursor: 'pointer' }}>
-                      <input type="radio" name="group-entry" checked={newGroupPaid} onChange={() => setNewGroupPaid(true)} />
-                      Paid
-                    </label>
-                  </div>
-                  {newGroupPaid && (
-                    <div>
-                      <label style={{ color: 'var(--text-muted)' }}>
-                        MONTHLY price in US dollars (members pay the ETH equivalent for 30 days)
-                      </label>
-                      <input
-                        type="number"
-                        min={0}
-                        step="0.5"
-                        value={newGroupFeeUsd}
-                        onChange={(e) => setNewGroupFeeUsd(e.target.value)}
-                        style={{
-                          width: '100%',
-                          marginTop: '3px',
-                          background: 'var(--bg-input)',
-                          border: '1px solid var(--border-strong)',
-                          color: 'var(--text-main)',
-                          borderRadius: '6px',
-                          padding: '6px',
-                        }}
-                      />
-                      <label style={{ color: 'var(--text-muted)', display: 'block', marginTop: '8px' }}>
-                        YEARLY price in US dollars (365 days). 0 = automatic: 12 x monthly
-                      </label>
-                      <input
-                        type="number"
-                        min={0}
-                        step="0.5"
-                        value={newGroupYearlyFeeUsd}
-                        onChange={(e) => setNewGroupYearlyFeeUsd(e.target.value)}
-                        style={{
-                          width: '100%',
-                          marginTop: '3px',
-                          background: 'var(--bg-input)',
-                          border: '1px solid var(--border-strong)',
-                          color: 'var(--text-main)',
-                          borderRadius: '6px',
-                          padding: '6px',
-                        }}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
 
               <div
                 style={{

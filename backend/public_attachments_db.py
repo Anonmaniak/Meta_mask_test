@@ -14,6 +14,7 @@ import base64
 import hashlib
 import re
 import secrets
+import threading
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -67,8 +68,22 @@ class AttachmentError(ValueError):
         self.status = status
 
 
+_upload_ts_lock = threading.Lock()
+_last_upload_ts: Optional[datetime] = None
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _next_upload_ts() -> str:
+    global _last_upload_ts
+    with _upload_ts_lock:
+        ts = _now()
+        if _last_upload_ts is not None and ts <= _last_upload_ts:
+            ts = _last_upload_ts + timedelta(microseconds=1)
+        _last_upload_ts = ts
+        return ts.isoformat()
 
 
 def _iso(dt: datetime) -> str:
@@ -261,7 +276,7 @@ def store_upload(user_id: str, file_name: str, mime_type: str, data_b64: str) ->
         "kind": _kind_for(eff_mime, sniffed),
         "byte_length": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
-        "created_at": _iso(_now()),
+        "created_at": _next_upload_ts(),
     }
     _run([(
         "INSERT INTO public_chat_attachments (attachment_id, uploader_user_id, message_id, file_name, mime_type, "

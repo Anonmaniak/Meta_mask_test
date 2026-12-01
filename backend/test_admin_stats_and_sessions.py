@@ -169,26 +169,6 @@ class TestAdminStatsAndSessions(_Base):
                 self.assertEqual(n, 0, table)
         self.assertEqual(self.client.delete(f"/api/platform/groups/{gid}", headers=owner_h).status_code, 404)
 
-    def test_paid_group_only_deleted_by_platform_admin(self):
-        self._enable_paywall(usd=0, rate=2000.0)
-        _, _, admin_h, _ = self._make_admin()
-        _, _, owner_h, owner_dev = self._member(register_device=True)
-        gid = self._create_group(owner_h, owner_dev).json()["group"]["group_id"]
-        # the platform admin turns it into a paid group
-        r = self.client.put(f"/api/platform/groups/{gid}/policy", headers=admin_h, json={
-            "description": "VIP", "visibility": "public", "require_invitation": False, "is_paid": True, "entry_fee_usd": 20})
-        self.assertEqual(r.status_code, 200, r.text)
-        denied = self.client.delete(f"/api/platform/groups/{gid}", headers=owner_h)
-        self.assertEqual(denied.status_code, 403)
-        self.assertIn("platform admin", denied.json()["detail"])
-        # members cannot use the admin route either
-        self.assertEqual(self.client.delete(f"/api/platform/admin/groups/{gid}", headers=owner_h).status_code, 403)
-        base = platform_db.admin_get_overview_stats()["total_groups"]
-        ok = self.client.delete(f"/api/platform/admin/groups/{gid}", headers=admin_h)
-        self.assertEqual(ok.status_code, 200, ok.text)
-        self.assertEqual(base - platform_db.admin_get_overview_stats()["total_groups"], 1)
-        logs = platform_db.list_audit_logs(limit=20)
-        self.assertTrue(any(l["action"] == "group_deleted" and l["entity_id"] == gid for l in logs))
 
     # ---- Online now: admin wallets are counted for the admin dashboard only ---------------------
     def test_online_now_counts_admins_only_when_asked(self):

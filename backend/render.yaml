@@ -10,7 +10,7 @@ services:
       - key: PORT
         value: "10000"
       - key: KEEP_ALIVE_INTERVAL_SECS
-        value: "900"
+        value: "600"
       - key: NEON_KEEP_ALIVE_INTERVAL_SECS
         value: "240"
       - key: PYTHON_VERSION

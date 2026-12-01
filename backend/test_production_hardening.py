@@ -49,7 +49,7 @@ class TestProductionHardening(unittest.TestCase):
             self.assertTrue(body["pong"])
             self.assertEqual(body["service"], "zyphra-chat-platform")
 
-        self.assertEqual(app_mod.KEEP_ALIVE_INTERVAL, 900)
+        self.assertEqual(app_mod.KEEP_ALIVE_INTERVAL, 600)
 
         with patch.dict(os.environ, {"RENDER": "true"}, clear=True):
             self.assertTrue(app_mod._keep_alive_enabled())

@@ -25,7 +25,6 @@ import {
   triggerAdminUserBalanceVerify,
   setAdminUserRole,
   fetchAdminGroups,
-  updateGroupPolicy,
   adminDeleteGroup,
   fetchAdminReports,
   resolveAdminReport,
@@ -114,6 +113,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
   const [settings, setSettings] = useState<Record<string, any>>({});
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  // Payments search: what is typed, and the filter actually applied (a ref, so background refreshes use it)
+  const [paySearchInput, setPaySearchInput] = useState('');
+  const [payStatusInput, setPayStatusInput] = useState('');
+  const payFilterRef = useRef<{ q: string; status: string }>({ q: '', status: '' });
+  const [payApplied, setPayApplied] = useState<{ q: string; status: string }>({ q: '', status: '' });
 
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -163,7 +167,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
         const g = await fetchAdminGroups(adminToken);
         setGroups(g.groups);
       } else if (activeTab === 'payments') {
-        const p = await fetchAdminPayments(150, undefined, adminToken);
+        const f = payFilterRef.current;
+        const p = await fetchAdminPayments(150, f.status || undefined, adminToken, f.q);
         setPayments(p.payments);
       } else if (activeTab === 'reports') {
         const r = await fetchAdminReports('', adminToken);
@@ -581,72 +586,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
                 {g.creator_username && g.creator_wallet ? ` (${formatAddress(g.creator_wallet, 4)})` : ''}{' '}
                 &bull; Epoch #{g.current_epoch} &bull;{' '}
                 {g.active_member_count} members &bull; Visibility: <strong>{g.policy.visibility}</strong>{' '}
-                &bull; Status:{' '}
-                <strong style={{ color: g.policy.is_paid ? 'var(--accent)' : 'var(--ok)' }}>
-                  {g.policy.is_paid
-                    ? `Paid group (${Number(g.policy.entry_fee_usd || 0) > 0
-                      ? `$${Number(g.policy.entry_fee_usd).toFixed(2)}/month · $${(Number(g.policy.entry_fee_yearly_usd || 0) > 0 ? Number(g.policy.entry_fee_yearly_usd) : Number(g.policy.entry_fee_usd) * 12).toFixed(2)}/year`
-                      : `${g.policy.entry_fee_eth || '0'} ETH`})`
-                    : 'Free group'}
-                </strong>
+                &bull; Free group
                 {g.empty && <span style={{ color: 'var(--warn)' }}> &bull; No members left (not counted)</span>}
               </div>
               <div style={{ display: 'flex', gap: '6px' }}>
-                <button
-                  type="button"
-                  className="btn-outline"
-                  style={{
-                    padding: '4px 10px',
-                    fontSize: '0.9rem',
-                    borderColor: g.policy.is_paid ? 'var(--accent)' : undefined,
-                    color: g.policy.is_paid ? 'var(--accent)' : undefined,
-                  }}
-                  onClick={async () => {
-                    const isPaid = confirm(`Make "${g.name}" a PAID group (monthly / yearly subscription)? (Cancel = free group)`);
-                    let fee = String(Number(g.policy.entry_fee_usd || 0) > 0 ? g.policy.entry_fee_usd : '10');
-                    let yearlyFee = String(Number(g.policy.entry_fee_yearly_usd || 0));
-                    if (isPaid) {
-                      const promptFee = prompt('MONTHLY price in US dollars (e.g. 10). Members pay the ETH equivalent for 30 days:', fee);
-                      if (promptFee === null) return;
-                      fee = promptFee;
-                      if (!(Number(fee) > 0)) {
-                        setError('Enter a monthly price greater than 0 for a paid group.');
-                        return;
-                      }
-                      const promptYearly = prompt(
-                        `YEARLY price in US dollars for 365 days. Leave 0 for automatic (12 x monthly = $${(Number(fee) * 12).toFixed(2)}):`,
-                        yearlyFee
-                      );
-                      if (promptYearly === null) return;
-                      yearlyFee = promptYearly;
-                      if (!(Number(yearlyFee) >= 0)) {
-                        setError('The yearly price must be 0 (automatic) or more.');
-                        return;
-                      }
-                    }
-                    try {
-                      await updateGroupPolicy(
-                        g.group_id,
-                        {
-                          description: g.policy.description || '',
-                          visibility: g.policy.visibility,
-                          min_eth_balance_eth: g.policy.min_eth_balance_eth || '0',
-                          require_invitation: g.policy.require_invitation,
-                          is_paid: isPaid,
-                          entry_fee_usd: isPaid ? Number(fee) : 0,
-                          entry_fee_yearly_usd: isPaid ? Number(yearlyFee) : 0,
-                        },
-                        adminToken
-                      );
-                      loadAdminData();
-                      setStatusMsg(`Group "${g.name}" policy updated.`);
-                    } catch (err: any) {
-                      setError(err?.message || 'Update group policy failed');
-                    }
-                  }}
-                >
-                  {g.policy.is_paid ? `Edit Prices ($${Number(g.policy.entry_fee_usd || 0).toFixed(2)}/mo)` : 'Set as Paid Group'}
-                </button>
                 {overview?.role === 'superadmin' && (
                   <button
                     type="button"
@@ -680,69 +623,159 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
         </div>
       )}
 
-      {/* PAYMENTS: every payment, with the period it bought and a retry for ones stuck pending */}
+      {/* PAYMENTS: who paid, from which wallet, for what, the on-chain transaction, and a retry for stuck ones */}
       {overview && activeTab === 'payments' && (
-        <div className="deck-card" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div className="deck-title">Payments &amp; subscriptions</div>
+        <div className="deck-card" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div className="deck-title">Payments</div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              payFilterRef.current = { q: paySearchInput.trim(), status: payStatusInput };
+              setPayApplied(payFilterRef.current);
+              void loadAdminData();
+            }}
+            style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+          >
+            <input
+              type="search"
+              className="admin-settings-input"
+              aria-label="Search payments"
+              placeholder="@username, wallet address or transaction hash"
+              value={paySearchInput}
+              onChange={(e) => setPaySearchInput(e.target.value)}
+              style={{ flex: '1 1 280px', minWidth: 0 }}
+            />
+            <select
+              className="admin-settings-input"
+              aria-label="Payment status"
+              value={payStatusInput}
+              onChange={(e) => setPayStatusInput(e.target.value)}
+              style={{ flex: '0 0 auto', width: 'auto' }}
+            >
+              <option value="">All statuses</option>
+              <option value="verified">Confirmed</option>
+              <option value="pending">Pending</option>
+              <option value="failed">Failed</option>
+            </select>
+            <button type="submit" className="btn-outline" style={{ padding: '6px 12px' }}>
+              Search
+            </button>
+            {(payApplied.q || payApplied.status) && (
+              <button
+                type="button"
+                className="btn-outline"
+                style={{ padding: '6px 12px' }}
+                onClick={() => {
+                  setPaySearchInput('');
+                  setPayStatusInput('');
+                  payFilterRef.current = { q: '', status: '' };
+                  setPayApplied(payFilterRef.current);
+                  void loadAdminData();
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </form>
+          <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            Showing the latest {payments.length} payment{payments.length === 1 ? '' : 's'}
+            {payApplied.q ? ` matching "${payApplied.q}"` : ''}. A wallet search also finds every
+            payment by the member who owns that wallet.
+          </div>
           {payments.length === 0 ? (
-            <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>No payments yet.</div>
+            <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>No payments found.</div>
           ) : (
             <div style={{ overflowX: 'auto' }}>
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
                 <thead>
                   <tr style={{ textAlign: 'left', color: 'var(--text-muted)' }}>
                     <th style={{ padding: '6px' }}>Date</th>
-                    <th style={{ padding: '6px' }}>Wallet</th>
+                    <th style={{ padding: '6px' }}>Member</th>
+                    <th style={{ padding: '6px' }}>Paid from wallet</th>
                     <th style={{ padding: '6px' }}>For</th>
-                    <th style={{ padding: '6px' }}>Period</th>
                     <th style={{ padding: '6px' }}>Amount</th>
+                    <th style={{ padding: '6px' }}>Transaction</th>
                     <th style={{ padding: '6px' }}>Status</th>
                     <th style={{ padding: '6px' }} />
                   </tr>
                 </thead>
                 <tbody>
-                  {payments.map((p) => (
-                    <tr key={p.payment_id} style={{ borderTop: '1px solid var(--border-subtle)' }}>
-                      <td style={{ padding: '6px' }}>{formatDate(p.verified_at || p.created_at)}</td>
-                      <td style={{ padding: '6px', fontFamily: 'ui-monospace, monospace' }}>
-                        {p.wallet_address ? formatAddress(p.wallet_address) : '—'}
-                      </td>
-                      <td style={{ padding: '6px' }}>
-                        {(p.metadata?.purpose || 'platform_entry') === 'group_entry'
-                          ? `Group ${p.metadata?.target_id || ''}`
-                          : 'Membership'}
-                      </td>
-                      <td style={{ padding: '6px' }}>{p.metadata?.billing_period || 'monthly'}</td>
-                      <td style={{ padding: '6px', fontFamily: 'ui-monospace, monospace' }}>
-                        {p.status === 'verified' ? `${p.amount_formatted} ${p.currency}` : '—'}
-                      </td>
-                      <td style={{ padding: '6px' }} title={p.error_message || ''}>{p.status}</td>
-                      <td style={{ padding: '6px' }}>
-                        {p.status !== 'verified' && (
-                          <button
-                            type="button"
-                            className="btn-outline"
-                            style={{ padding: '3px 9px', fontSize: '0.9rem' }}
-                            onClick={async () => {
-                              try {
-                                const r = await retryAdminPayment(p.payment_id, adminToken);
-                                setStatusMsg(
-                                  r.success
-                                    ? 'Payment verified and access extended.'
-                                    : `Payment not credited (${r.status}).`
-                                );
-                                loadAdminData();
-                              } catch (err: any) {
-                                setError(err?.message || 'Retry failed');
-                              }
-                            }}
-                          >
-                            Retry
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {payments.map((p) => {
+                    const isGroup = (p.metadata?.purpose || 'platform_entry') === 'group_entry';
+                    const period = p.metadata?.billing_period === 'yearly' ? 'yearly' : 'monthly';
+                    const explorer =
+                      p.chain_id === 11155111 ? 'https://sepolia.etherscan.io/tx/' : p.chain_id === 1 ? 'https://etherscan.io/tx/' : null;
+                    const net = p.chain_id === 11155111 ? 'Sepolia (test)' : p.chain_id === 1 ? 'Mainnet' : `Chain ${p.chain_id ?? '?'}`;
+                    const statusText =
+                      p.status === 'verified' ? 'Confirmed' : p.status === 'pending' ? 'Pending' : p.status === 'failed' ? 'Failed' : p.status;
+                    return (
+                      <tr key={p.payment_id} style={{ borderTop: '1px solid var(--border-subtle)', verticalAlign: 'top' }}>
+                        <td style={{ padding: '6px', whiteSpace: 'nowrap' }}>{formatDate(p.verified_at || p.created_at)}</td>
+                        <td style={{ padding: '6px' }}>
+                          <div style={{ fontWeight: 600 }}>{p.member_username ? `@${p.member_username}` : 'No username'}</div>
+                          <div style={{ fontFamily: 'ui-monospace, monospace', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                            {p.user_id}
+                          </div>
+                        </td>
+                        <td style={{ padding: '6px', fontFamily: 'ui-monospace, monospace', fontSize: '0.82rem', wordBreak: 'break-all', minWidth: 160 }}>
+                          {p.wallet_address || '—'}
+                          {p.status !== 'verified' && p.wallet_address && (
+                            <div style={{ fontFamily: 'inherit', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                              (account wallet; the sending wallet is saved once confirmed)
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: '6px', whiteSpace: 'nowrap' }}>
+                          {isGroup ? 'Group (old payment)' : 'Membership'}, {period}
+                        </td>
+                        <td style={{ padding: '6px', fontFamily: 'ui-monospace, monospace', whiteSpace: 'nowrap' }}>
+                          {p.status === 'verified' ? `${p.amount_formatted} ${p.currency}` : '—'}
+                          <div style={{ fontFamily: 'inherit', fontSize: '0.78rem', color: 'var(--text-muted)' }}>{net}</div>
+                        </td>
+                        <td style={{ padding: '6px', fontFamily: 'ui-monospace, monospace', fontSize: '0.82rem' }}>
+                          {explorer ? (
+                            <a href={`${explorer}${p.transaction_reference}`} target="_blank" rel="noopener noreferrer" title={p.transaction_reference}>
+                              {p.transaction_reference.slice(0, 10)}...{p.transaction_reference.slice(-6)}
+                            </a>
+                          ) : (
+                            <span title={p.transaction_reference}>
+                              {p.transaction_reference.slice(0, 10)}...{p.transaction_reference.slice(-6)}
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ padding: '6px', minWidth: 120 }}>
+                          <div style={{ color: p.status === 'verified' ? 'var(--ok)' : p.status === 'failed' ? 'var(--danger)' : undefined }}>
+                            {statusText}
+                          </div>
+                          {p.status !== 'verified' && p.error_message && (
+                            <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{p.error_message}</div>
+                          )}
+                        </td>
+                        <td style={{ padding: '6px' }}>
+                          {p.status !== 'verified' && (
+                            <button
+                              type="button"
+                              className="btn-outline"
+                              style={{ padding: '3px 9px', fontSize: '0.9rem' }}
+                              onClick={async () => {
+                                try {
+                                  const r = await retryAdminPayment(p.payment_id, adminToken);
+                                  setStatusMsg(
+                                    r.success ? 'Payment confirmed and recorded.' : `Payment not confirmed (${r.status}).`
+                                  );
+                                  loadAdminData();
+                                } catch (err: any) {
+                                  setError(err?.message || 'Retry failed');
+                                }
+                              }}
+                            >
+                              Retry
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

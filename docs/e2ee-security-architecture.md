@@ -169,6 +169,6 @@ Because E2EE encrypts content rather than providing mixnet/onion anonymous routi
 
 - Cryptographic identities, local device vaults, and stored ciphertexts are strictly decoupled from Ethereum wallet balances, platform admission paywalls, and group entry fees.
 - Wallet balance drops or platform admission status changes **never** delete, corrupt, or block decryption of a user's existing locally stored encrypted messages or local device keys.
-- Conversely, holding a high ETH balance, paying the platform admission fee, or qualifying for a paid group **never** grants API or cryptographic access to another user's DMs or to an encrypted group without an explicit MLS `Add` Commit + `Welcome` from an active group member.
+- Conversely, holding a high ETH balance, paying the platform admission fee, or meeting a group's minimum ETH balance requirement **never** grants API or cryptographic access to another user's DMs or to an encrypted group without an explicit MLS `Add` Commit + `Welcome` from an active group member.
 
 ---

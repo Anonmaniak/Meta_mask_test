@@ -251,12 +251,22 @@ def peek_rpc_health_status() -> Dict[str, Any]:
     return cached if cached is not None else _configured_only_status()
 
 
+def _mainnet_confirmations() -> int:
+    """Blocks a Mainnet payment must be buried under before it counts (1 = the block itself)."""
+    try:
+        return max(1, min(12, int(os.getenv("PAYMENT_MAINNET_CONFIRMATIONS", "3"))))
+    except ValueError:
+        return 3
+
+
 def verify_onchain_payment_transaction(
     tx_hash: str,
     chain_id: int = 1,
     expected_sender: Optional[str] = None,
     expected_recipient: Optional[str] = None,
     allowed_chain_ids: Optional[List[int]] = None,
+    allowed_senders: Optional[List[str]] = None,
+    allowed_recipients: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Authoritatively queries the configured Ethereum RPC node to verify a transaction.
@@ -277,12 +287,26 @@ def verify_onchain_payment_transaction(
     if not expected_recipient or not Web3.is_address(expected_recipient):
         raise ValueError("Authorized payment destination is missing or invalid; verification rejected.")
     norm_expected_recipient = Web3.to_checksum_address(expected_recipient)
+    # The treasury address, plus (for a short while after the admin changes it) the previous one.
+    recipient_ok = {norm_expected_recipient.lower()}
+    for extra in allowed_recipients or []:
+        if extra and Web3.is_address(extra):
+            recipient_ok.add(str(extra).lower())
 
     norm_expected_sender: Optional[str] = None
     if expected_sender:
         if not Web3.is_address(expected_sender):
             raise ValueError(f"Invalid expected sender wallet address: {expected_sender}")
         norm_expected_sender = Web3.to_checksum_address(expected_sender)
+
+    # Any of the member's active linked wallets may pay (a member who signs in with a second
+    # linked wallet pays from that wallet, not necessarily the primary one).
+    sender_ok = set()
+    if norm_expected_sender:
+        sender_ok.add(norm_expected_sender.lower())
+    for extra in allowed_senders or []:
+        if extra and Web3.is_address(extra):
+            sender_ok.add(str(extra).lower())
 
     cid = int(chain_id or 1)
     allowed = list(allowed_chain_ids) if allowed_chain_ids is not None else [1, 11155111]
@@ -328,7 +352,7 @@ def verify_onchain_payment_transaction(
             val_wei = int(tx.get("value", 0))
 
             # Early check even when pending: if sender or recipient mismatch, fail immediately
-            if norm_expected_sender and sender and sender.lower() != norm_expected_sender.lower():
+            if sender_ok and sender and sender.lower() not in sender_ok:
                 return {
                     "verified": False,
                     "status": "failed",
@@ -341,7 +365,7 @@ def verify_onchain_payment_transaction(
                 }
             # A contract-creation tx (to=None) can never pay the authorized destination, so it
             # fails immediately too, exactly like the mined-path check below.
-            if not recipient or recipient.lower() != norm_expected_recipient.lower():
+            if not recipient or recipient.lower() not in recipient_ok:
                 return {
                     "verified": False,
                     "status": "failed",
@@ -377,7 +401,7 @@ def verify_onchain_payment_transaction(
         val_wei = int(tx.get("value", 0))
 
         # 1. Verify sender
-        if not sender or (norm_expected_sender and sender.lower() != norm_expected_sender.lower()):
+        if not sender or (sender_ok and sender.lower() not in sender_ok):
             return {
                 "verified": False,
                 "status": "failed",
@@ -391,7 +415,7 @@ def verify_onchain_payment_transaction(
             }
 
         # 2. Verify recipient matches authorized destination
-        if not recipient or recipient.lower() != norm_expected_recipient.lower():
+        if not recipient or recipient.lower() not in recipient_ok:
             return {
                 "verified": False,
                 "status": "failed",
@@ -417,6 +441,29 @@ def verify_onchain_payment_transaction(
                 "block_number": block_num,
                 "verification_source": rpc_source,
             }
+
+        # Real money (Ethereum Mainnet): wait until the block is a few blocks deep, because the newest
+        # block is occasionally replaced. Test networks (Sepolia) need only the first confirmation.
+        if cid == 1:
+            need = _mainnet_confirmations()
+            if need > 1:
+                head = int(w3.eth.block_number)
+                have = max(0, head - block_num + 1)
+                if have < need:
+                    return {
+                        "verified": False,
+                        "status": "pending",
+                        "reason": f"Waiting for network confirmations ({have}/{need})",
+                        "transaction_reference": raw_hash,
+                        "wallet_address": sender,
+                        "recipient_address": recipient,
+                        "amount_atomic": str(val_wei),
+                        "chain_id": cid,
+                        "block_number": block_num,
+                        "confirmations": have,
+                        "required_confirmations": need,
+                        "verification_source": rpc_source,
+                    }
 
         network_name = "sepolia" if cid == 11155111 else "ethereum"
         return {

@@ -4,7 +4,7 @@
 
 - **Runtime**: Python 3.10+ (tested on Python 3.14)
 - **Framework**: [FastAPI](https://fastapi.tiangolo.com/) + ASGI WebSockets (`uvicorn`)
-- **Database Engine**: **Neon PostgreSQL** (`psycopg2` `ThreadedConnectionPool`, `DB_POOL_MIN=3`, `DB_POOL_MAX=10`) with liveness health pings (`SELECT 1` after `DB_POOL_VALIDATE_AFTER_SECS=5`), idle connection purging + `503 Retry-After: 1` recovery in `app.py`, and persistent SQLite (`backend/local_dev.sqlite3`) fallback for local development when `NEON_DATABASE_URL` is omitted (automatic `:memory:` SQLite strictly for unit testing).
+- **Database Engine**: **Neon PostgreSQL** (`psycopg2` `ThreadedConnectionPool`, `DB_POOL_MIN=3`, `DB_POOL_MAX=10`) with liveness health pings (`SELECT 1` after `DB_POOL_VALIDATE_AFTER_SECS=25`), idle connection purging + `503 Retry-After: 1` recovery in `app.py`, and persistent SQLite (`backend/local_dev.sqlite3`) fallback for local development when `NEON_DATABASE_URL` is omitted (automatic `:memory:` SQLite strictly for unit testing).
 - **Live Pricing Oracle**: `price_oracle.py` fetches live ETH/USD spot rates from Coinbase (with Kraken fallback), caches for `ETH_PRICE_CACHE_SECS=60`, retains stale quotes up to `ETH_PRICE_STALE_OK_SECS=3600`, and falls back to the admin-configured fixed `eth_usd_price`.
 - **Ethereum Verification**: Read-only JSON-RPC client (`eth_rpc.py`) + `eth-account` (`EIP-4361` SIWE / `EIP-191` signature recovery)
 - **Server-Side Cryptography**: `cryptography` (OpenSSL `Ed25519PublicKey` verification for device bundles, NIST `P-256` curve validation) + `hashlib` (`SHA-256`, salted `BLAKE2b` rate-limit keys) + `secrets`
@@ -47,12 +47,12 @@ flowchart LR
    - Every user record in `chat_users` is keyed by immutable `usr_<24-hex>`.
    - Changing `@username` or rotating primary Ethereum wallets updates `chat_users` / `chat_user_wallets`, appends to `username_history` / `wallet_change_history`, and revokes stale wallet sessions without breaking conversation foreign keys or E2EE device identities.
 2. **Idempotent On-Chain Payment Verification & Recipient Validation**:
-   - Submitted transaction hashes (`POST /api/platform/payments/verify`) are verified via Ethereum JSON-RPC receipts (`eth_getTransactionReceipt` + `eth_getTransaction`), using Mainnet (`chain_id=1`, `RPC_URL_MAINNET`) or Sepolia (`chain_id=11155111`, `RPC_URL_SEPOLIA`) as selected by Admin `default_balance_chain_id`.
-   - Authoritative destination check: transaction recipient must strictly match the server-controlled `authorized_payment_destination` setting. Wrong-destination and pending contract-creation transactions (`to=None`) are rejected immediately (`failed`).
-   - Sender check: transaction sender must match the authenticated user's active wallet address.
-   - Network check: transaction chain ID must be within the allowed payment chain IDs.
-   - Unique constraints on `transaction_reference` ensure transactions cannot be processed twice or replayed.
-   - Purpose handling: transactions are tagged with `purpose` (`platform_entry` or `group_entry`), setting `chat_users.is_platform_paid = True` upon verified platform admission.
+   - Submitted transaction hashes (`POST /api/platform/payments/verify`) are verified via Ethereum JSON-RPC receipts (`eth_getTransactionReceipt` + `eth_getTransaction`), using Mainnet (`chain_id=1`, `RPC_URL_MAINNET`) or Sepolia (`chain_id=11155111`, `RPC_URL_SEPOLIA`) as selected by Admin `default_balance_chain_id`. Mainnet requires `PAYMENT_MAINNET_CONFIRMATIONS` (default `3`); Sepolia requires `1`.
+   - Authoritative destination check: transaction recipient must match the server-controlled `authorized_payment_destination` setting (or prior destination during the 30-min `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` window after an admin settings change). Wrong-destination and pending contract-creation transactions (`to=None`) are rejected immediately (`failed`).
+   - Sender check: transaction sender must match any active linked wallet of the authenticated user (`allowed_senders`).
+   - Network check: transaction chain ID must be within the allowed payment chain IDs (Mainnet is carried over during the 30-min grace window; Sepolia is never accepted once Mainnet is active).
+   - Unique constraints on `transaction_reference` ensure transactions cannot be processed twice or replayed, and concurrent subscription extensions are serialized via `pg_advisory_xact_lock`.
+   - Purpose handling: `platform_entry` sets `chat_users.is_platform_paid = True` and grants monthly (`30` d) or yearly (`365` d) membership (with `billing_period="auto"` selecting yearly when covered). Groups are free; legacy in-flight `group_entry` payments still record into `payment_records` without granting paid-group access.
    - Pending, failed, or reversed transactions are strictly rejected.
 3. **Zero-Plaintext E2EE Relay**:
    - All `/api/e2ee/dm/messages`, `/api/e2ee/groups/*/messages`, and `/api/e2ee/attachments` models enforce Pydantic `extra="forbid"` plus recursive `assert_zero_plaintext(...)` rejecting any field named `plaintext`, `text`, `body`, `message`, `private_key`, `seed_phrase`, or `pickle_key`.
@@ -60,9 +60,11 @@ flowchart LR
 4. **Optimistic Concurrency & Atomic Chat Feature Serialization**:
    - `submit_mls_commit_atomic` locks the `chat_groups` row (`SELECT ... FOR UPDATE` on PostgreSQL) and requires `expected_epoch == current_epoch`, returning `HTTP 409 Conflict` with `missing_commits` if another member advanced the group first.
    - `chat_features_db.set_pin` executes inside `_in_transaction(..., lock_key="pins:" + scope_key)` (PostgreSQL `pg_advisory_xact_lock` / SQLite `RLock`) with strictly monotonic `pinned_at` (`+1 µs` on fast-clock ties) so concurrent pins never exceed `PIN_LIMIT` (`3`) or evict the wrong message; `chat_features_db._ready_for` and `support_db._sqlite_schema_ready_for` track DB connection/pool object identity (`is`). `chat_dm_messages` includes `(sender_user_id, seq)` and `(recipient_user_id, seq)` indexes for fast DM conversation listing.
-5. **Server-Side Group Policy & Paid-Member Access Enforcement**:
-   - `eth_rpc.py` verifies live `eth_getBalance` directly from Ethereum Mainnet/Sepolia RPC nodes only on explicit verify actions or when `verify_user_meets_group_policy(..., refresh_balance=True)` sees a stale balance fail a group's `min_eth_balance_wei` check during join/discovery (`refresh_verified_balance_if_stale`, `BALANCE_REFRESH_SECS=600`, `60 s` per-member cooldown); group message sends pass `refresh_balance=False` so messaging never triggers RPC calls.
-   - `update_group_policy_endpoint` enforces verified `superadmin` authentication (`admin_verified`) for paid-group pricing changes (`is_paid`, `entry_fee_usd`, `entry_fee_yearly_usd`), falling back safely to normal session rights if an invalid `X-Admin-Token` is sent.
+5. **Server-Side Group Policy, Non-Blocking Real-Time & Paid-Member Access Enforcement**:
+   - `eth_rpc.py` verifies live `eth_getBalance` directly from Ethereum Mainnet/Sepolia RPC nodes only on explicit verify actions or when `verify_user_meets_group_policy(..., refresh_balance=True)` sees a stale balance fail a group's `min_eth_balance_wei` check during join/discovery (`refresh_verified_balance_if_stale`, `BALANCE_REFRESH_SECS=600`, `60 s` per-member cooldown); group message sends pass `refresh_balance=False` so messaging never triggers RPC calls, and hot policy/disappearing/pin/block/extended-user lookups are served from `auth_cache` (with background expired-message cleanup).
+   - Groups are always free (`update_group_policy_endpoint` and `upsert_group_access_policy` ignore legacy paid-group fields).
+   - WebSocket DB authentication and wallet-identity lookups run inside `asyncio.to_thread(...)` so the single ASGI event loop stays non-blocking.
+   - On Render/production, `app.py` keeps the service and Neon PostgreSQL warm via `/api/ping` (`KEEP_ALIVE_INTERVAL_SECS=600`) and `SELECT 1` (`NEON_KEEP_ALIVE_INTERVAL_SECS=240`).
    - Paid-Member Open Public Chat: both `GET` and `POST` `/api/platform/public-chat/messages` require `_require_paid_member_ctx` (legacy guest toggles and dead guest-posting branches have been removed).
    - Admin Presence Exclusion: `E2EERealtimeHub` excludes administrators (`superadmin`, `moderator`, `ADMIN_WALLET_ADDRESSES`) from `active_live` counts and `is_user_online` status indicators.
 6. **Environment Loading, Privacy, CORS & Log Hygiene**:

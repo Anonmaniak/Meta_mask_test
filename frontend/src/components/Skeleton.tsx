@@ -136,7 +136,7 @@ export const ChatMessagesSkeleton: React.FC<{ count?: number }> = ({ count = 5 }
   </div>
 );
 
-/** Skeleton for pricing modals (PlatformAdmissionModal / PaidGroupAdmissionModal). */
+/** Skeleton for the membership pricing modal (PlatformAdmissionModal). */
 export const PricingModalSkeleton: React.FC = () => (
   <div
     role="status"

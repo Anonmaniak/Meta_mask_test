@@ -24,15 +24,18 @@ This document details all environment variables used by the **Zyphra.in** Chat P
 | `ETH_PRICE_STALE_OK_SECS` | Optional | `3600` | Max age (seconds) a last-known live ETH/USD quote may still be served if upstream price APIs are unreachable. |
 | `PLATFORM_ENTRY_FEE_ETH` | Legacy / Optional | `0.01` | Legacy ETH-denominated entry fee fallback retained for backward compatibility with older databases. |
 | `DB_POOL_MIN` / `DB_POOL_MAX` | Optional | `3` / `10` | Minimum and maximum PostgreSQL connections maintained in `chat_db` `ThreadedConnectionPool`. |
-| `DB_POOL_VALIDATE_AFTER_SECS` | Optional | `5` | Idle duration (seconds) after which a pooled PostgreSQL connection is validated with `SELECT 1`. |
-| `DB_CONNECT_RETRIES` | Optional | `3` | Retry attempts when establishing initial Neon PostgreSQL connections. |
-| `AUTH_CACHE_TTL_SEC` | Optional | `30` | In-memory TTL (seconds) for session/user/settings lookups (`0` disables; invalidated immediately on writes). |
+| `DB_POOL_VALIDATE_AFTER_SECS` | Optional | `25` | Idle duration (seconds) after which a pooled PostgreSQL connection is validated with `SELECT 1`. |
+| `DB_CONNECT_RETRIES` | Optional | `4` | Retry attempts when establishing initial Neon PostgreSQL connections. |
+| `AUTH_CACHE_TTL_SEC` | Optional | `30` | In-memory TTL (seconds) for session/user/settings/group/policy lookups (`0` disables; invalidated immediately on writes). |
 | `BALANCE_REFRESH_SECS` | Optional | `600` | Age threshold (seconds) before a failed minimum-ETH group policy check triggers an on-demand RPC balance refresh (`60 s` per-user cooldown; never runs at login or per message send). |
 | `RENDER_EXTERNAL_URL` | Optional | `""` | Base URL (injected automatically on Render) for periodic self `/api/ping` keep-alive pings on Render. |
-| `KEEP_ALIVE_INTERVAL_SECS` | Optional | `900` | Interval in seconds between Render self-pings (default `900` = 15 minutes; minimum `60`). |
+| `KEEP_ALIVE_INTERVAL_SECS` | Optional | `600` | Interval in seconds between Render self-pings (default `600` = 10 minutes; minimum `60`). |
 | `KEEP_ALIVE_ENABLED` | Optional | Auto on `RENDER` | Explicitly enable (`1`) or disable (`0`) the self-ping background loops. |
 | `NEON_KEEP_ALIVE_INTERVAL_SECS` | Optional | `240` | Interval in seconds between Neon PostgreSQL `SELECT 1` keep-alive pings (default `240` = 4 minutes, safely under Neon's 5-minute auto-suspend timeout; minimum `30`). |
 | `NEON_KEEP_ALIVE_ENABLED` | Optional | Auto on `RENDER` | Explicitly enable (`1`) or disable (`0`) the Neon PostgreSQL keep-alive loop. |
+| `PAYMENT_MAINNET_CONFIRMATIONS` | Optional | `3` | Minimum block confirmations required for Ethereum Mainnet (`chain_id=1`) payments before verification passes (Sepolia requires `1`). |
+| `PAYMENT_UPDATE_LOCK_MINUTES` | Optional | `5` | Minutes new payments pause after changing membership price, treasury destination, or network. |
+| `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` | Optional | `30` | Minutes in-flight payments under previous price/address/Mainnet settings remain accepted after an admin settings change. |
 | `CHAT_KEY_CHALLENGE_TTL_SECONDS` | Optional | `300` | Challenge expiration window (seconds) for legacy public-room key challenges. |
 | `ADMIN_WALLET_ADDRESSES` | Optional | `""` | Comma-separated `0x...` wallet addresses automatically granted `superadmin` RBAC on SIWE login. |
 | `ADMIN_TOKEN` | Optional | `""` | Break-glass administrative secret (`X-Admin-Token`); ignored unless at least 24 characters. |

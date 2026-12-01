@@ -536,7 +536,7 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
               <div style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
                 {paidInfo.isPaid
                   ? `Paid group${paidInfo.monthlyUsd > 0 ? ` ($${paidInfo.monthlyUsd.toFixed(2)}/month)` : ''}. Saving here keeps it paid; only the platform admin changes prices.`
-                  : 'Free group. Only the platform admin can make a group paid.'}
+                  : 'Free group.'}
               </div>
             )}
             <div>

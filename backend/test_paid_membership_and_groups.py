@@ -261,132 +261,51 @@ class TestPaidMembershipAndGroups(unittest.TestCase):
                   "creator_device_id": dev, **extra},
         )
 
-    def test_03_admin_creates_paid_group_priced_in_usd(self):
-        self._enable_paywall(usd=0, rate=2000.0)  # platform entry free; $1 = 0.0005 ETH
+    def test_03_groups_are_always_free(self):
+        """Group payments were removed: price fields are ignored and nothing can be paid for a group."""
+        self._enable_paywall(usd=0, rate=2000.0)
         _, admin_data, admin_h, admin_dev = self._make_admin()
 
-        # A normal member cannot create a paid group
-        member_acc = Account.create()
-        member = self._siwe_login(member_acc)
-        member_h = {"Authorization": f"Bearer {member['session_token']}"}
-        mdev = f"dev_mem_{secrets.token_hex(4)}"
-        mb, _ = generate_signed_test_device(member["user"]["user_id"], mdev)
-        self.client.post("/api/e2ee/devices/register", json=mb, headers=member_h)
-        denied = self._create_group(member_h, mdev, is_paid=True, entry_fee_usd=20)
-        self.assertEqual(denied.status_code, 403, denied.text)
-
-        # Paid group needs a price
-        no_price = self._create_group(admin_h, admin_dev, is_paid=True)
-        self.assertEqual(no_price.status_code, 400, no_price.text)
-
-        # Admin creates it as a $20 group
+        # Even the platform admin asking for a "paid" group gets a free one
         g = self._create_group(admin_h, admin_dev, is_paid=True, entry_fee_usd=20, visibility="public")
         self.assertEqual(g.status_code, 200, g.text)
         group_id = g.json()["group"]["group_id"]
-        self.assertTrue(g.json()["group"]["policy"]["is_paid"])
+        self.assertFalse(g.json()["group"]["policy"]["is_paid"])
 
-        # Candidate sees the price in USD and ETH (20 / 2000 = 0.01)
         cand_acc = Account.create()
         cand = self._siwe_login(cand_acc)
         cand_uid = cand["user"]["user_id"]
         cand_h = {"Authorization": f"Bearer {cand['session_token']}"}
         gp = self.client.get(f"/api/platform/groups/{group_id}/pricing", headers=cand_h).json()
-        self.assertTrue(gp["is_paid"])
-        self.assertEqual(gp["entry_fee_usd"], 20.0)
-        self.assertEqual(gp["entry_fee_eth"], "0.01")
-        self.assertFalse(gp["has_paid"])
+        self.assertFalse(gp["is_paid"])
+        self.assertTrue(platform_db.verify_user_meets_group_policy(group_id, cand_uid)[0])
 
-        # Shows up in discovery with the price
-        disc = self.client.get("/api/platform/groups/discover", headers=cand_h).json()["groups"]
-        entry = next(x for x in disc if x["group_id"] == group_id)
-        self.assertEqual(entry["entry_fee_usd"], 20.0)
-
-        # Not admitted before paying; join request is refused
-        meets, reason = platform_db.verify_user_meets_group_policy(group_id, cand_uid)
-        self.assertFalse(meets)
-        self.assertIn("subscription", reason)
-        self.assertIn("$20.00/month", reason)
-        self.assertIn("$240.00/year", reason)  # yearly defaults to 12 x monthly
-        refused = self.client.post(f"/api/platform/groups/{group_id}/join-request", headers=cand_h)
-        self.assertEqual(refused.status_code, 402)  # 402 + group id/name so the app opens the payment window
-        self.assertEqual(refused.json()["detail"]["code"], "group_payment_required")
-        self.assertEqual(refused.json()["detail"]["group_id"], group_id)
-
-        # Underpayment is rejected for the group too
-        with patch("eth_rpc.verify_onchain_payment_transaction", return_value=self._tx_result(cand_acc.address, "0.002")):
+        # ETH really sent for a group (by an older app version) is recorded, never lost, but unlocks nothing
+        with patch("eth_rpc.verify_onchain_payment_transaction", return_value=self._tx_result(cand_acc.address, "0.01")):
             r = self.client.post("/api/platform/payments/verify", headers=cand_h, json={
                 "transaction_reference": "0x" + "8a" * 32, "chain_id": 1, "purpose": "group_entry", "group_id": group_id})
-        self.assertFalse(r.json()["success"])
-        self.assertIn("Insufficient", r.json()["reason"])
-
-        # Correct payment admits them
-        with patch("eth_rpc.verify_onchain_payment_transaction", return_value=self._tx_result(cand_acc.address, "0.01")):
-            r = self.client.post("/api/platform/payments/verify", headers=cand_h, json={
-                "transaction_reference": "0x" + "8b" * 32, "chain_id": 1, "purpose": "group_entry", "group_id": group_id})
         self.assertTrue(r.json()["success"], r.text)
-        meets, reason = platform_db.verify_user_meets_group_policy(group_id, cand_uid)
-        self.assertTrue(meets, reason)
-        self.assertTrue(self.client.get(f"/api/platform/groups/{group_id}/pricing", headers=cand_h).json()["has_paid"])
-        self.assertEqual(self.client.post(f"/api/platform/groups/{group_id}/join-request", headers=cand_h).status_code, 200)
+        self.assertEqual(platform_db.get_payment_by_tx_ref("0x" + "8a" * 32)["status"], "verified")
+        status_body = self.client.get("/api/platform/membership/status", headers=cand_h).json()
+        self.assertEqual(status_body["group_subscriptions"], [])
+        self.assertEqual(status_body["group_free_access"], [])
 
-        # Paying for a FREE group is refused
-        free = self._create_group(admin_h, admin_dev)
-        free_id = free.json()["group"]["group_id"]
-        with patch("eth_rpc.verify_onchain_payment_transaction", return_value=self._tx_result(cand_acc.address, "0.01")):
-            r = self.client.post("/api/platform/payments/verify", headers=cand_h, json={
-                "transaction_reference": "0x" + "8c" * 32, "chain_id": 1, "purpose": "group_entry", "group_id": free_id})
-        self.assertEqual(r.status_code, 400)
 
-    def test_03b_only_superadmin_changes_price_and_membership_alone_is_not_enough(self):
+    def test_03b_saving_group_settings_never_makes_it_paid(self):
         self._enable_paywall(usd=0, rate=2000.0)
         _, admin_data, admin_h, admin_dev = self._make_admin()
-        g = self._create_group(admin_h, admin_dev, visibility="public")  # starts FREE
+        g = self._create_group(admin_h, admin_dev, visibility="public")
         group_id = g.json()["group"]["group_id"]
-        policy = {"description": "x", "visibility": "public", "require_invitation": False}
-
-        # A regular group owner (not platform admin) cannot make their own group paid
-        owner_acc = Account.create()
-        owner = self._siwe_login(owner_acc)
-        owner_h = {"Authorization": f"Bearer {owner['session_token']}"}
-        odev = f"dev_own_{secrets.token_hex(4)}"
-        ob, _ = generate_signed_test_device(owner["user"]["user_id"], odev)
-        self.client.post("/api/e2ee/devices/register", json=ob, headers=owner_h)
-        own_group = self._create_group(owner_h, odev).json()["group"]["group_id"]
-        r = self.client.put(f"/api/platform/groups/{own_group}/policy", headers=owner_h,
-                            json={**policy, "is_paid": True, "entry_fee_usd": 5})
-        self.assertEqual(r.status_code, 403, r.text)
-        # ...but can still edit normal settings; payment fields are left alone
-        r = self.client.put(f"/api/platform/groups/{own_group}/policy", headers=owner_h,
-                            json={**policy, "description": "updated by owner"})
+        r = self.client.put(
+            f"/api/platform/groups/{group_id}/policy",
+            headers=admin_h,
+            json={"description": "x", "visibility": "public", "require_invitation": False,
+                  "is_paid": True, "entry_fee_usd": 50, "entry_fee_yearly_usd": 400},
+        )
         self.assertEqual(r.status_code, 200, r.text)
         self.assertFalse(r.json()["policy"]["is_paid"])
+        self.assertFalse(platform_db.get_group_access_policy(group_id)["is_paid"])
 
-        # Superadmin makes the admin's group paid at $12.50
-        r = self.client.put(f"/api/platform/groups/{group_id}/policy", headers=admin_h,
-                            json={**policy, "is_paid": True, "entry_fee_usd": 12.5})
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["policy"]["entry_fee_usd"], 12.5)
-        self.assertEqual(r.json()["policy"]["entry_fee_eth"], "0.00625")  # 12.5 / 2000
-
-        # Admin (a member of their own group) is never locked out by the new fee
-        admin_uid = admin_data["user"]["user_id"]
-        self.assertTrue(platform_db.verify_user_meets_group_policy(group_id, admin_uid)[0])
-
-        # Paid groups are a subscription: being a member is NOT enough, an active subscription is required.
-        # (Existing paying members are given 30 days by the one-time migration 010.)
-        old_member = self._siwe_login(Account.create())["user"]["user_id"]
-        self.assertFalse(platform_db.verify_user_meets_group_policy(group_id, old_member)[0])
-        with patch("e2ee_db.is_active_group_member", return_value=True):
-            self.assertFalse(platform_db.verify_user_meets_group_policy(group_id, old_member)[0])
-
-        # Paid with no price is rejected; making it free again works
-        bad = self.client.put(f"/api/platform/groups/{group_id}/policy", headers=admin_h,
-                              json={**policy, "is_paid": True, "entry_fee_usd": 0})
-        self.assertEqual(bad.status_code, 400, bad.text)
-        free_again = self.client.put(f"/api/platform/groups/{group_id}/policy", headers=admin_h,
-                                     json={**policy, "is_paid": False})
-        self.assertFalse(free_again.json()["policy"]["is_paid"])
-        self.assertEqual(free_again.json()["policy"]["entry_fee_usd"], 0.0 if isinstance(free_again.json()["policy"]["entry_fee_usd"], float) else "0")
 
 
 if __name__ == "__main__":
