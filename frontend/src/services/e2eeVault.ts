@@ -131,8 +131,15 @@ function hasIndexedDB(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
 }
 
+// One shared connection to the vault database for the whole tab. Opening IndexedDB is slow (it was
+// done for every single read and write, twice per message when a chat loaded); now it is opened once
+// and reused. If the browser asks us to let go (another tab upgrades or deletes the database) the
+// connection is closed and the next call simply opens a fresh one.
+let vaultDbPromise: Promise<IDBDatabase> | null = null;
+
 function openVaultDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (vaultDbPromise) return vaultDbPromise;
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(VAULT_DB_NAME, VAULT_DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -143,14 +150,47 @@ function openVaultDB(): Promise<IDBDatabase> {
         db.createObjectStore(RECORD_STORE, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open E2EE IndexedDB vault'));
+    req.onsuccess = () => {
+      const db = req.result;
+      const forget = () => {
+        if (vaultDbPromise === opening) vaultDbPromise = null;
+        cachedMasterKey = null; // re-read the key from whatever database we open next
+      };
+      db.onversionchange = () => {
+        forget();
+        db.close();
+      };
+      db.onclose = forget;
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (vaultDbPromise === opening) vaultDbPromise = null;
+      reject(req.error || new Error('Failed to open E2EE IndexedDB vault'));
+    };
   });
+  vaultDbPromise = opening;
+  return opening;
+}
+
+/** Starts a transaction on the shared connection, reopening it once if the browser had closed it. */
+async function vaultTransaction(storeName: string, mode: IDBTransactionMode): Promise<IDBTransaction> {
+  const db = await openVaultDB();
+  try {
+    return db.transaction(storeName, mode);
+  } catch {
+    // InvalidStateError: the connection was closed under us. Open a new one and try once more.
+    vaultDbPromise = null;
+    const fresh = await openVaultDB();
+    return fresh.transaction(storeName, mode);
+  }
 }
 
 let masterKeyInflightPromise: Promise<CryptoKey> | null = null;
+// The vault key never changes once created (it is never deleted), so it is read from the database once.
+let cachedMasterKey: CryptoKey | null = null;
 
 async function getOrCreateMasterWrappingKey(): Promise<CryptoKey> {
+  if (cachedMasterKey) return cachedMasterKey;
   if (masterKeyInflightPromise) {
     return masterKeyInflightPromise;
   }
@@ -170,38 +210,59 @@ async function getOrCreateMasterWrappingKey(): Promise<CryptoKey> {
         return generated;
       }
 
-      const db = await openVaultDB();
-      try {
-        const existingKey = await new Promise<CryptoKey | null>((resolve, reject) => {
-          const tx = db.transaction(MASTER_KEY_STORE, 'readonly');
-          const req = tx.objectStore(MASTER_KEY_STORE).get(MASTER_KEY_ID);
+      const readTx = await vaultTransaction(MASTER_KEY_STORE, 'readonly');
+      const existingKey = await new Promise<CryptoKey | null>((resolve, reject) => {
+        const req = readTx.objectStore(MASTER_KEY_STORE).get(MASTER_KEY_ID);
+        req.onsuccess = () => resolve(req.result?.key || null);
+        req.onerror = () => reject(req.error);
+      });
+      if (existingKey) {
+        cachedMasterKey = existingKey;
+        return existingKey;
+      }
+
+      const generated = await wc.subtle.generateKey(
+        { name: 'AES-GCM', length: 256 },
+        false, // Non-extractable hardware/browser-protected CryptoKey
+        ['encrypt', 'decrypt']
+      );
+
+      // 'add' (not 'put'): if another tab created the key a moment ago, keep THEIRS, never overwrite
+      // it (overwriting would make everything that tab saved unreadable).
+      const writeTx = await vaultTransaction(MASTER_KEY_STORE, 'readwrite');
+      const stored = await new Promise<boolean>((resolve, reject) => {
+        const req = writeTx.objectStore(MASTER_KEY_STORE).add({
+          id: MASTER_KEY_ID,
+          key: generated,
+          createdAt: new Date().toISOString(),
+        });
+        req.onerror = (ev) => {
+          if (req.error?.name === 'ConstraintError') {
+            ev.preventDefault(); // already exists: not an error for us
+            resolve(false);
+          } else {
+            reject(req.error);
+          }
+        };
+        writeTx.oncomplete = () => resolve(true);
+        writeTx.onabort = () => resolve(false);
+        writeTx.onerror = () => {
+          /* handled by req.onerror */
+        };
+      });
+      if (!stored) {
+        const againTx = await vaultTransaction(MASTER_KEY_STORE, 'readonly');
+        const theirs = await new Promise<CryptoKey | null>((resolve, reject) => {
+          const req = againTx.objectStore(MASTER_KEY_STORE).get(MASTER_KEY_ID);
           req.onsuccess = () => resolve(req.result?.key || null);
           req.onerror = () => reject(req.error);
         });
-        if (existingKey) {
-          return existingKey;
-        }
-
-        const generated = await wc.subtle.generateKey(
-          { name: 'AES-GCM', length: 256 },
-          false, // Non-extractable hardware/browser-protected CryptoKey
-          ['encrypt', 'decrypt']
-        );
-
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(MASTER_KEY_STORE, 'readwrite');
-          tx.objectStore(MASTER_KEY_STORE).put({
-            id: MASTER_KEY_ID,
-            key: generated,
-            createdAt: new Date().toISOString(),
-          });
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-        });
-        return generated;
-      } finally {
-        db.close();
+        if (!theirs) throw new Error('Could not create the local vault key');
+        cachedMasterKey = theirs;
+        return theirs;
       }
+      cachedMasterKey = generated;
+      return generated;
     } finally {
       masterKeyInflightPromise = null;
     }
@@ -244,17 +305,13 @@ export async function putVaultRecord<T>(recordId: string, value: T): Promise<voi
     return;
   }
 
-  const db = await openVaultDB();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(RECORD_STORE, 'readwrite');
-      tx.objectStore(RECORD_STORE).put(row);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } finally {
-    db.close();
-  }
+  const tx = await vaultTransaction(RECORD_STORE, 'readwrite');
+  await new Promise<void>((resolve, reject) => {
+    tx.objectStore(RECORD_STORE).put(row);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Vault write was aborted'));
+  });
 }
 
 export async function getVaultRecord<T>(recordId: string): Promise<T | null> {
@@ -264,17 +321,12 @@ export async function getVaultRecord<T>(recordId: string): Promise<T | null> {
   if (!hasIndexedDB()) {
     row = memoryEncryptedRecords.get(recordId) || null;
   } else {
-    const db = await openVaultDB();
-    try {
-      row = await new Promise<EncryptedRecordRow | null>((resolve, reject) => {
-        const tx = db.transaction(RECORD_STORE, 'readonly');
-        const req = tx.objectStore(RECORD_STORE).get(recordId);
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => reject(req.error);
-      });
-    } finally {
-      db.close();
-    }
+    const tx = await vaultTransaction(RECORD_STORE, 'readonly');
+    row = await new Promise<EncryptedRecordRow | null>((resolve, reject) => {
+      const req = tx.objectStore(RECORD_STORE).get(recordId);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
   }
 
   if (!row) return null;
@@ -308,34 +360,25 @@ export async function deleteVaultRecord(recordId: string): Promise<void> {
     return;
   }
 
-  const db = await openVaultDB();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(RECORD_STORE, 'readwrite');
-      tx.objectStore(RECORD_STORE).delete(recordId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } finally {
-    db.close();
-  }
+  const tx = await vaultTransaction(RECORD_STORE, 'readwrite');
+  await new Promise<void>((resolve, reject) => {
+    tx.objectStore(RECORD_STORE).delete(recordId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Vault delete was aborted'));
+  });
 }
 
 export async function listRawEncryptedVaultRowsForAudit(): Promise<EncryptedRecordRow[]> {
   if (!hasIndexedDB()) {
     return Array.from(memoryEncryptedRecords.values());
   }
-  const db = await openVaultDB();
-  try {
-    return await new Promise<EncryptedRecordRow[]>((resolve, reject) => {
-      const tx = db.transaction(RECORD_STORE, 'readonly');
-      const req = tx.objectStore(RECORD_STORE).getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
-  } finally {
-    db.close();
-  }
+  const tx = await vaultTransaction(RECORD_STORE, 'readonly');
+  return await new Promise<EncryptedRecordRow[]>((resolve, reject) => {
+    const req = tx.objectStore(RECORD_STORE).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
 }
 
 export async function wipeUserDeviceVault(userId: string): Promise<void> {

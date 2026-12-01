@@ -261,6 +261,28 @@ interface ConversationSyncEntry {
   /** Records we could not decrypt yet (e.g. own message whose vault copy was still being saved). */
   retry: Record<string, any>;
   lastReceiptSeq: number;
+  /** Goes up every time `msgs` changes, so the screen can tell whether it shows the latest list. */
+  version?: number;
+}
+
+/** Reads already-decrypted messages from the local vault in parallel (in batches), instead of one by one. */
+async function preloadVaultPlaintexts(
+  userId: string,
+  recs: Array<{ message_id: string; deleted?: unknown; expired?: unknown }>
+): Promise<Map<string, E2EEPlaintextEnvelope | null>> {
+  const out = new Map<string, E2EEPlaintextEnvelope | null>();
+  const wanted = recs.filter((r) => !r.deleted && !r.expired);
+  const BATCH = 200;
+  for (let i = 0; i < wanted.length; i += BATCH) {
+    const slice = wanted.slice(i, i + BATCH);
+    const found = await Promise.all(
+      slice.map((r) =>
+        loadVaultDecryptedMessage<E2EEPlaintextEnvelope>(userId, r.message_id).catch(() => null)
+      )
+    );
+    slice.forEach((r, idx) => out.set(r.message_id, found[idx]));
+  }
+  return out;
 }
 
 interface PeerSecuritySnapshot {
@@ -510,6 +532,8 @@ export const Chat: React.FC<ChatProps> = ({
   const selectedGroupIdRef = useRef<string | null>(null);
   const resolvedPeerCacheRef = useRef<Record<string, { peer: ResolvedPeerTarget; at: number }>>({});
   const syncCacheRef = useRef<Record<string, ConversationSyncEntry>>({});
+  // Which version of each conversation's message list is on screen (see ConversationSyncEntry.version).
+  const shownVersionRef = useRef<Record<string, number>>({});
   const convStateCacheRef = useRef<Record<string, ConversationState>>({});
   const peerSecCacheRef = useRef<Record<string, PeerSecuritySnapshot>>({});
   const peerDevicesCacheRef = useRef<
@@ -717,18 +741,38 @@ export const Chat: React.FC<ChatProps> = ({
     [setE2eeProfile]
   );
 
-  // Auto-resume local vault on SIWE login OR HttpOnly cookie session reload
+  // Auto-resume local vault on SIWE login OR HttpOnly cookie session reload.
+  // If it fails (for example the server is still waking up), try again after 3 s, 6 s, 12 s ... (max 30 s)
+  // instead of leaving private chats and groups empty until the page is refreshed.
+  const [vaultRetryTick, setVaultRetryTick] = useState(0);
+  const vaultRetryDelayRef = useRef(3000);
   useEffect(() => {
     if (
-      e2eeProfile &&
-      !isWalletMismatch &&
-      (!localDeviceId || vaultBoundUserId !== e2eeProfile.user_id)
+      !e2eeProfile ||
+      isWalletMismatch ||
+      (localDeviceId && vaultBoundUserId === e2eeProfile.user_id)
     ) {
-      ensureLocalDeviceVaultReady(e2eeProfile).catch((err) => {
-        console.warn('Auto vault resume warning:', err);
-      });
+      vaultRetryDelayRef.current = 3000;
+      return;
     }
-  }, [e2eeProfile, isWalletMismatch, localDeviceId, vaultBoundUserId, ensureLocalDeviceVaultReady]);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    ensureLocalDeviceVaultReady(e2eeProfile)
+      .then(() => {
+        vaultRetryDelayRef.current = 3000;
+      })
+      .catch((err) => {
+        console.warn('Auto vault resume warning:', err);
+        if (cancelled) return;
+        const wait = vaultRetryDelayRef.current;
+        vaultRetryDelayRef.current = Math.min(wait * 2, 30000);
+        timer = setTimeout(() => setVaultRetryTick((n) => n + 1), wait);
+      });
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [e2eeProfile, isWalletMismatch, localDeviceId, vaultBoundUserId, ensureLocalDeviceVaultReady, vaultRetryTick]);
 
   // Bootstrap E2EE authenticated session via EIP-4361 SIWE + local encrypted device vault
   const authenticateE2EESession = useCallback(async () => {
@@ -1015,8 +1059,10 @@ export const Chat: React.FC<ChatProps> = ({
     const cached = syncCacheRef.current[cacheKey];
     if (cached) {
       const snapshot = [...cached.msgs];
+      shownVersionRef.current[cacheKey] = cached.version || 0;
       setMessages(mergeScopeMessages(snapshot, activeScope));
-      setLoadedScopeKey(activeScope);
+      // An empty list that has never been filled is still loading (avoids a blank "no messages" flash).
+      setLoadedScopeKey(cached.msgs.length || cached.lastSeq ? activeScope : null);
     } else {
       setMessages(mergeScopeMessages([], activeScope));
       setLoadedScopeKey(null);
@@ -1071,6 +1117,7 @@ export const Chat: React.FC<ChatProps> = ({
           const needSecCheck = !cachedSec || forceSecurityRefreshRef.current || Date.now() - cachedSec.at > 30000;
           if (needSecCheck) forceSecurityRefreshRef.current = false;
 
+          let dmPreloaded = new Map<string, E2EEPlaintextEnvelope | null>();
           const resolveDm = async (rec: any) => {
             if (rec.deleted || rec.expired) {
               const setupCt = rec.device_ciphertexts?.[myDevId];
@@ -1085,7 +1132,9 @@ export const Chat: React.FC<ChatProps> = ({
               if (already) await deleteVaultRecord(`dec_msg:${myUserId}:${rec.message_id}`).catch(() => { });
               return null;
             }
-            let cached = await loadVaultDecryptedMessage<E2EEPlaintextEnvelope>(myUserId, rec.message_id);
+            let cached = dmPreloaded.has(rec.message_id)
+              ? dmPreloaded.get(rec.message_id) || null
+              : await loadVaultDecryptedMessage<E2EEPlaintextEnvelope>(myUserId, rec.message_id);
             if (!cached) {
               const devCt = rec.device_ciphertexts[myDevId];
               if (devCt) {
@@ -1153,7 +1202,12 @@ export const Chat: React.FC<ChatProps> = ({
             return out;
           })();
 
-          const [, newDmMessages] = await Promise.all([secPromise, fetchDmPromise]);
+          // The device-safety check runs in the background: messages are shown without waiting for it.
+          void secPromise;
+          const newDmMessages = await fetchDmPromise;
+          // Already-decrypted messages come from the local vault in parallel; only new ones are decrypted
+          // (one at a time, in order, as the encryption requires).
+          dmPreloaded = await preloadVaultPlaintexts(myUserId, newDmMessages);
 
           let changed = false;
           for (const [mid, rec] of Object.entries(dmEntry.retry)) {
@@ -1176,10 +1230,20 @@ export const Chat: React.FC<ChatProps> = ({
             }
           }
           dmEntry.lastSeq = maxSeq;
+          if (changed) dmEntry.version = (dmEntry.version || 0) + 1;
 
           if (isStillCurrent()) {
-            if (changed || newDmMessages.length > 0 || dmEntry.msgs.length === 0) {
+            // Also redraw when the screen shows an older list: an earlier load may have finished while
+            // the chat was being (re)opened and its result was not drawn (that needed a page refresh).
+            const dmVersion = dmEntry.version || 0;
+            if (
+              changed ||
+              newDmMessages.length > 0 ||
+              dmEntry.msgs.length === 0 ||
+              shownVersionRef.current[dmCacheKey] !== dmVersion
+            ) {
               const dmServerMsgs = [...dmEntry.msgs];
+              shownVersionRef.current[dmCacheKey] = dmVersion;
               setMessages(mergeScopeMessages(dmServerMsgs, dmScope));
             }
             setLoadedScopeKey(scopeAtStart);
@@ -1254,12 +1318,16 @@ export const Chat: React.FC<ChatProps> = ({
             }
           }
 
+          // Already-decrypted messages come from the local vault in parallel; only new ones are decrypted.
+          const grpPreloaded = await preloadVaultPlaintexts(myUserId, newGrpMessages);
           const resolveGrp = async (gm: any) => {
             if (gm.deleted) {
               await deleteVaultRecord(`dec_msg:${myUserId}:${gm.message_id}`).catch(() => { });
               return null;
             }
-            let cached = await loadVaultDecryptedMessage<E2EEPlaintextEnvelope>(myUserId, gm.message_id);
+            let cached = grpPreloaded.has(gm.message_id)
+              ? grpPreloaded.get(gm.message_id) || null
+              : await loadVaultDecryptedMessage<E2EEPlaintextEnvelope>(myUserId, gm.message_id);
             if (!cached) {
               try {
                 cached = await decryptMlsGroupMessage(myUserId, targetGroupId, gm.mls_ciphertext_b64);
@@ -1314,10 +1382,18 @@ export const Chat: React.FC<ChatProps> = ({
             }
           }
           grpEntry.lastSeq = grpMaxSeq;
+          if (changed) grpEntry.version = (grpEntry.version || 0) + 1;
 
           if (isStillCurrent()) {
-            if (changed || newGrpMessages.length > 0 || grpEntry.msgs.length === 0) {
+            const grpVersion = grpEntry.version || 0;
+            if (
+              changed ||
+              newGrpMessages.length > 0 ||
+              grpEntry.msgs.length === 0 ||
+              shownVersionRef.current[grpCacheKey] !== grpVersion
+            ) {
               const grpServerMsgs = [...grpEntry.msgs];
+              shownVersionRef.current[grpCacheKey] = grpVersion;
               setMessages(mergeScopeMessages(grpServerMsgs, grpScope));
             }
             setLoadedScopeKey(scopeAtStart);
