@@ -33,6 +33,13 @@ class DuplicateMessageError(Exception):
     """Raised when a message_id has already been recorded (replay attempt)."""
 
 
+class MessageIdConflictError(DuplicateMessageError):
+    """The message_id is already stored for a different sender, private chat or group.
+
+    A retry of the SAME message (same sender, same private chat or group) is not an error: the
+    insert functions return the stored original instead (see `_dm_replay_or_conflict`)."""
+
+
 FORBIDDEN_PLAINTEXT_KEYS = frozenset({
     "plaintext",
     "message",
@@ -2215,6 +2222,221 @@ def claim_mls_key_packages_for_user(target_user_id: str) -> List[Dict[str, Any]]
 # 4. PRIVATE 1-TO-1 / MULTI-DEVICE OLM v2 MESSAGES
 # ============================================================================
 
+# ----------------------------------------------------------------------------
+# Idempotent message sends
+#
+# The app retries a send with the SAME message_id when it never saw the answer (lost response, or
+# a 503 after the row was already committed). The stored row decides what a repeat means:
+#   * same sender + same private chat / group -> the stored original is returned, unchanged
+#     ("replayed": True). No second row, nothing overwritten, and the caller sends no new live
+#     events or mention notices for it.
+#   * anything else -> MessageIdConflictError (another person's id, or an id from another chat).
+# A message_id is also never accepted in both tables (private chats AND groups): the app caches
+# decrypted text by message_id, so one id must always mean one message.
+# ----------------------------------------------------------------------------
+
+_DM_STORED_COLUMNS = (
+    "seq, message_id, conversation_id, sender_user_id, sender_device_id, sender_curve25519_key, "
+    "sender_ed25519_key, recipient_user_id, protocol, attachment_ids_json, created_bucket, "
+    "event_kind, expires_at"
+)
+_GROUP_STORED_COLUMNS = (
+    "seq, message_id, group_id, epoch, sender_user_id, sender_device_id, mls_ciphertext_b64, "
+    "attachment_ids_json, created_bucket, event_kind, expires_at"
+)
+_MESSAGE_ID_TAKEN = "This message ID is already used by a different message."
+
+
+def _select_stored_message(table: str, columns: str, message_id: str) -> Optional[Dict[str, Any]]:
+    """The stored row for `message_id` (UNIQUE, indexed) in `table`, or None. `table` and `columns`
+    are the module constants above, never caller input."""
+    sql = f"SELECT {columns} FROM {table} WHERE message_id = "
+    if _is_pg():
+        conn = chat_db._pg_pool.getconn()
+        try:
+            with conn.cursor(cursor_factory=chat_db.RealDictCursor) as cur:
+                cur.execute(sql + "%s;", (message_id,))
+                row = cur.fetchone()
+            conn.rollback()  # read only: leave no transaction open on the pooled connection
+            return dict(row) if row else None
+        finally:
+            chat_db._pg_pool.putconn(conn)
+    with chat_db._sqlite_lock:
+        row = chat_db._sqlite_conn.execute(sql + "?", (message_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def _dm_replay_or_conflict(
+    message_id: str, sender_user_id: str, conversation_id: str
+) -> Dict[str, Any]:
+    """A DM insert stored nothing: return the original if this is the same sender's retry in the
+    same private chat, otherwise raise MessageIdConflictError (other sender, other chat, or the id
+    belongs to a group message)."""
+    row = _select_stored_message("chat_dm_messages", _DM_STORED_COLUMNS, message_id)
+    if not row or row["sender_user_id"] != sender_user_id or row["conversation_id"] != conversation_id:
+        raise MessageIdConflictError(_MESSAGE_ID_TAKEN)
+    return {
+        "seq": int(row["seq"]),
+        "message_id": row["message_id"],
+        "conversation_id": row["conversation_id"],
+        "sender_user_id": row["sender_user_id"],
+        "sender_device_id": row["sender_device_id"],
+        "sender_curve25519_key": row["sender_curve25519_key"],
+        "sender_ed25519_key": row["sender_ed25519_key"],
+        "recipient_user_id": row["recipient_user_id"],
+        "protocol": row["protocol"],
+        "attachment_ids": _parse_json(row["attachment_ids_json"], []),
+        "timestamp": _iso_str(row["created_bucket"]),
+        "event_kind": row["event_kind"] or "message",
+        "expires_at": _iso_str(row["expires_at"]),
+        "replayed": True,
+    }
+
+
+def _group_replay_or_conflict(
+    message_id: str, sender_user_id: str, group_id: str, row: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Group version of `_dm_replay_or_conflict` (pass `row` when it was already read)."""
+    if row is None:
+        row = _select_stored_message("chat_group_messages", _GROUP_STORED_COLUMNS, message_id)
+    if not row or row["sender_user_id"] != sender_user_id or row["group_id"] != group_id:
+        raise MessageIdConflictError(_MESSAGE_ID_TAKEN)
+    return {
+        "seq": int(row["seq"]),
+        "message_id": row["message_id"],
+        "group_id": row["group_id"],
+        "epoch": int(row["epoch"]),
+        "sender_user_id": row["sender_user_id"],
+        "sender_device_id": row["sender_device_id"],
+        "mls_ciphertext_b64": row["mls_ciphertext_b64"],
+        "attachment_ids": _parse_json(row["attachment_ids_json"], []),
+        "timestamp": _iso_str(row["created_bucket"]),
+        "event_kind": row["event_kind"] or "message",
+        "expires_at": _iso_str(row["expires_at"]),
+        "replayed": True,
+    }
+
+
+# ----------------------------------------------------------------------------
+# Commit-ordered seq per conversation (PostgreSQL)
+#
+# Apps sync a chat with `seq > last seq I have`. `seq` is a BIGSERIAL: PostgreSQL hands out the
+# number when the INSERT starts but makes the row visible only when it commits. Two people sending
+# in the same chat at the same moment could therefore commit out of order (seq 101 visible while
+# seq 100 is still in flight): an app that synced in between moved its cursor to 101 and never saw
+# 100. To rule that out, each insert first takes a transaction-scoped advisory lock for ITS chat or
+# group. PostgreSQL releases it only when the insert has committed, so within one chat the next
+# message cannot even get its seq until the previous one is visible: seq order == commit order, and
+# a cursor can never pass a message that is still on its way. Different chats use different locks
+# and never wait for each other. The lock sits in a CTE of the same statement, so a send is still
+# one round trip; nothing in the schema, the stored data or the app changes. (A hash collision
+# between two chats' keys only makes those two chats take turns for a few milliseconds.)
+# SQLite needs none of this: inserts and their commits already run one at a time under
+# chat_db._sqlite_lock, so seq order is commit order there.
+#
+# What the guarantee rests on (each one is covered by test_sync_cursor*.py):
+#   * The lock comes BEFORE the number. The INSERT reads its row FROM seq_order, and seq's default
+#     nextval() is computed for that row, so it cannot run until the CTE has taken the lock. A CTE that
+#     calls a volatile function is never inlined or dropped by PostgreSQL (EXPLAIN shows `CTE seq_order`
+#     under the Result that computes nextval). The only way the CTE is not read is the NOT EXISTS gate
+#     failing, and then no row is inserted and no number is taken.
+#   * The lock lasts until COMMIT. It is transaction-scoped: with autocommit (how the insert functions
+#     run) the statement is its own transaction, so the lock is released by the same commit that makes
+#     the row visible; inside an explicit transaction it would be held until COMMIT or ROLLBACK.
+#   * The sequences hand out numbers in time order, which needs CACHE 1 (the BIGSERIAL default). With
+#     CACHE n > 1 every connection pre-allocates its own block of n numbers, so a later message could get
+#     a LOWER number than one already committed and a syncing app would skip it, lock or not.
+#     ensure_message_seq_cache_one() checks this at every startup, after the migrations, and restores
+#     CACHE 1 (with an error in the log) if anything ever changes it.
+# ----------------------------------------------------------------------------
+
+MESSAGE_SEQ_TABLES = ("chat_dm_messages", "chat_group_messages")
+
+
+def ensure_message_seq_cache_one() -> Dict[str, Optional[int]]:
+    """PostgreSQL: keep the DM and group `seq` sequences at CACHE 1 (see the note above).
+
+    Runs at every startup after the migrations (run_migrations.run_all_migrations). Restores CACHE 1 and
+    logs an error if a sequence was changed; logs a critical error, without stopping the app, if it
+    cannot. Returns {table: cache size now} (None when the sequence could not be read). SQLite: {}."""
+    if not _is_pg():
+        return {}
+    import logging
+    from psycopg2 import sql as pgsql
+
+    log = logging.getLogger(__name__)
+    found: Dict[str, Optional[int]] = {t: None for t in MESSAGE_SEQ_TABLES}
+    lookup = """
+        SELECT n.nspname, c.relname, s.seqcache
+        FROM pg_sequence s
+        JOIN pg_class c ON c.oid = s.seqrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE s.seqrelid = pg_get_serial_sequence(%s, 'seq')::regclass;
+    """
+    conn = chat_db._pg_pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            for table in MESSAGE_SEQ_TABLES:
+                cur.execute(lookup, (table,))
+                row = cur.fetchone()
+                if not row:
+                    log.critical("%s.seq has no sequence: message sync ordering cannot be checked", table)
+                    continue
+                schema, seq_name, cache = row
+                if int(cache) != 1:
+                    log.error(
+                        "%s.%s had CACHE %s: message sync needs CACHE 1 or apps can skip messages. "
+                        "Restoring CACHE 1.", schema, seq_name, cache,
+                    )
+                    cur.execute(pgsql.SQL("ALTER SEQUENCE {}.{} CACHE 1;").format(
+                        pgsql.Identifier(schema), pgsql.Identifier(seq_name)))
+                    cur.execute(lookup, (table,))
+                    cache = cur.fetchone()[2]
+                found[table] = int(cache)
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        found = {t: None for t in MESSAGE_SEQ_TABLES}
+        log.critical("Could not check/restore CACHE 1 on the message sequences: %s", exc)
+    finally:
+        chat_db._pg_pool.putconn(conn)
+    return found
+
+
+def seq_order_lock_key(kind: str, scope_id: str) -> str:
+    """Advisory-lock key that serialises inserts into one private chat ('dm') or group ('group')."""
+    return f"{kind}-seq:{scope_id}"
+
+
+_PG_DM_INSERT_SQL = """
+    WITH seq_order AS (SELECT pg_advisory_xact_lock(hashtext(%s)))
+    INSERT INTO chat_dm_messages (
+        message_id, conversation_id, sender_user_id, sender_device_id,
+        sender_curve25519_key, sender_ed25519_key, recipient_user_id,
+        protocol, ciphertexts_json, attachment_ids_json, created_bucket,
+        event_kind, expires_at
+    )
+    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+    FROM seq_order
+    WHERE NOT EXISTS (SELECT 1 FROM chat_group_messages WHERE message_id = %s)
+    ON CONFLICT (message_id) DO NOTHING
+    RETURNING seq;
+"""
+
+_PG_GROUP_INSERT_SQL = """
+    WITH seq_order AS (SELECT pg_advisory_xact_lock(hashtext(%s)))
+    INSERT INTO chat_group_messages (
+        message_id, group_id, epoch, sender_user_id, sender_device_id,
+        mls_ciphertext_b64, attachment_ids_json, created_bucket, event_kind, expires_at
+    )
+    SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+    FROM seq_order
+    WHERE NOT EXISTS (SELECT 1 FROM chat_dm_messages WHERE message_id = %s)
+    ON CONFLICT (message_id) DO NOTHING
+    RETURNING seq;
+"""
+
+
 def insert_dm_ciphertext(
     message_id: str,
     sender_user_id: str,
@@ -2234,36 +2456,30 @@ def insert_dm_ciphertext(
     conv_id = make_dm_conversation_id(sender_user_id, recipient_user_id)
     bucket = coarse_timestamp_iso()
     att_list = attachment_ids or []
+    seq: Optional[int] = None
 
     if _is_pg():
         conn = chat_db._pg_pool.getconn()
         try:
             # message_id is UNIQUE, so the duplicate check is part of the INSERT itself
-            # (ON CONFLICT DO NOTHING) and autocommit removes the separate COMMIT: ONE round trip.
+            # (ON CONFLICT DO NOTHING), the NOT EXISTS keeps an id that a group message already uses
+            # out, the per-chat lock makes seq order = commit order (see _PG_DM_INSERT_SQL), and
+            # autocommit removes the separate COMMIT: still ONE round trip.
             conn.autocommit = True
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    INSERT INTO chat_dm_messages (
-                        message_id, conversation_id, sender_user_id, sender_device_id,
-                        sender_curve25519_key, sender_ed25519_key, recipient_user_id,
-                        protocol, ciphertexts_json, attachment_ids_json, created_bucket,
-                        event_kind, expires_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (message_id) DO NOTHING
-                    RETURNING seq;
-                    """,
+                    _PG_DM_INSERT_SQL,
                     (
+                        seq_order_lock_key("dm", conv_id),
                         message_id, conv_id, sender_user_id, sender_device_id,
                         sender_curve25519_key, sender_ed25519_key, recipient_user_id,
                         protocol, json.dumps(device_ciphertexts), json.dumps(att_list), bucket,
-                        event_kind, expires_at,
+                        event_kind, expires_at, message_id,
                     ),
                 )
                 row = cur.fetchone()
-                if not row:
-                    raise DuplicateMessageError(f"Duplicate message_id rejected: {message_id}")
-                seq = int(row[0])
+                if row:
+                    seq = int(row[0])
         finally:
             try:
                 conn.autocommit = False
@@ -2280,20 +2496,26 @@ def insert_dm_ciphertext(
                     sender_curve25519_key, sender_ed25519_key, recipient_user_id,
                     protocol, ciphertexts_json, attachment_ids_json, created_bucket,
                     event_kind, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM chat_group_messages WHERE message_id = ?)
                 """,
                 (
                     message_id, conv_id, sender_user_id, sender_device_id,
                     sender_curve25519_key, sender_ed25519_key, recipient_user_id,
                     protocol, json.dumps(device_ciphertexts), json.dumps(att_list), bucket,
-                    event_kind, expires_at,
+                    event_kind, expires_at, message_id,
                 ),
             )
             if cur.rowcount == 0:
                 chat_db._sqlite_conn.rollback()
-                raise DuplicateMessageError(f"Duplicate message_id rejected: {message_id}")
-            seq = int(cur.lastrowid or 0)
-            chat_db._sqlite_conn.commit()
+            else:
+                seq = int(cur.lastrowid or 0)
+                chat_db._sqlite_conn.commit()
+
+    if seq is None:
+        # Nothing stored: a retry of a message that is already saved, or an id in use elsewhere.
+        return _dm_replay_or_conflict(message_id, sender_user_id, conv_id)
 
     return {
         "seq": seq,
@@ -2310,6 +2532,7 @@ def insert_dm_ciphertext(
         "timestamp": bucket,
         "event_kind": event_kind,
         "expires_at": expires_at,
+        "replayed": False,
     }
 
 
@@ -3494,36 +3717,39 @@ def insert_group_ciphertext(
     ):
         raise PermissionError("Sender device is not an active member of this encrypted group")
     if int(grp["current_epoch"]) != int(epoch):
+        # A retry carries the epoch that was current when the message was first sent, and a commit
+        # may have moved the group on since. If that message is already stored, this is a replay,
+        # not a conflict: return the original (one extra read, only on this rare path).
+        stored = _select_stored_message("chat_group_messages", _GROUP_STORED_COLUMNS, message_id)
+        if stored:
+            return _group_replay_or_conflict(message_id, sender_user_id, group_id, stored)
         raise EpochConflictError(current_epoch=int(grp["current_epoch"]), expected_epoch=int(epoch))
 
     bucket = coarse_timestamp_iso()
     att_list = attachment_ids or []
     event_kind = _clean_event_kind(event_kind)
+    seq: Optional[int] = None
 
     if _is_pg():
         conn = chat_db._pg_pool.getconn()
         try:
-            # UNIQUE(message_id) + ON CONFLICT DO NOTHING + autocommit => ONE round trip.
+            # UNIQUE(message_id) + ON CONFLICT DO NOTHING + autocommit => ONE round trip; NOT EXISTS
+            # keeps out an id that a private message already uses; the per-group lock makes seq
+            # order = commit order (see _PG_GROUP_INSERT_SQL).
             conn.autocommit = True
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    INSERT INTO chat_group_messages (
-                        message_id, group_id, epoch, sender_user_id, sender_device_id,
-                        mls_ciphertext_b64, attachment_ids_json, created_bucket, event_kind, expires_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (message_id) DO NOTHING
-                    RETURNING seq;
-                    """,
+                    _PG_GROUP_INSERT_SQL,
                     (
+                        seq_order_lock_key("group", group_id),
                         message_id, group_id, epoch, sender_user_id, sender_device_id,
                         mls_ciphertext_b64, json.dumps(att_list), bucket, event_kind, expires_at,
+                        message_id,
                     ),
                 )
                 row = cur.fetchone()
-                if not row:
-                    raise DuplicateMessageError(f"Duplicate group message_id rejected: {message_id}")
-                seq = int(row[0])
+                if row:
+                    seq = int(row[0])
         finally:
             try:
                 conn.autocommit = False
@@ -3538,18 +3764,25 @@ def insert_group_ciphertext(
                 INSERT OR IGNORE INTO chat_group_messages (
                     message_id, group_id, epoch, sender_user_id, sender_device_id,
                     mls_ciphertext_b64, attachment_ids_json, created_bucket, event_kind, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM chat_dm_messages WHERE message_id = ?)
                 """,
                 (
                     message_id, group_id, epoch, sender_user_id, sender_device_id,
                     mls_ciphertext_b64, json.dumps(att_list), bucket, event_kind, expires_at,
+                    message_id,
                 ),
             )
             if cur.rowcount == 0:
                 chat_db._sqlite_conn.rollback()
-                raise DuplicateMessageError(f"Duplicate group message_id rejected: {message_id}")
-            seq = int(cur.lastrowid or 0)
-            chat_db._sqlite_conn.commit()
+            else:
+                seq = int(cur.lastrowid or 0)
+                chat_db._sqlite_conn.commit()
+
+    if seq is None:
+        # Nothing stored: a retry of a message that is already saved, or an id in use elsewhere.
+        return _group_replay_or_conflict(message_id, sender_user_id, group_id)
 
     return {
         "seq": seq,
@@ -3563,6 +3796,7 @@ def insert_group_ciphertext(
         "timestamp": bucket,
         "event_kind": event_kind,
         "expires_at": expires_at,
+        "replayed": False,
     }
 
 

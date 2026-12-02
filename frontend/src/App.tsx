@@ -337,18 +337,21 @@ export const MainApp: React.FC = () => {
     }
   }, []);
 
-  // System-wide presence socket for MetaMask-connected members ("Active Live")
+  // System-wide presence socket for signed-in members ("Active Live"). The server counts the member of
+  // the session, so it opens only once signed in and is reopened when a different member signs in.
   const memberPresenceRef = useRef<ReturnType<typeof connectMemberPresenceWebSocket> | null>(null);
+  const memberPresenceUserRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!account) {
-      if (memberPresenceRef.current) {
-        memberPresenceRef.current.close();
-        memberPresenceRef.current = null;
-      }
-      return;
+    const signedInUserId = e2eeProfile?.user_id ?? null;
+    if (memberPresenceRef.current && (!account || memberPresenceUserRef.current !== signedInUserId)) {
+      memberPresenceRef.current.close();
+      memberPresenceRef.current = null;
+      memberPresenceUserRef.current = null;
     }
+    if (!account || !signedInUserId) return;
     if (!memberPresenceRef.current) {
       memberPresenceRef.current = connectMemberPresenceWebSocket(account);
+      memberPresenceUserRef.current = signedInUserId;
     } else {
       memberPresenceRef.current.updateWallet(account);
     }

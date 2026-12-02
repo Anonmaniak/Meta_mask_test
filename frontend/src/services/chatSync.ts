@@ -36,3 +36,33 @@ export function mergeLocalEntries<T extends LocalEntryLike>(
   );
   return locals.length ? [...server, ...locals] : server;
 }
+
+/**
+ * The id a Retry must send with. A retry is the SAME logical message, so it always reuses the id of
+ * the first attempt: if that attempt was actually stored (only the answer was lost), the server
+ * returns the stored original instead of saving a second copy.
+ */
+export function retryMessageId(failed: { msgId?: string }, fallback: () => string): string {
+  const id = (failed.msgId || '').trim();
+  return id || fallback();
+}
+
+/**
+ * True only for the server's "group epoch moved on" answer (409 with `code: 'epoch_conflict'`, or
+ * the older shape that only carries `current_epoch`). Any other 409, e.g. `message_id_conflict`, is
+ * not fixed by syncing commits and re-encrypting, so the caller must not retry it as one.
+ */
+export function isEpochConflictError(err: unknown): boolean {
+  const e = err as { status?: number; detail?: unknown } | null | undefined;
+  if (!e || e.status !== 409) return false;
+  const d = e.detail as { code?: unknown; current_epoch?: unknown } | null | undefined;
+  if (!d || typeof d !== 'object') return false;
+  if (d.code !== undefined) return d.code === 'epoch_conflict';
+  return typeof d.current_epoch === 'number';
+}
+
+/** True when the server refused the id because another message already uses it (retrying cannot help). */
+export function isMessageIdConflictError(err: unknown): boolean {
+  const e = err as { status?: number; detail?: { code?: unknown } | null } | null | undefined;
+  return Boolean(e && e.status === 409 && e.detail && typeof e.detail === 'object' && e.detail.code === 'message_id_conflict');
+}

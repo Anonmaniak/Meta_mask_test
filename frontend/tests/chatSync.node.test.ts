@@ -1,6 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeLocalEntries, type LocalEntryLike } from '../src/services/chatSync.ts';
+import {
+  mergeLocalEntries,
+  retryMessageId,
+  isEpochConflictError,
+  isMessageIdConflictError,
+  type LocalEntryLike,
+} from '../src/services/chatSync.ts';
 
 type M = LocalEntryLike & { text: string };
 const srv = (id: string): M => ({ id, text: id });
@@ -50,5 +56,54 @@ describe('chat sync: merging server messages with local (optimistic) entries', (
       'dm|bob'
     );
     assert.deepEqual(out.map((m) => m.id), ['a', 'p1', 'p2']);
+  });
+});
+
+describe('chat sync: retrying a failed message is the same message', () => {
+  it('Retry reuses the id of the first attempt and never makes a new one', () => {
+    let made = 0;
+    const fresh = () => `emsg_new_${++made}`;
+    assert.equal(retryMessageId({ msgId: 'emsg_abc123' }, fresh), 'emsg_abc123');
+    assert.equal(retryMessageId({ msgId: 'emsg_abc123' }, fresh), 'emsg_abc123'); // every retry
+    assert.equal(made, 0);
+  });
+
+  it('only an entry without any id gets a new one', () => {
+    assert.equal(retryMessageId({}, () => 'emsg_new'), 'emsg_new');
+    assert.equal(retryMessageId({ msgId: '  ' }, () => 'emsg_new'), 'emsg_new');
+  });
+
+  it('a failed bubble that carries the message id disappears once the server has that message', () => {
+    // The send was stored but its answer was lost: the next sync brings the real message, no duplicate.
+    const out = mergeLocalEntries([srv('a'), srv('emsg_1')], [local('emsg_1', 'failed')], 'dm|bob');
+    assert.deepEqual(out.map((m) => m.id), ['a', 'emsg_1']);
+    assert.equal(out[1].sendStatus, undefined);
+  });
+});
+
+describe('chat sync: which 409 answers are an epoch conflict', () => {
+  it('recognises the epoch conflict (new shape with code, and the older shape)', () => {
+    assert.equal(isEpochConflictError({ status: 409, detail: { code: 'epoch_conflict', current_epoch: 3 } }), true);
+    assert.equal(isEpochConflictError({ status: 409, detail: { current_epoch: 3, expected_epoch: 2 } }), true);
+  });
+
+  it('a message id conflict is NOT an epoch conflict (must not be re-encrypted and resent)', () => {
+    const idConflict = { status: 409, detail: { code: 'message_id_conflict', message: 'taken' } };
+    assert.equal(isEpochConflictError(idConflict), false);
+    assert.equal(isMessageIdConflictError(idConflict), true);
+  });
+
+  it('other errors are neither', () => {
+    for (const e of [
+      { status: 409, detail: 'Duplicate group message_id rejected' },
+      { status: 403, detail: { code: 'admins_only' } },
+      { status: 503 },
+      new Error('network'),
+      null,
+      undefined,
+    ]) {
+      assert.equal(isEpochConflictError(e), false);
+      assert.equal(isMessageIdConflictError(e), false);
+    }
   });
 });

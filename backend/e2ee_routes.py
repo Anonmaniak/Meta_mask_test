@@ -20,9 +20,9 @@ import hashlib
 import secrets
 import asyncio
 from datetime import datetime, timezone, timedelta
-from typing import Optional, List, Dict, Any, Set
+from typing import Annotated, Optional, List, Dict, Any, Set
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator
 from fastapi import (
     APIRouter,
     Depends,
@@ -66,6 +66,11 @@ E2EE_DAILY_MAX_BYTES = 250 * 1024 * 1024
 
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,32}$")
 DEVICE_ID_RE = re.compile(r"^dev_[a-zA-Z0-9_-]{8,48}$")
+# A DM carries one Olm ciphertext per device of the sender and the recipient (devices are never
+# pruned, so long-time users of both accounts add up). 256 leaves wide room for real accounts while
+# bounding the work one request can cause.
+MAX_DM_DEVICE_CIPHERTEXTS = 256
+DeviceIdKey = Annotated[str, StringConstraints(pattern=DEVICE_ID_RE.pattern)]
 
 # Ephemeral salted rate-limiter state (never stores raw IP addresses)
 _RATE_SALT = secrets.token_bytes(32)
@@ -750,8 +755,17 @@ class LostIdentityResetRequest(StrictModel):
 
 
 class OlmDeviceCiphertextEntry(StrictModel):
-    message_type: int = Field(..., ge=0, le=1, description="0=PreKey message, 1=Normal ratchet message")
-    ciphertext_b64: str = Field(..., min_length=24, max_length=65536)
+    # Strict types: "1", 1.0 or true are rejected rather than coerced.
+    message_type: StrictInt = Field(..., ge=0, le=1, description="0=PreKey message, 1=Normal ratchet message")
+    # Base64 / base64url only: the decoder would otherwise drop stray characters (spaces, "!")
+    # and store junk, and text that cannot be decoded at all is a 422 here instead of a 500 later.
+    ciphertext_b64: StrictStr = Field(..., min_length=24, max_length=65536, pattern=r"^[A-Za-z0-9+/_-]+={0,2}$")
+
+    @field_validator("ciphertext_b64")
+    @classmethod
+    def _must_decode(cls, v: str) -> str:
+        _decode_b64_any(v, "ciphertext_b64")  # raises ValueError -> 422
+        return v
 
 
 class DmCiphertextSubmitRequest(StrictModel):
@@ -759,7 +773,7 @@ class DmCiphertextSubmitRequest(StrictModel):
     recipient_user_id: str = Field(..., min_length=8, max_length=64)
     sender_device_id: str = Field(..., min_length=12, max_length=52)
     protocol: str = Field(OLM_PROTOCOL_ID)
-    device_ciphertexts: Dict[str, OlmDeviceCiphertextEntry]
+    device_ciphertexts: Dict[DeviceIdKey, OlmDeviceCiphertextEntry] = Field(..., max_length=MAX_DM_DEVICE_CIPHERTEXTS)
     attachment_ids: List[str] = Field(default_factory=list, max_length=10)
     # 'control' = an encrypted reaction / edit / poll vote: never counted unread or notified
     event_kind: str = Field("message", pattern=r"^(message|control)$")
@@ -1716,23 +1730,32 @@ def send_olm_dm_message(
             event_kind=payload.event_kind,
             expires_at=chat_features_db.expires_at_for(chat_features_db.dm_scope_key(sender_user_id, payload.recipient_user_id)),
         )
+    except e2ee_db.MessageIdConflictError as ce:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "message_id_conflict", "message": str(ce)},
+        )
     except e2ee_db.DuplicateMessageError as de:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(de))
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
-    _schedule_ws_notify(
-        [sender_user_id, payload.recipient_user_id],
-        {
-            "type": "dm_ciphertext",
-            "conversation_id": stored["conversation_id"],
-            "message_id": stored["message_id"],
-            "seq": stored["seq"],
-            "sender_user_id": sender_user_id,
-            "recipient_user_id": payload.recipient_user_id,
-            "event_kind": stored["event_kind"],
-        },
-    )
+    # A retry of a message that is already stored gets the original back. Its live event went out
+    # when it was first stored, so nothing is sent again (no second notification or unread bump).
+    replayed = bool(stored.pop("replayed", False))
+    if not replayed:
+        _schedule_ws_notify(
+            [sender_user_id, payload.recipient_user_id],
+            {
+                "type": "dm_ciphertext",
+                "conversation_id": stored["conversation_id"],
+                "message_id": stored["message_id"],
+                "seq": stored["seq"],
+                "sender_user_id": sender_user_id,
+                "recipient_user_id": payload.recipient_user_id,
+                "event_kind": stored["event_kind"],
+            },
+        )
 
     return {
         "success": True,
@@ -1741,6 +1764,7 @@ def send_olm_dm_message(
         "message_id": stored["message_id"],
         "conversation_id": stored["conversation_id"],
         "timestamp": stored["timestamp"],
+        "replayed": replayed,
     }
 
 
@@ -2252,15 +2276,27 @@ def send_group_mls_message(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
+                "code": "epoch_conflict",
                 "message": str(ec),
                 "current_epoch": ec.current_epoch,
                 "expected_epoch": ec.expected_epoch,
             },
         )
+    except e2ee_db.MessageIdConflictError as ce:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "message_id_conflict", "message": str(ce)},
+        )
     except e2ee_db.DuplicateMessageError as de:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(de))
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
+
+    # A retry of a message that is already stored gets the original back (its own epoch, ciphertext,
+    # attachments). Its live event and @mention notices went out the first time: send nothing again.
+    replayed = bool(stored.pop("replayed", False))
+    if replayed:
+        return {"success": True, "message": stored, "replayed": True}
 
     grp = e2ee_db.get_mls_group(group_id)
     active_uids = [m["user_id"] for m in (grp["members"] if grp else []) if m["status"] == "active"]
@@ -2289,7 +2325,7 @@ def send_group_mls_message(
             },
         )
 
-    return {"success": True, "message": stored}
+    return {"success": True, "message": stored, "replayed": False}
 
 
 @router.get("/groups/{group_id}/messages")

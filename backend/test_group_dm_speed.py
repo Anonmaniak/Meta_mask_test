@@ -137,11 +137,18 @@ class GroupDmSpeedTests(unittest.TestCase):
             self.assertIsNotNone(evt, "receiver never got the live DM notification")
             self.assertEqual(evt["message_id"], res.json()["message_id"])
 
-    def test_dm_duplicate_message_id_still_rejected(self):
-        a, b = self._user(), self._user()
+    def test_dm_duplicate_message_id_never_stored_twice(self):
+        # Same sender + same chat = a retry: the original comes back, no second row.
+        # Anyone else reusing the id is still rejected.
+        a, b, c = self._user(), self._user(), self._user()
         mid = "msg_" + secrets.token_hex(8)
-        self.assertEqual(self._dm(a, b, mid).status_code, 200)
-        self.assertEqual(self._dm(a, b, mid).status_code, 409)
+        first = self._dm(a, b, mid)
+        self.assertEqual(first.status_code, 200)
+        again = self._dm(a, b, mid)
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertTrue(again.json()["replayed"])
+        self.assertEqual(again.json()["seq"], first.json()["seq"])
+        self.assertEqual(self._dm(c, b, mid).status_code, 409)
 
     def test_block_takes_effect_immediately_despite_cache(self):
         a, b = self._user(), self._user()
@@ -181,9 +188,13 @@ class GroupDmSpeedTests(unittest.TestCase):
         a = self._user()
         gid = self._group(a)["group_id"]
         mid = "gmsg_" + secrets.token_hex(8)
-        self.assertEqual(self._group_msg(a, gid, 0, mid).status_code, 200)
-        self.assertEqual(self._group_msg(a, gid, 0, mid).status_code, 409)  # duplicate id
-        self.assertEqual(self._group_msg(a, gid, 5).status_code, 409)  # wrong epoch
+        first = self._group_msg(a, gid, 0, mid)
+        self.assertEqual(first.status_code, 200)
+        again = self._group_msg(a, gid, 0, mid)  # same sender's retry: the original, not a new row
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertTrue(again.json()["replayed"])
+        self.assertEqual(again.json()["message"]["seq"], first.json()["message"]["seq"])
+        self.assertEqual(self._group_msg(a, gid, 5).status_code, 409)  # wrong epoch, new message
 
     def test_group_members_get_live_event(self):
         a = self._user()

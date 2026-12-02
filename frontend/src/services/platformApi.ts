@@ -698,12 +698,14 @@ export function connectPublicChatWebSocket(
       };
       ws.onclose = (ev) => {
         if (pingTimer) clearInterval(pingTimer);
-        // 4401 = not signed in, 4402 = membership not paid: retrying cannot help.
-        if (ev.code === 4401 || ev.code === 4402) {
+        // 4401 = not signed in / session ended, 4402 = membership not paid, 4403 = account suspended:
+        // retrying cannot help.
+        if (ev.code === 4401 || ev.code === 4402 || ev.code === 4403) {
           onEvent({ type: 'ws_unauthorized', code: ev.code });
           return;
         }
-        if (ev.code === 4503) {
+        // 4503 = server full, 4429 = this member already has too many live connections: retry slowly.
+        if (ev.code === 4503 || ev.code === 4429) {
           // The server is full right now: tell the page (it falls back to refreshing) and retry slowly.
           onEvent({ type: 'ws_capacity' });
           scheduleReconnect(serverFullDelayMs());
@@ -783,9 +785,11 @@ export function connectMemberPresenceWebSocket(
       ws.onopen = () => {
         reconnectAttempts = 0;
         if (ws && ws.readyState === WebSocket.OPEN) {
+          // The server counts the SIGNED-IN member from this session token (the wallet is informational).
           ws.send(
             JSON.stringify({
               type: 'member_online',
+              token: getE2EESessionToken(),
               wallet_address: currentWallet,
             })
           );
@@ -798,8 +802,11 @@ export function connectMemberPresenceWebSocket(
       };
       ws.onclose = (ev) => {
         if (pingTimer) clearInterval(pingTimer);
-        if (ev.code === 4503) scheduleReconnect(serverFullDelayMs());
-        else if (ev.code !== 4401) scheduleReconnect();
+        // 4401/4402/4403 = not signed in or session ended / not paid / suspended: retrying cannot help
+        // (the app opens a new presence socket after the next sign-in). 4503/4429 = full: retry slowly.
+        if (ev.code === 4401 || ev.code === 4402 || ev.code === 4403) return;
+        if (ev.code === 4503 || ev.code === 4429) scheduleReconnect(serverFullDelayMs());
+        else scheduleReconnect();
       };
     } catch {
       scheduleReconnect();

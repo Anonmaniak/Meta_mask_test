@@ -74,10 +74,13 @@ def run_all_migrations() -> None:
     finally:
         chat_db._pg_pool.putconn(conn)
 
+    # Message sync ordering needs the DM/group seq sequences at CACHE 1. Checked after every migration
+    # so neither a migration nor a manual change can silently break it (restores it and logs an error).
+    e2ee_db.ensure_message_seq_cache_one()
+
     platform_db.seed_default_settings()
     print("[OK] All PostgreSQL migrations applied and default settings seeded.")
 
 
 if __name__ == "__main__":
     run_all_migrations()
-

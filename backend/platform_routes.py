@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import secrets
 import logging
+import time
 from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any
 
@@ -49,6 +50,7 @@ from urllib.parse import quote as _url_quote
 from e2ee_routes import (
     SESSION_COOKIE_NAME,
     StrictModel,
+    _enforce_not_suspended,
     _check_rate_limit,
     _schedule_ws_notify,
     schedule_public_ws_broadcast,
@@ -418,25 +420,124 @@ def _eth_or_wei_to_wei_str(
 # 1. OPEN PUBLIC CHAT ENDPOINTS & REAL-TIME WEBSOCKET
 # ============================================================================
 
-def _normalize_wallet_addr(raw: Any) -> Optional[str]:
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if cleaned and Web3.is_address(cleaned):
-        return cleaned.lower()
-    return None
+# ----------------------------------------------------------------------------
+# Live member sockets (/ws/public-chat, /ws/member-presence): who may connect, and limits
+#
+# Presence ("Active Live", the online dot in member search) is always the SIGNED-IN member's own:
+# the identity comes from the session, never from a wallet or user id in a frame, so nobody can make
+# someone else look online. A socket is accepted only for the same members the REST API serves
+# (valid, unexpired, unrevoked session; account not suspended; paid membership - admins bypass), it
+# re-checks that while open and closes when it stops being true, and closes when it goes silent (the
+# app pings every 20 s). Close codes: 4401 not signed in / session ended, 4402 membership not paid,
+# 4403 account suspended, 4408 silent too long, 4429 too many sockets for this member,
+# 4503 server full or too many sockets still signing in.
+# ----------------------------------------------------------------------------
+
+_WS_AUTH_TIMEOUT_SECS = 10.0  # a socket must authenticate within this time
+_WS_MAX_PENDING_AUTH = 200  # sockets accepted but not authenticated yet (whole server)
+_WS_MAX_SOCKETS_PER_USER = 10  # per channel: open tabs and devices of one member
+_WS_RECHECK_SECS = 60.0  # how often an open socket re-checks its session and membership
+_WS_IDLE_TIMEOUT_SECS = 120.0  # no frame at all for this long = dead or abandoned socket
+
+_ws_pending_auth = 0
+_ws_sockets_per_user: Dict[Any, int] = {}
+_WS_CLOSED = object()  # returned by _next_live_frame when the socket was closed
 
 
-def _extract_ws_session_user_id(websocket: WebSocket) -> Optional[str]:
-    tok = websocket.cookies.get(SESSION_COOKIE_NAME)
+def _ws_handshake_token(websocket: WebSocket) -> str:
+    """Session token sent with the WebSocket handshake (cookie or `Authorization: Bearer`)."""
+    tok = websocket.cookies.get(SESSION_COOKIE_NAME) or ""
     if not tok:
         auth_hdr = websocket.headers.get("authorization", "")
         if auth_hdr.lower().startswith("bearer "):
             tok = auth_hdr[7:].strip()
-    if not tok:
-        return None
-    sess = e2ee_db.get_session_by_token(tok)
-    return sess["user_id"] if sess else None
+    return tok
+
+
+def _check_live_member(raw_token: str) -> Any:
+    """The REST API's paid-member rules, for a WebSocket: (user_id, 0) when allowed, else (None, close code).
+    Blocking (database): call it through asyncio.to_thread."""
+    if not raw_token:
+        return None, 4401
+    sess = e2ee_db.get_session_by_token(raw_token)  # None when unknown, expired or revoked
+    user = e2ee_db.get_user_by_id(sess["user_id"]) if sess else None
+    if not user:
+        return None, 4401
+    try:
+        user = _enforce_not_suspended(user)
+    except HTTPException:
+        return None, 4403
+    if not platform_db.has_user_paid_platform_entry(user["user_id"]):
+        return None, 4402
+    return user["user_id"], 0
+
+
+async def _close_ws_quietly(websocket: WebSocket, code: int) -> None:
+    try:
+        await websocket.close(code=code)
+    except Exception:
+        pass
+
+
+async def _authenticate_live_socket(websocket: WebSocket, auth_frame_types: tuple) -> Any:
+    """Authenticates an accepted socket: the handshake session, else the `token` of a first frame whose
+    type is in `auth_frame_types`. Returns (user_id, token, 0) or (None, None, close code)."""
+    global _ws_pending_auth
+    if _ws_pending_auth >= _WS_MAX_PENDING_AUTH:
+        return None, None, 4503
+    _ws_pending_auth += 1
+    try:
+        token = _ws_handshake_token(websocket)
+        uid, code = await asyncio.to_thread(_check_live_member, token) if token else (None, 4401)
+        if uid or code != 4401:
+            return uid, (token if uid else None), code
+        # No usable handshake session (none, or a stale cookie): the first frame must carry the token.
+        try:
+            first = await asyncio.wait_for(websocket.receive_json(), timeout=_WS_AUTH_TIMEOUT_SECS)
+        except Exception:
+            return None, None, 4401
+        if not isinstance(first, dict) or first.get("type") not in auth_frame_types:
+            return None, None, 4401
+        token = str(first.get("token") or "")[:512]
+        uid, code = await asyncio.to_thread(_check_live_member, token) if token else (None, 4401)
+        return uid, (token if uid else None), code
+    finally:
+        _ws_pending_auth -= 1
+
+
+def _claim_user_socket(channel: str, user_id: str) -> bool:
+    key = (channel, user_id)
+    if _ws_sockets_per_user.get(key, 0) >= _WS_MAX_SOCKETS_PER_USER:
+        return False
+    _ws_sockets_per_user[key] = _ws_sockets_per_user.get(key, 0) + 1
+    return True
+
+
+def _release_user_socket(channel: str, user_id: str) -> None:
+    key = (channel, user_id)
+    left = _ws_sockets_per_user.get(key, 0) - 1
+    if left > 0:
+        _ws_sockets_per_user[key] = left
+    else:
+        _ws_sockets_per_user.pop(key, None)
+
+
+async def _next_live_frame(websocket: WebSocket, user_id: str, token: str, state: Dict[str, float]) -> Any:
+    """The next frame from an authenticated live socket, or _WS_CLOSED after closing it because it went
+    silent or its member is no longer allowed (session expired/revoked, suspended, membership ended)."""
+    try:
+        msg = await asyncio.wait_for(websocket.receive_json(), timeout=_WS_IDLE_TIMEOUT_SECS)
+    except asyncio.TimeoutError:
+        await _close_ws_quietly(websocket, 4408)
+        return _WS_CLOSED
+    now = time.monotonic()
+    if now >= state["next_check"]:
+        state["next_check"] = now + _WS_RECHECK_SECS
+        still_uid, code = await asyncio.to_thread(_check_live_member, token)
+        if still_uid != user_id:
+            await _close_ws_quietly(websocket, code or 4401)
+            return _WS_CLOSED
+    return msg
 
 
 def _require_paid_member_ctx(request: Request, authorization: Optional[str]) -> Dict[str, Any]:
@@ -734,29 +835,19 @@ async def open_public_chat_websocket(websocket: WebSocket):
     if realtime_hub.at_capacity("public"):
         await websocket.close(code=4503)  # server full: the app retries later with a long delay
         return
-    # Premium-only stream: the first frame must authenticate a PAID member
-    # ({"type": "auth", "token": "<session token>"}), unless a session cookie/header is present.
-    # Database lookups run in a worker thread: calling them directly here would block the
-    # event loop, freezing every other request on the server while the query runs.
-    sess_uid = await asyncio.to_thread(_extract_ws_session_user_id, websocket)
+    # Premium-only stream: a PAID member's session, from the handshake (cookie/header) or the first
+    # frame {"type": "auth", "token": "<session token>"}. (Checks run in a worker thread: a database
+    # call made directly here would freeze every other request while it runs.)
+    sess_uid, token, code = await _authenticate_live_socket(websocket, ("auth",))
     if not sess_uid:
-        try:
-            first = await asyncio.wait_for(websocket.receive_json(), timeout=10.0)
-        except Exception:
-            await websocket.close(code=4401)
-            return
-        tok = str(first.get("token") or "") if isinstance(first, dict) and first.get("type") == "auth" else ""
-        sess = await asyncio.to_thread(e2ee_db.get_session_by_token, tok) if tok else None
-        sess_uid = sess["user_id"] if sess else None
-    if not sess_uid:
-        await websocket.close(code=4401)
+        await _close_ws_quietly(websocket, code)
         return
-    if not await asyncio.to_thread(platform_db.has_user_paid_platform_entry, sess_uid):
-        await websocket.close(code=4402)
+    if not _claim_user_socket("public", sess_uid):
+        await _close_ws_quietly(websocket, 4429)
         return
-    initial_member: Optional[str] = f"user:{sess_uid}"
+    member_ident = f"user:{sess_uid}"
 
-    realtime_hub.register_public(websocket, member_ident=initial_member)
+    realtime_hub.register_public(websocket, member_ident=member_ident)
     try:
         is_member = realtime_hub.is_public_member_socket(websocket)
         await websocket.send_json({
@@ -764,8 +855,11 @@ async def open_public_chat_websocket(websocket: WebSocket):
             "online": realtime_hub.get_online_stats(include_active_live=is_member),
         })
         await realtime_hub.broadcast_public_presence(exclude_ws=websocket)
+        state = {"next_check": time.monotonic() + _WS_RECHECK_SECS}
         while True:
-            msg = await websocket.receive_json()
+            msg = await _next_live_frame(websocket, sess_uid, token, state)
+            if msg is _WS_CLOSED:
+                break
             if not isinstance(msg, dict):
                 continue
             mtype = msg.get("type")
@@ -776,13 +870,15 @@ async def open_public_chat_websocket(websocket: WebSocket):
                     "online": realtime_hub.get_online_stats(include_active_live=cur_member),
                 })
             elif mtype == "presence_status":
-                w_norm = _normalize_wallet_addr(msg.get("wallet_address"))
-                ident = await realtime_hub.resolve_identity_async(w_norm) if w_norm else None
-                realtime_hub.set_public_member_wallet(websocket, ident)
+                # Switches THIS member's own presence on (wallet connected in the app) or off. Whatever the
+                # frame names, the identity stays the signed-in member: nobody can appear as someone else.
+                on = bool(msg.get("wallet_address"))
+                realtime_hub.set_public_member_wallet(websocket, member_ident if on else None)
                 await realtime_hub.broadcast_public_presence()
     except (WebSocketDisconnect, Exception):
         pass
     finally:
+        _release_user_socket("public", sess_uid)
         realtime_hub.unregister_public(websocket)
         await realtime_hub.broadcast_public_presence()
 
@@ -797,23 +893,19 @@ async def member_system_presence_websocket(websocket: WebSocket):
     if realtime_hub.at_capacity("presence"):
         await websocket.close(code=4503)
         return
+    # A signed-in PAID member only: the handshake session (cookie/header), or the `token` of the first
+    # frame {"type": "member_online", "token": "<session token>"} (or {"type": "auth", ...}). The presence
+    # is always that member's own; a wallet address in a frame is ignored and changes nothing.
+    sess_uid, token, code = await _authenticate_live_socket(websocket, ("member_online", "auth"))
+    if not sess_uid:
+        await _close_ws_quietly(websocket, code)
+        return
+    if not _claim_user_socket("presence", sess_uid):
+        await _close_ws_quietly(websocket, 4429)
+        return
     registered = False
     try:
-        sess_uid = await asyncio.to_thread(_extract_ws_session_user_id, websocket)
-        raw_first = await asyncio.wait_for(websocket.receive_json(), timeout=10.0)
-        if not isinstance(raw_first, dict) or raw_first.get("type") != "member_online":
-            await websocket.close(code=4401)
-            return
-        w_norm = _normalize_wallet_addr(raw_first.get("wallet_address"))
-        if w_norm:
-            ident = await realtime_hub.resolve_identity_async(w_norm)
-        else:
-            ident = f"user:{sess_uid}" if sess_uid else None
-        if not ident:
-            await websocket.close(code=4401)
-            return
-
-        realtime_hub.register_member_presence(websocket, ident)
+        realtime_hub.register_member_presence(websocket, f"user:{sess_uid}")
         registered = True
         await websocket.send_json({
             "type": "member_presence_ack",
@@ -821,25 +913,23 @@ async def member_system_presence_websocket(websocket: WebSocket):
         })
         await realtime_hub.broadcast_public_presence()
 
+        state = {"next_check": time.monotonic() + _WS_RECHECK_SECS}
         while True:
-            msg = await websocket.receive_json()
+            msg = await _next_live_frame(websocket, sess_uid, token, state)
+            if msg is _WS_CLOSED:
+                break
             if not isinstance(msg, dict):
                 continue
-            mtype = msg.get("type")
-            if mtype == "ping":
+            if msg.get("type") == "ping":
                 await websocket.send_json({
                     "type": "pong",
                     "online": realtime_hub.get_online_stats(include_active_live=True),
                 })
-            elif mtype == "member_online":
-                next_w = _normalize_wallet_addr(msg.get("wallet_address"))
-                if next_w:
-                    next_ident = await realtime_hub.resolve_identity_async(next_w)
-                    realtime_hub.register_member_presence(websocket, next_ident)
-                    await realtime_hub.broadcast_public_presence()
+            # "member_online" again (the app's wallet changed): nothing to do, the identity is the session's.
     except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
         pass
     finally:
+        _release_user_socket("presence", sess_uid)
         if registered:
             realtime_hub.unregister_member_presence(websocket)
             await realtime_hub.broadcast_public_presence()

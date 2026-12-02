@@ -519,7 +519,16 @@ export async function submitOlmDmCiphertext(payload: {
   device_ciphertexts: Record<string, { message_type: number; ciphertext_b64: string }>;
   attachment_ids?: string[];
   event_kind?: 'message' | 'control';
-}): Promise<{ success: boolean; seq: number; conversation_id: string; timestamp: string; expires_at?: string | null }> {
+}): Promise<{
+  success: boolean;
+  seq: number;
+  conversation_id: string;
+  timestamp: string;
+  expires_at?: string | null;
+  /** True when this message_id was already stored (a retry): the server returned the original. */
+  replayed?: boolean;
+}> {
+  // Idempotent: sending the same message_id again returns the stored original, never a second copy.
   return e2eeFetch(
     '/dm/messages',
     {
@@ -717,7 +726,13 @@ export async function submitServerMlsGroupMessage(
     /** Who the message @mentions (ids only), so they get a "mentioned you" notice. */
     mention_user_ids?: string[];
   }
-): Promise<{ success: boolean; message: any }> {
+): Promise<{
+  success: boolean;
+  message: any;
+  /** True when this message_id was already stored (a retry): `message` is the stored original. */
+  replayed?: boolean;
+}> {
+  // Idempotent: sending the same message_id again returns the stored original, never a second copy.
   return e2eeFetch(
     `/groups/${encodeURIComponent(groupId)}/messages`,
     {

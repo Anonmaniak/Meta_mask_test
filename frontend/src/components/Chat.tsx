@@ -137,7 +137,12 @@ import {
 } from './E2EESecurityModals';
 import { OpenPublicChatView } from './PlatformViews';
 import { ChatMessagesSkeleton, ListRowsSkeleton, SidebarListSkeleton } from './Skeleton';
-import { mergeLocalEntries } from '../services/chatSync';
+import {
+  mergeLocalEntries,
+  retryMessageId,
+  isEpochConflictError,
+  isMessageIdConflictError,
+} from '../services/chatSync';
 import { ChatTimeline, TextBubble, initialsFor, QuotedReply } from './chat/ChatTimeline';
 import { jumpToMessage } from './chat/jumpToMessage';
 import {
@@ -2294,8 +2299,12 @@ export const Chat: React.FC<ChatProps> = ({
     try {
       await attemptSend();
     } catch (err: any) {
-      if (err?.status !== 409) throw err;
+      // Only an epoch conflict is fixed by syncing commits. A message_id conflict (or anything else)
+      // goes straight back to the caller instead of being re-encrypted and sent again.
+      if (!isEpochConflictError(err)) throw err;
       // Group epoch advanced concurrently (e.g. admin added/removed someone): sync commits and retry once.
+      // The retry keeps the same message id, so if the first attempt was in fact stored the server
+      // returns that original rather than saving a second copy.
       const secBefore = await getMlsGroupSecurityInfo(myUserId, groupId);
       const localEpoch = secBefore?.epoch ?? 0;
       const commitFeed = await fetchServerMlsCommits(groupId, localEpoch);
@@ -2504,8 +2513,11 @@ export const Chat: React.FC<ChatProps> = ({
         const fileNote =
           files.length > 0 && !allFilesUploaded ? ' The files were not sent: attach them again.' : '';
 
+        // The failed bubble keeps the message's own id. If the send did reach the server (only the
+        // answer was lost), the next sync shows the stored message and this bubble drops out by id,
+        // and Retry sends the same id, so the server returns that original instead of a second copy.
         const failedEntry: RichDisplayMessage = {
-          id: `failed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          id: msgId,
           channel: channelType,
           sender: myUserId,
           recipient: channelType === 'dm' ? targetId : undefined,
@@ -2515,20 +2527,20 @@ export const Chat: React.FC<ChatProps> = ({
           canDecrypt: true,
           sendStatus: 'failed',
           sendError: safeError + fileNote,
-          canRetry: !isKeyError && (allFilesUploaded || Boolean(text)),
+          canRetry: !isKeyError && !isMessageIdConflictError(err) && (allFilesUploaded || Boolean(text)),
           localScope: scope,
           attachments: allFilesUploaded && attachments.length ? attachments : undefined,
           replyTo: replyRef,
           failedPayload: {
             channelType,
             targetId,
-            msgId: `emsg_${Date.now()}`,
+            msgId,
             plainEnvelope: {
               v: 1,
               text: text || '',
               attachments: allFilesUploaded && attachments.length ? attachments : undefined,
               reply_to: replyRef,
-              sent_at: new Date().toISOString(),
+              sent_at: sentAtIso,
               mentions: mentionIds.length ? mentionIds : undefined,
             },
             createdAt: Date.now(),
@@ -2563,7 +2575,7 @@ export const Chat: React.FC<ChatProps> = ({
 
   const handleRetryFailedMessage = (failedMsg: RichDisplayMessage) => {
     if (!failedMsg.failedPayload || !e2eeProfile || !localDeviceId) return;
-    const { channelType, targetId, plainEnvelope, createdAt } = failedMsg.failedPayload;
+    const { channelType, targetId, plainEnvelope } = failedMsg.failedPayload;
     const retryAttachmentIds = failedMsg.failedPayload.attachmentIds || [];
     // Mentions must survive a retry (older failed entries only have them inside the envelope).
     const retryMentionIds = failedMsg.failedPayload.mentionIds ?? plainEnvelope.mentions ?? [];
@@ -2581,11 +2593,18 @@ export const Chat: React.FC<ChatProps> = ({
       )
     );
 
+    // A retry is the SAME logical message: same id, same content (including its original sent_at).
+    // It is still encrypted afresh with the current Olm session / MLS epoch; if the first attempt was in
+    // fact stored, the server ignores the new copy and returns the original (no second message).
+    const retryMsgId = retryMessageId(
+      failedMsg.failedPayload,
+      () => `emsg_${crypto.randomUUID().replace(/-/g, '')}`
+    );
+    const freshPlain = plainEnvelope;
+
     const retryJob = async () => {
       try {
-        const isFresh = Date.now() - createdAt < 300000; // 5 min freshness
-        const retryMsgId = `emsg_${crypto.randomUUID().replace(/-/g, '')}`;
-        const freshPlain = isFresh ? plainEnvelope : { ...plainEnvelope, sent_at: new Date().toISOString() };
+        recentlySentIdsRef.current.add(retryMsgId);
 
         if (channelType === 'dm') {
           const [peerDevs, ownAccount] = await Promise.all([
@@ -2640,6 +2659,7 @@ export const Chat: React.FC<ChatProps> = ({
         }
       } catch (retryErr: any) {
         console.warn('Retry failed:', retryErr);
+        recentlySentIdsRef.current.delete(retryMsgId);
         updateOutboxForScope(scope, (prev) =>
           prev.map((m) =>
             m.id === failedMsg.id
@@ -2647,6 +2667,8 @@ export const Chat: React.FC<ChatProps> = ({
                 ...m,
                 sendStatus: 'failed' as const,
                 sendError: friendlyError(retryErr, 'Retry failed: message was not sent'),
+                // Another message already owns this id: retrying again could never succeed.
+                canRetry: isMessageIdConflictError(retryErr) ? false : m.canRetry,
               }
               : m
           )

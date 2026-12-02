@@ -396,7 +396,8 @@ class TestE2EESecurityArchitecture(unittest.TestCase):
         ).json()
         self.assertEqual(claim2["bundles"][0]["is_fallback"], True)
 
-        # 8. Send DM & verify duplicate message_id replay rejection (409)
+        # 8. Send DM & verify a replayed message_id is never stored twice: Alice's own retry gets the
+        #    original back (200, same seq) instead of a second message.
         dm_id = f"dm_replay_{secrets.token_hex(6)}"
         dm_payload = {
             "message_id": dm_id,
@@ -415,7 +416,10 @@ class TestE2EESecurityArchitecture(unittest.TestCase):
         replay_send = self.client.post(
             "/api/e2ee/dm/messages", json=dm_payload, headers=self._auth_headers(alice_tok)
         )
-        self.assertEqual(replay_send.status_code, 409)
+        self.assertEqual(replay_send.status_code, 200)
+        self.assertTrue(replay_send.json()["replayed"])
+        self.assertEqual(replay_send.json()["seq"], first_send.json()["seq"])
+        # (Another member reusing this id -> 409: test_message_idempotency.py)
 
         # 9. Unauthorized third-party Eve cannot retrieve Alice<->Bob conversation
         eve_steal = self.client.get(

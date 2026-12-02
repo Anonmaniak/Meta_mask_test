@@ -19,7 +19,7 @@ import threading
 import subprocess
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional
 from contextlib import asynccontextmanager
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -390,26 +390,7 @@ async def detailed_request_logger(request: Request, call_next):
     start_time = time.perf_counter()
     method = request.method
     path = request.url.path
-
-    # Enforce request size limits to prevent oversized payload abuse
-    cl = request.headers.get("content-length")
-    if cl and path.startswith("/api/chat/"):
-        try:
-            if int(cl) > 131072:  # 128 KB limit for encrypted chat payloads
-                resp = JSONResponse(
-                    status_code=413,
-                    content={
-                        "error": "Payload Too Large",
-                        "status_code": 413,
-                        "detail": "Encrypted message payload exceeds maximum size limit (128 KB)",
-                        "path": path,
-                        "timestamp": _now_iso(),
-                    },
-                )
-                _apply_security_headers(request, resp)
-                return resp
-        except ValueError:
-            pass
+    # (Request-body size limits: RequestBodyLimitMiddleware below, before any of this runs.)
 
     try:
         response = await call_next(request)
@@ -467,6 +448,117 @@ async def detailed_request_logger(request: Request, call_next):
         _apply_security_headers(request, err_resp)
         return err_resp
 
+
+# =============================================================
+# REQUEST-BODY SIZE LIMITS (every HTTP request, before parsing, auth or database work)
+# =============================================================
+# Sizes come from what the app really sends (measured with its own Olm/MLS code):
+#   * 8 MiB  - the two file uploads: one encrypted file per request, at most 5 MiB, sent as base64
+#              (~6.67 MiB with its JSON). Anything bigger would break the 5 MiB file cap anyway.
+#   * 4 MiB  - encrypted sends: a DM carries one ciphertext per device of both people (largest
+#              realistic message ~17 KB per device), a group commit repeats the Welcome per added
+#              device (~102 KB to add a 3-device member to a 100-device group).
+#   * 1 MiB  - everything else (fields capped by the request models; largest ~16 KB).
+# Bytes are counted as they arrive, so a chunked request (no Content-Length) is limited too.
+MAX_BODY_BYTES_DEFAULT = 1 * 1024 * 1024
+MAX_BODY_BYTES_ENCRYPTED_SEND = 4 * 1024 * 1024
+MAX_BODY_BYTES_FILE_UPLOAD = 8 * 1024 * 1024
+_FILE_UPLOAD_PATHS = {"/api/e2ee/attachments", "/api/platform/public-chat/attachments"}
+_ENCRYPTED_SEND_RE = re.compile(r"^/api/e2ee/(dm/messages|groups/[^/]+/(messages|commits))$")
+
+
+def max_body_bytes_for(path: str) -> int:
+    p = path.rstrip("/") or "/"
+    if p in _FILE_UPLOAD_PATHS:
+        return MAX_BODY_BYTES_FILE_UPLOAD
+    if _ENCRYPTED_SEND_RE.match(p):
+        return MAX_BODY_BYTES_ENCRYPTED_SEND
+    return MAX_BODY_BYTES_DEFAULT
+
+
+class RequestBodyLimitMiddleware:
+    """Rejects a request body above max_body_bytes_for(path) with 413 before the app reads it.
+
+    A declared Content-Length is checked before anything is read. Without one (chunked), the body is
+    read up to the limit here; the app only runs once the whole body is known to fit."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = max_body_bytes_for(scope.get("path", ""))
+        headers = {k.lower(): v for k, v in scope.get("headers") or []}
+        declared = headers.get(b"content-length")
+        if declared is not None:
+            text = declared.decode("latin-1").strip()
+            if not text.isdigit():
+                await self._reject(scope, send, 400, "Bad Request", "Invalid Content-Length header.", limit)
+                return
+            if int(text) > limit:
+                await self._reject(scope, send, 413, "Payload Too Large", self._too_large(limit), limit)
+                return
+            await self.app(scope, receive, send)  # the server never delivers more than Content-Length
+            return
+
+        chunks: List[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":  # client went away
+                return
+            body = message.get("body", b"")
+            size += len(body)
+            if size > limit:
+                await self._reject(scope, send, 413, "Payload Too Large", self._too_large(limit), limit)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        replay = {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+        replayed = False
+
+        async def receive_buffered() -> Dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return replay
+            return await receive()
+
+        await self.app(scope, receive_buffered, send)
+
+    @staticmethod
+    def _too_large(limit: int) -> str:
+        return f"Request body is larger than this endpoint accepts ({limit // (1024 * 1024)} MiB)."
+
+    @staticmethod
+    async def _reject(scope: Dict[str, Any], send: Any, code: int, error: str, detail: str, limit: int) -> None:
+        request = Request(scope)
+        resp = JSONResponse(
+            status_code=code,
+            content={
+                "error": error,
+                "status_code": code,
+                "detail": detail,
+                "max_bytes": limit,
+                "path": request.url.path,
+                "timestamp": _now_iso(),
+            },
+            headers={"Connection": "close"},  # the unread body is not drained: end this connection
+        )
+        _apply_security_headers(request, resp)
+        ts = datetime.now(timezone.utc).strftime("%H:%M")
+        print(f"[{ts}Z] {request.method:<6} {request.url.path:<40} -> HTTP {code} (body limit {limit} bytes)")
+
+        async def no_body() -> Dict[str, Any]:
+            return {"type": "http.disconnect"}
+
+        await resp(scope, no_body, send)
+
+
+app.add_middleware(RequestBodyLimitMiddleware)
 
 # Register CORSMiddleware last so it is outermost and applies CORS headers to 413/500 responses too.
 app.add_middleware(
