@@ -78,16 +78,25 @@ def group_page_fetcher(group_id: str, viewer_id: str) -> Callable[[int, int], Li
     return lambda after, limit: e2ee_db.list_group_ciphertexts(group_id, viewer_id, after_seq=after, limit=limit)
 
 
+def device_of(user_id: str) -> str:
+    """The test device of `user_id`, registered (active) the first time it is needed: a DM is only
+    stored for active devices of its two members."""
+    dev = "dev_" + user_id[-12:]
+    if e2ee_db.get_device(dev) is None:
+        e2ee_db.upsert_device_and_keys(user_id, dev, "sync test", _b64(32), _b64(32), None, None, _b64(64), "{}", {}, [])
+    return dev
+
+
 def insert_dm(sender: str, recipient: str, mid: str = None) -> Dict:
     return e2ee_db.insert_dm_ciphertext(
         message_id=mid or "emsg_" + secrets.token_hex(12),
         sender_user_id=sender,
-        sender_device_id="dev_" + sender[-12:],
+        sender_device_id=device_of(sender),
         sender_curve25519_key=_b64(),
         sender_ed25519_key=_b64(),
         recipient_user_id=recipient,
         protocol=e2ee_routes.OLM_PROTOCOL_ID,
-        device_ciphertexts={"dev_r": {"message_type": 1, "ciphertext_b64": _b64(48)}},
+        device_ciphertexts={device_of(recipient): {"message_type": 1, "ciphertext_b64": _b64(48)}},
     )
 
 
@@ -104,6 +113,7 @@ def insert_group(group: Dict, mid: str = None) -> Dict:
 
 def make_user() -> str:
     user, _ = e2ee_db.get_or_create_user_for_wallet("0x" + secrets.token_hex(20))
+    device_of(user["user_id"])  # registered up front, so writer threads only read it
     return user["user_id"]
 
 
@@ -353,9 +363,17 @@ class SeqOrderingSafeguardTests(unittest.TestCase):
             # The rows come FROM the lock CTE (so nextval() for seq runs after the lock), and nothing else
             # is selected from: no row can be numbered without passing through the lock.
             select_part = sql.split(") SELECT ", 1)[1]
+            # A DM is stored only for active devices of its two members (checked in the same statement;
+            # the device rows stay locked FOR SHARE until commit). The check is a WHERE condition, not a
+            # source of rows: the rows still come only FROM seq_order.
+            device_check = (r" AND \(SELECT COUNT\(\*\) FROM \( SELECT 1 FROM chat_devices WHERE status = 'active' "
+                            r"AND \(\(device_id = ANY\(%s::text\[\]\) AND user_id IN \(%s, %s\)\) "
+                            r"OR \(device_id = %s AND user_id = %s\)\) FOR SHARE \) AS active_devices\) = %s"
+                            if table == "chat_dm_messages" else "")
             self.assertTrue(re.match(r"(%s, )*%s FROM seq_order WHERE NOT EXISTS \(SELECT 1 FROM "
-                                     + other + r" WHERE message_id = %s\) ON CONFLICT \(message_id\) DO NOTHING "
-                                     r"RETURNING seq;$", select_part), f"{name}: {select_part}")
+                                     + other + r" WHERE message_id = %s\)" + device_check
+                                     + r" ON CONFLICT \(message_id\) DO NOTHING RETURNING seq;$", select_part),
+                            f"{name}: {select_part}")
             self.assertNotIn("NOT MATERIALIZED", sql.upper())  # would let PostgreSQL inline the lock CTE
 
     def test_the_insert_functions_use_these_statements(self):

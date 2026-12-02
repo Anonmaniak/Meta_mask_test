@@ -142,6 +142,8 @@ import {
   retryMessageId,
   isEpochConflictError,
   isMessageIdConflictError,
+  isDeviceListChangedError,
+  sendWithDeviceRefresh,
 } from '../services/chatSync';
 import { ChatTimeline, TextBubble, initialsFor, QuotedReply } from './chat/ChatTimeline';
 import { jumpToMessage } from './chat/jumpToMessage';
@@ -1742,18 +1744,22 @@ export const Chat: React.FC<ChatProps> = ({
     const msgId = `emsg_${crypto.randomUUID().replace(/-/g, '')}`;
     const envelope: E2EEPlaintextEnvelope = { v: 1, text: '', sent_at: new Date().toISOString(), ...extra };
     if (activeTab === 'dm' && selectedPeer) {
-      const [peerDevs, ownAccount] = await Promise.all([fetchPeerActiveDevices(selectedPeer.user_id), fetchMyE2EEAccount()]);
-      const targets = [...peerDevs.devices, ...ownAccount.devices.filter((d) => d.status === 'active')];
-      if (!targets.length) throw new Error('This member has not signed in to chats yet.');
-      const enc = await encryptOlmMultiDevicePayload(myUserId, envelope, targets, (uid, ids) => claimPeerOlmPrekeyBundles(uid, ids));
-      await saveVaultDecryptedMessage(myUserId, msgId, envelope);
-      await submitOlmDmCiphertext({
-        message_id: msgId,
-        recipient_user_id: selectedPeer.user_id,
-        sender_device_id: enc.senderDeviceId,
-        protocol: OLM_PROTOCOL_ID,
-        device_ciphertexts: enc.deviceCiphertexts,
-        event_kind: eventKind,
+      const peerId = selectedPeer.user_id;
+      // Both lists are fetched fresh every time; the one resend covers a device revoked mid-send.
+      await sendWithDeviceRefresh(async () => {
+        const [peerDevs, ownAccount] = await Promise.all([fetchPeerActiveDevices(peerId), fetchMyE2EEAccount()]);
+        const targets = [...peerDevs.devices, ...ownAccount.devices.filter((d) => d.status === 'active')];
+        if (!targets.length) throw new Error('This member has not signed in to chats yet.');
+        const enc = await encryptOlmMultiDevicePayload(myUserId, envelope, targets, (uid, ids) => claimPeerOlmPrekeyBundles(uid, ids));
+        await saveVaultDecryptedMessage(myUserId, msgId, envelope);
+        await submitOlmDmCiphertext({
+          message_id: msgId,
+          recipient_user_id: peerId,
+          sender_device_id: enc.senderDeviceId,
+          protocol: OLM_PROTOCOL_ID,
+          device_ciphertexts: enc.deviceCiphertexts,
+          event_kind: eventKind,
+        });
       });
     } else if (activeTab === 'groups' && selectedGroup) {
       const enc = await encryptMlsGroupMessage(myUserId, selectedGroup.group_id, envelope);
@@ -2424,54 +2430,63 @@ export const Chat: React.FC<ChatProps> = ({
         };
 
         if (channelType === 'dm') {
-          const nowMs = Date.now();
-          const DEVICE_CACHE_TTL_MS = 20000;
-          const cachedPeerDevs = peerDevicesCacheRef.current[targetId];
-          const cachedOwnAcct = ownAccountCacheRef.current;
-          const peerDevsPromise =
-            cachedPeerDevs && nowMs - cachedPeerDevs.at < DEVICE_CACHE_TTL_MS
-              ? Promise.resolve(cachedPeerDevs.res)
-              : fetchPeerActiveDevices(targetId).then((res) => {
-                peerDevicesCacheRef.current[targetId] = { res, at: Date.now() };
-                return res;
-              });
-          const ownAcctPromise =
-            cachedOwnAcct && nowMs - cachedOwnAcct.at < DEVICE_CACHE_TTL_MS
-              ? Promise.resolve(cachedOwnAcct.res)
-              : fetchMyE2EEAccount().then((res) => {
-                ownAccountCacheRef.current = { res, at: Date.now() };
-                return res;
-              });
+          // The device lists are cached for 20 s. If the server says they are out of date (a device was
+          // revoked meanwhile), both are fetched again, the message re-encrypted and resent once with
+          // the same id (nothing was stored by the refused attempt).
+          await sendWithDeviceRefresh(async (freshDeviceLists) => {
+            const nowMs = Date.now();
+            const DEVICE_CACHE_TTL_MS = 20000;
+            if (freshDeviceLists) {
+              delete peerDevicesCacheRef.current[targetId];
+              ownAccountCacheRef.current = null;
+            }
+            const cachedPeerDevs = peerDevicesCacheRef.current[targetId];
+            const cachedOwnAcct = ownAccountCacheRef.current;
+            const peerDevsPromise =
+              cachedPeerDevs && nowMs - cachedPeerDevs.at < DEVICE_CACHE_TTL_MS
+                ? Promise.resolve(cachedPeerDevs.res)
+                : fetchPeerActiveDevices(targetId).then((res) => {
+                  peerDevicesCacheRef.current[targetId] = { res, at: Date.now() };
+                  return res;
+                });
+            const ownAcctPromise =
+              cachedOwnAcct && nowMs - cachedOwnAcct.at < DEVICE_CACHE_TTL_MS
+                ? Promise.resolve(cachedOwnAcct.res)
+                : fetchMyE2EEAccount().then((res) => {
+                  ownAccountCacheRef.current = { res, at: Date.now() };
+                  return res;
+                });
 
-          const [peerDevs, ownAccount] = await Promise.all([peerDevsPromise, ownAcctPromise]);
-          const targetDevices = [
-            ...peerDevs.devices,
-            ...ownAccount.devices.filter((d) => d.status === 'active'),
-          ];
+            const [peerDevs, ownAccount] = await Promise.all([peerDevsPromise, ownAcctPromise]);
+            const targetDevices = [
+              ...peerDevs.devices,
+              ...ownAccount.devices.filter((d) => d.status === 'active'),
+            ];
 
-          if (!targetDevices || targetDevices.length === 0) {
-            delete peerDevicesCacheRef.current[targetId];
-            throw new Error('This member has not signed in to chats yet, so the message was not sent.');
-          }
+            if (!targetDevices || targetDevices.length === 0) {
+              delete peerDevicesCacheRef.current[targetId];
+              throw new Error('This member has not signed in to chats yet, so the message was not sent.');
+            }
 
-          const olmEncrypted = await encryptOlmMultiDevicePayload(
-            myUserId,
-            plainEnvelope,
-            targetDevices,
-            (uid, devIds) => claimPeerOlmPrekeyBundles(uid, devIds)
-          );
+            const olmEncrypted = await encryptOlmMultiDevicePayload(
+              myUserId,
+              plainEnvelope,
+              targetDevices,
+              (uid, devIds) => claimPeerOlmPrekeyBundles(uid, devIds)
+            );
 
-          // Save our own readable copy first so the sender's view never races the server round trip.
-          await saveVaultDecryptedMessage(myUserId, msgId, plainEnvelope);
-          if (recentlySentIdsRef.current.size > 200) recentlySentIdsRef.current.clear();
-          recentlySentIdsRef.current.add(msgId);
-          await submitOlmDmCiphertext({
-            message_id: msgId,
-            recipient_user_id: targetId,
-            sender_device_id: olmEncrypted.senderDeviceId,
-            protocol: OLM_PROTOCOL_ID,
-            device_ciphertexts: olmEncrypted.deviceCiphertexts,
-            attachment_ids: attachmentIds,
+            // Save our own readable copy first so the sender's view never races the server round trip.
+            await saveVaultDecryptedMessage(myUserId, msgId, plainEnvelope);
+            if (recentlySentIdsRef.current.size > 200) recentlySentIdsRef.current.clear();
+            recentlySentIdsRef.current.add(msgId);
+            await submitOlmDmCiphertext({
+              message_id: msgId,
+              recipient_user_id: targetId,
+              sender_device_id: olmEncrypted.senderDeviceId,
+              protocol: OLM_PROTOCOL_ID,
+              device_ciphertexts: olmEncrypted.deviceCiphertexts,
+              attachment_ids: attachmentIds,
+            });
           });
         } else {
           recentlySentIdsRef.current.add(msgId);
@@ -2527,7 +2542,8 @@ export const Chat: React.FC<ChatProps> = ({
           canDecrypt: true,
           sendStatus: 'failed',
           sendError: safeError + fileNote,
-          canRetry: !isKeyError && !isMessageIdConflictError(err) && (allFilesUploaded || Boolean(text)),
+          // A device-list refusal mentions devices but is not a key problem: Retry fetches fresh lists.
+          canRetry: (!isKeyError || isDeviceListChangedError(err)) && !isMessageIdConflictError(err) && (allFilesUploaded || Boolean(text)),
           localScope: scope,
           attachments: allFilesUploaded && attachments.length ? attachments : undefined,
           replyTo: replyRef,
@@ -2607,31 +2623,34 @@ export const Chat: React.FC<ChatProps> = ({
         recentlySentIdsRef.current.add(retryMsgId);
 
         if (channelType === 'dm') {
-          const [peerDevs, ownAccount] = await Promise.all([
-            fetchPeerActiveDevices(targetId),
-            fetchMyE2EEAccount(),
-          ]);
-          const targetDevices = [
-            ...peerDevs.devices,
-            ...ownAccount.devices.filter((d) => d.status === 'active'),
-          ];
-          if (!targetDevices || targetDevices.length === 0) {
-            throw new Error('This member has not signed in to chats yet, so the message was not sent.');
-          }
-          const olmEncrypted = await encryptOlmMultiDevicePayload(
-            myUserId,
-            freshPlain,
-            targetDevices,
-            (uid, devIds) => claimPeerOlmPrekeyBundles(uid, devIds)
-          );
-          await saveVaultDecryptedMessage(myUserId, retryMsgId, freshPlain);
-          await submitOlmDmCiphertext({
-            message_id: retryMsgId,
-            recipient_user_id: targetId,
-            sender_device_id: olmEncrypted.senderDeviceId,
-            protocol: OLM_PROTOCOL_ID,
-            device_ciphertexts: olmEncrypted.deviceCiphertexts,
-            attachment_ids: retryAttachmentIds,
+          // Both lists are fetched fresh every time; the one resend covers a device revoked mid-send.
+          await sendWithDeviceRefresh(async () => {
+            const [peerDevs, ownAccount] = await Promise.all([
+              fetchPeerActiveDevices(targetId),
+              fetchMyE2EEAccount(),
+            ]);
+            const targetDevices = [
+              ...peerDevs.devices,
+              ...ownAccount.devices.filter((d) => d.status === 'active'),
+            ];
+            if (!targetDevices || targetDevices.length === 0) {
+              throw new Error('This member has not signed in to chats yet, so the message was not sent.');
+            }
+            const olmEncrypted = await encryptOlmMultiDevicePayload(
+              myUserId,
+              freshPlain,
+              targetDevices,
+              (uid, devIds) => claimPeerOlmPrekeyBundles(uid, devIds)
+            );
+            await saveVaultDecryptedMessage(myUserId, retryMsgId, freshPlain);
+            await submitOlmDmCiphertext({
+              message_id: retryMsgId,
+              recipient_user_id: targetId,
+              sender_device_id: olmEncrypted.senderDeviceId,
+              protocol: OLM_PROTOCOL_ID,
+              device_ciphertexts: olmEncrypted.deviceCiphertexts,
+              attachment_ids: retryAttachmentIds,
+            });
           });
         } else {
           await sendEncryptedGroupWithEpochRetry(

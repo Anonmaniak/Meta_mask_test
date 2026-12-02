@@ -33,6 +33,7 @@ from test_sync_cursor import (
     PAGE,
     SyncedClient,
     _b64,
+    device_of,
     dm_page_fetcher,
     group_page_fetcher,
     insert_dm,
@@ -110,12 +111,14 @@ class PostgresSyncCursorTests(unittest.TestCase):
     @staticmethod
     def _dm_params(sender: str, recipient: str, mid: str):
         conv = e2ee_db.make_dm_conversation_id(sender, recipient)
+        s_dev, r_dev = device_of(sender), device_of(recipient)
         return (
             e2ee_db.seq_order_lock_key("dm", conv),
-            mid, conv, sender, "dev_" + sender[-12:], _b64(), _b64(), recipient,
+            mid, conv, sender, s_dev, _b64(), _b64(), recipient,
             e2ee_routes.OLM_PROTOCOL_ID,
-            json.dumps({"dev_r": {"message_type": 1, "ciphertext_b64": _b64(48)}}), "[]",
+            json.dumps({r_dev: {"message_type": 1, "ciphertext_b64": _b64(48)}}), "[]",
             e2ee_db.coarse_timestamp_iso(), "message", None, mid,
+            [r_dev], sender, recipient, s_dev, sender, 2,  # device check: both devices active
         )
 
     @staticmethod

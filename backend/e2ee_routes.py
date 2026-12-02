@@ -1737,6 +1737,20 @@ def send_olm_dm_message(
         )
     except e2ee_db.DuplicateMessageError as de:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(de))
+    except e2ee_db.InvalidDmDevicesError as ide:
+        # One answer for unknown, revoked and other users' devices (it never says which). The app
+        # refreshes both members' device lists, encrypts again and resends with the same message_id.
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_device_ciphertexts",
+                "message": "Some entries are not for active devices of this chat's two members. "
+                           "Refresh the device lists and encrypt again.",
+                "invalid_device_ids": ide.device_ids,
+            },
+        )
+    except e2ee_db.SenderDeviceInactiveError as sde:  # revoked while this message was being sent
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(sde))
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 

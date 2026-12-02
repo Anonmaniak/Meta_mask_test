@@ -5,6 +5,8 @@ import {
   retryMessageId,
   isEpochConflictError,
   isMessageIdConflictError,
+  isDeviceListChangedError,
+  sendWithDeviceRefresh,
   type LocalEntryLike,
 } from '../src/services/chatSync.ts';
 
@@ -104,6 +106,65 @@ describe('chat sync: which 409 answers are an epoch conflict', () => {
     ]) {
       assert.equal(isEpochConflictError(e), false);
       assert.equal(isMessageIdConflictError(e), false);
+    }
+  });
+});
+
+describe('chat sync: private message refused because the device lists were out of date', () => {
+  const deviceErr = () => Object.assign(new Error('Some entries are not for active devices'), {
+    status: 422,
+    detail: { code: 'invalid_device_ciphertexts', message: 'x', invalid_device_ids: ['dev_abcdefgh1'] },
+  });
+
+  it('recognises only the device-list refusal', () => {
+    assert.equal(isDeviceListChangedError(deviceErr()), true);
+    assert.equal(isDeviceListChangedError({ status: 409, detail: { code: 'message_id_conflict' } }), false);
+    assert.equal(isDeviceListChangedError({ status: 409, detail: { code: 'invalid_device_ciphertexts' } }), false);
+    assert.equal(isDeviceListChangedError({ status: 422, detail: [{ loc: ['body'], msg: 'x' }] }), false); // request validation
+    assert.equal(isDeviceListChangedError({ status: 422, detail: { code: 'other' } }), false);
+    assert.equal(isDeviceListChangedError({ status: 422, detail: 'invalid_device_ciphertexts' }), false);
+    assert.equal(isDeviceListChangedError(new Error('device')), false);
+    assert.equal(isDeviceListChangedError(null), false);
+    assert.equal(isDeviceListChangedError(undefined), false);
+  });
+
+  it('sends once when nothing is wrong', async () => {
+    const calls: boolean[] = [];
+    const out = await sendWithDeviceRefresh(async (fresh) => { calls.push(fresh); return 'sent'; });
+    assert.equal(out, 'sent');
+    assert.deepEqual(calls, [false]);
+  });
+
+  it('after a device-list refusal, sends once more with fresh lists', async () => {
+    const calls: boolean[] = [];
+    const out = await sendWithDeviceRefresh(async (fresh) => {
+      calls.push(fresh);
+      if (!fresh) throw deviceErr();
+      return 'sent';
+    });
+    assert.equal(out, 'sent');
+    assert.deepEqual(calls, [false, true]);
+  });
+
+  it('gives up after the second refusal (no loop)', async () => {
+    const calls: boolean[] = [];
+    await assert.rejects(
+      sendWithDeviceRefresh(async (fresh) => { calls.push(fresh); throw deviceErr(); }),
+      (err: unknown) => isDeviceListChangedError(err),
+    );
+    assert.deepEqual(calls, [false, true]);
+  });
+
+  it('does not resend for any other error', async () => {
+    for (const err of [
+      { status: 409, detail: { code: 'message_id_conflict' } },
+      { status: 403, detail: 'Sender device is not registered and active for the authenticated user' },
+      { status: 422, detail: [{ loc: ['body', 'device_ciphertexts'], msg: 'x' }] },
+      new Error('network down'),
+    ]) {
+      const calls: boolean[] = [];
+      await assert.rejects(sendWithDeviceRefresh(async (fresh) => { calls.push(fresh); throw err; }), (e) => e === err);
+      assert.deepEqual(calls, [false]);
     }
   });
 });

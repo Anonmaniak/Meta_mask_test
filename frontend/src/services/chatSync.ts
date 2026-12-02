@@ -66,3 +66,28 @@ export function isMessageIdConflictError(err: unknown): boolean {
   const e = err as { status?: number; detail?: { code?: unknown } | null } | null | undefined;
   return Boolean(e && e.status === 409 && e.detail && typeof e.detail === 'object' && e.detail.code === 'message_id_conflict');
 }
+
+/**
+ * True when the server refused a private message because some of its per-device copies are not for
+ * active devices of the two members (a device was revoked, or the cached device list is out of date).
+ * Nothing was stored, so refreshing both device lists, encrypting again and resending with the same
+ * message id fixes it.
+ */
+export function isDeviceListChangedError(err: unknown): boolean {
+  const e = err as { status?: number; detail?: { code?: unknown } | null } | null | undefined;
+  return Boolean(e && e.status === 422 && e.detail && typeof e.detail === 'object' && e.detail.code === 'invalid_device_ciphertexts');
+}
+
+/**
+ * Runs a private-message send. If the server answers that the device lists were out of date, runs it
+ * once more with `freshDeviceLists = true` (the caller fetches both lists again, bypassing any cache,
+ * and re-encrypts). Any other error, or a second refusal, goes back to the caller unchanged.
+ */
+export async function sendWithDeviceRefresh<T>(attempt: (freshDeviceLists: boolean) => Promise<T>): Promise<T> {
+  try {
+    return await attempt(false);
+  } catch (err) {
+    if (!isDeviceListChangedError(err)) throw err;
+    return attempt(true);
+  }
+}

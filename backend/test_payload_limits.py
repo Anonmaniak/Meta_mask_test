@@ -309,6 +309,14 @@ class _AppCase(unittest.TestCase):
     def _mid():
         return "emsg_" + secrets.token_hex(12)
 
+    @staticmethod
+    def _extra_device(user):
+        """Registers one more active device for `user` straight in the database (fast; the API path is
+        covered by _user)."""
+        dev = _dev()
+        e2ee_db.upsert_device_and_keys(user["id"], dev, "extra", _b64(32), _b64(32), None, None, _b64(64), "{}", {}, [])
+        return dev
+
     def _dm_body(self, a, b, mid=None, cts=None):
         return {
             "message_id": mid or self._mid(),
@@ -507,14 +515,16 @@ class _PayloadCases:
         a, b = self._user(), self._user()
         limit = e2ee_routes.MAX_DM_DEVICE_CIPHERTEXTS
         self.assertEqual(limit, 256)
+        # Entries must be active devices of the two members: a's sending device + 255 of b's.
+        devices = [a["dev"]] + [self._extra_device(b) for _ in range(limit - 1)]
         # 256 entries of 12 KB: ~3.1 MB, inside the 4 MiB body limit.
-        cts = {_dev(): {"message_type": 1, "ciphertext_b64": _b64_chars(12_000)} for _ in range(limit)}
+        cts = {d: {"message_type": 1, "ciphertext_b64": _b64_chars(12_000)} for d in devices}
         mid = self._mid()
         r = self._post("/api/e2ee/dm/messages", a, self._dm_body(a, b, mid, cts))
         self.assertEqual(r.status_code, 200, r.text[:300])
         self.assertEqual(self._count("chat_dm_messages", "message_id", mid), 1)
 
-        cts[_dev()] = {"message_type": 1, "ciphertext_b64": _b64()}
+        cts[self._extra_device(b)] = {"message_type": 1, "ciphertext_b64": _b64()}  # a real 257th
         mid2 = self._mid()
         r = self._post("/api/e2ee/dm/messages", a, self._dm_body(a, b, mid2, cts))
         self._assert_422(r, "device_ciphertexts")
@@ -720,8 +730,10 @@ def _local_only(url):
     raise unittest.SkipTest(f"ZYPHRA_TEST_POSTGRES_URL must be a local database, not {host!r}")
 
 
-@unittest.skipUnless(PG_URL, "set ZYPHRA_TEST_POSTGRES_URL to a local PostgreSQL to run these tests")
-class PostgresPayloadTests(_PayloadCases, _AppCase):
+class PostgresSchemaMixin:
+    """Runs an _AppCase on a throwaway schema of the local PostgreSQL in ZYPHRA_TEST_POSTGRES_URL, set
+    up through the production start-up path (tables, every migration, sequence check)."""
+
     @classmethod
     def setUpClass(cls):
         import glob
@@ -737,6 +749,7 @@ class PostgresPayloadTests(_PayloadCases, _AppCase):
             cur.execute(f"CREATE SCHEMA {cls.schema};")
         admin.close()
         kwargs = {"options": f"-c search_path={cls.schema}"}
+        cls.connect_kwargs = kwargs
 
         cls._saved = (chat_db._pg_pool, chat_db._use_sqlite_fallback, e2ee_db._e2ee_tables_initialized,
                       platform_db._platform_tables_initialized)
@@ -781,6 +794,11 @@ class PostgresPayloadTests(_PayloadCases, _AppCase):
     def setUp(self):
         self.assertTrue(e2ee_db._is_pg(), "these tests must run on PostgreSQL")
         super().setUp()
+
+
+@unittest.skipUnless(PG_URL, "set ZYPHRA_TEST_POSTGRES_URL to a local PostgreSQL to run these tests")
+class PostgresPayloadTests(PostgresSchemaMixin, _PayloadCases, _AppCase):
+    pass
 
 
 # ============================================================================
