@@ -10,7 +10,7 @@ The top command bar (`Header.tsx`) presents a `[Z] Zyphra` brand monolith (match
 
 | Route / Surface | Component | Highlights |
 | :--- | :--- | :--- |
-| **`/` — Welcome Gate & Messages** | `WelcomeGate` / `Chat` (`Chat.tsx`, `forcedMode="open_chat" \| "dm" \| "groups"`) | `WelcomeGate` protects entry until connected & paid; inside the app, unified two-pane chat console with **Members' room** (`OpenPublicChatView`, module-cached per account, dynamic retention banner `Messages kept for N days`), **Start a conversation** (**Create a group** / **Start a private chat**), instant isolated switching across **Members' room**, **Groups**, and **Private chats** (pre-paint cache swap, per-scope sync serialization, parallel fetches, 20 s DM device cache, scoped WS updates), top-right circular animated `ChatSearchBar` & circular `⋮` `ConversationMenu`, and free discoverable groups. |
+| **`/` — Welcome Gate & Messages** | `WelcomeGate` / `Chat` (`Chat.tsx`, `forcedMode="open_chat" \| "dm" \| "groups"`) | `WelcomeGate` protects entry until connected & paid; inside the app, unified two-pane chat console with **Members' room** (`OpenPublicChatView`, module-cached per account, `{active_live} online now` header, dynamic retention banner `Messages kept for N days`), **Start a conversation** (**Create a group** / **Start a private chat**), instant isolated switching across **Members' room**, **Groups**, and **Private chats** (pre-paint cache swap, `shownVersionRef` stale-render guard, per-scope sync serialization, parallel fetches, 20 s DM device cache, parallel 200-item vault preload, auto-retry vault resume, `sendWithDeviceRefresh`, `retryMessageId`, scoped WS updates), top-right circular animated `ChatSearchBar` & circular `⋮` `ConversationMenu`, and free discoverable groups. |
 | **`/payments` — Membership** | `PaymentsView` (`PaymentsView.tsx` + `PasteTxHash.tsx`) | Subscriptions page: platform membership status with expiry and Renew, **"Paid but not showing?" (`PasteTxHash`)** tx-hash recovery for MetaMask Speed up, and payment history. Plans are **monthly (30 days) or yearly (365 days)**; renewing stacks on the time left. A `402` from any request (or the in-app expiry timer) sends the member here. |
 | **`/support` — Contact Admin** | `SupportView` (`SupportView.tsx` + `SupportConversation.tsx`) | **Contact Admin**: Signed-in users (paid or unpaid) can start up to 5 open support threads, read admin replies, and track unread counts via the header badge. |
 | **`/settings` — Settings** | `SettingsView` (`PlatformViews.tsx`) | Member-gated view opened via the top-right **Settings** button (rendered strictly for MetaMask-connected members). Sub-tabs: **Wallet & Membership** (live on-chain Mainnet/Sepolia RPC ETH balance verification, verified payment totals, platform admission status), **Privacy & Security** (DM read receipts, online status, device vault guidance), and **Blocked Accounts** (with one-click unblocking). |
@@ -23,7 +23,8 @@ The top command bar (`Header.tsx`) presents a `[Z] Zyphra` brand monolith (match
 
 ## Cryptographic & Storage Services (`src/services/`)
 
-- **`e2eeVault.ts`**: Generates a **non-extractable** (`extractable: false`) 256-bit `AES-256-GCM` WebCrypto master key in IndexedDB (`zyphra_e2ee_vault_v2`). Encrypts all Vodozemac pickles, Olm sessions, MLS `PrivateKeyPackage`s, MLS `GroupState`s, and cached envelopes at rest. Never stores private keys or plaintext messages in `localStorage`.
+- **`e2eeVault.ts`**: Generates a **non-extractable** (`extractable: false`) 256-bit `AES-256-GCM` WebCrypto master key in IndexedDB (`zyphra_e2ee_vault_v2`) using a single shared tab `IDBDatabase` connection (`vaultTransaction` with `onversionchange`/`onclose` recovery), in-memory `CryptoKey` caching, and `add()` key creation to prevent cross-tab overwrites. Encrypts all Vodozemac pickles, Olm sessions, MLS `PrivateKeyPackage`s, MLS `GroupState`s, and cached envelopes at rest. Never stores private keys or plaintext messages in `localStorage`.
+- **`chatSync.ts`**: Optimistic local-entry merging (`mergeLocalEntries`), idempotent retry ID reuse (`retryMessageId`), conflict classification (`isEpochConflictError`, `isMessageIdConflictError`, `isDeviceListChangedError`), and one-shot DM device-list refresh retry (`sendWithDeviceRefresh`).
 - **`olmService.ts`**: Matrix Foundation `@towns-protocol/vodozemac@0.1.0` WASM wrapper for Olm v2 3DH + Double Ratchet, Ed25519 device bundle signing, OTK replenishment, and 60-digit Safety Numbers.
 - **`mlsGroupService.ts`**: `ts-mls@1.6.4` (`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`) wrapper for signed `KeyPackage`s, `Create` / `Add` / `Remove` / `Update` Commits, `Welcome` onboarding, `PrivateMessage` encryption, and `epochAuthenticator` verification.
 - **`e2eeAttachmentCrypto.ts`**: Per-file ephemeral 256-bit `AES-256-GCM` encryption + constant-time `SHA-256` digest verification before decryption.
@@ -56,7 +57,7 @@ npm install
 # Start Vite development server (http://localhost:5173)
 npm run dev
 
-# Run all 62 Node.js cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event unit tests across 17 suites
+# Run all 73 Node.js cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event unit tests across 20 suites
 npm test
 
 # Run Oxlint static analysis

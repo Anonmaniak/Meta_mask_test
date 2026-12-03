@@ -13,6 +13,12 @@ WebSocket Endpoints:
 ### `GET /api/health`
 Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` (`postgresql` or `sqlite_fallback`), and the last known Ethereum RPC network status (`eth_rpc.peek_rpc_health_status()`) without triggering live RPC network calls (probing happens at startup and on the `/Admin456` overview via `get_cached_rpc_health_status()`, `RPC_HEALTH_TTL_SECS = 30.0`). Passing `?deep=1` also runs `chat_db.ping_pg_health()` (`database: "ok" | "unavailable"`) to wake a suspended Neon compute and refresh pooled connections on initial app load.
 
+### Request-Body Size Limits (`RequestBodyLimitMiddleware`)
+Enforced across all HTTP requests before JSON parsing, authentication, or database work (for both declared `Content-Length` and chunked/streaming bodies; oversized payloads return `413 Payload Too Large`, invalid `Content-Length` returns `400 Bad Request`):
+- **`8 MiB`**: Encrypted/public attachment uploads (`/api/e2ee/attachments`, `/api/platform/public-chat/attachments`).
+- **`4 MiB`**: Encrypted DM/group sends and MLS commits (`/api/e2ee/dm/messages`, `/api/e2ee/groups/{group_id}/messages`, `/api/e2ee/groups/{group_id}/commits`).
+- **`1 MiB`**: All other HTTP endpoints.
+
 ---
 
 ## 2. SIWE Authentication, Permanent Identity & E2EE Relay (`/api/e2ee/*`)
@@ -32,7 +38,7 @@ Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` 
 | `POST /api/e2ee/identity/reset` | Session | Executes authenticated lost-all-devices reset (`confirm_irrecoverable_history=true`). Validates signing wallet ownership, increments `identity_version`, purges old device keys, and registers the replacement device bundle. |
 | `GET /api/e2ee/users/resolve/{identifier}` | Session | Resolves `user_id`, `@username`, or `0x...` wallet address to permanent account + active device public bundles. |
 | `POST /api/e2ee/prekeys/claim` | Session | Atomically claims one unconsumed OTK per active device of a peer (rejects if caller and target are mutually blocked). |
-| `POST /api/e2ee/dm/messages` | Session | Relays zero-plaintext Olm v2 multi-device DM ciphertexts (enforcing `user_blocks` and account suspension checks). |
+| `POST /api/e2ee/dm/messages` | Session | Relays zero-plaintext Olm v2 multi-device DM ciphertexts (enforcing `user_blocks`, account suspension checks, `StrictInt`/`StrictStr`/base64 validation, max `256` device entries, active sender device check `403`, and active sender/participant device ownership returning `422` `{code: "invalid_device_ciphertexts", invalid_device_ids}`). Idempotent on `message_id` retries (`replayed: true` returns stored original without duplicating WS events; cross-chat/sender/table reuse returns `409` `{code: "message_id_conflict"}`). |
 | `GET /api/e2ee/dm/conversations` | Session | Lists active DM conversation summaries for the authenticated `user_id`. |
 | `GET /api/e2ee/dm/messages` | Session | Fetches DM ciphertexts for a `peer_user_id` supporting `after_seq` and `limit` (default 100) for infinite cursor pagination. |
 | `POST /api/e2ee/mls/key-packages` | Session | Uploads RFC 9420 MLS `KeyPackage`s for a registered device. |
@@ -42,7 +48,7 @@ Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` 
 | `POST /api/e2ee/groups/{group_id}/commits` | Session | Submits an atomic MLS Commit. For member additions or removals, strictly enforces `is_group_admin`, verifies committer device is active, validates active device ownership for added members, and checks non-blocked status. Returns `HTTP 409` on stale epoch. |
 | `GET /api/e2ee/groups/{group_id}/sync` | Session | Retrieves ordered MLS Commits (`after_epoch`) and pending `Welcome` envelopes for an active device. |
 | `POST /api/e2ee/groups/{group_id}/welcomes/{welcome_id}/ack` | Session | Acknowledges receipt of a pending MLS welcome, returning `{"success": true, "acknowledged": true, "consumed": true}`. |
-| `POST /api/e2ee/groups/{group_id}/messages` | Session | Relays an MLS `PrivateMessage` ciphertext (enforcing active device status, membership, and Paid / ETH group access policy). The `group_ciphertext` realtime event includes `sender_user_id`. |
+| `POST /api/e2ee/groups/{group_id}/messages` | Session | Relays an MLS `PrivateMessage` ciphertext (enforcing active device status, membership, and ETH group access policy). The `group_ciphertext` realtime event includes `sender_user_id`. Returns `409` `{code: "epoch_conflict", current_epoch, expected_epoch}` on stale epoch, `409` `{code: "message_id_conflict"}` on cross-chat/sender/table `message_id` reuse, and `{success: true, message, replayed: true}` on same-sender same-group `message_id` retries (without re-sending WS or `@mention` events). |
 | `GET /api/e2ee/groups/{group_id}/messages` | Session | Returns MLS group ciphertexts strictly for `epoch >= joined_epoch` (pre-join secrecy) with `after_seq` and `limit` support. |
 | `POST /api/e2ee/attachments` | Session | Uploads `AES-256-GCM` ciphertext blob (up to 14 MB) after rejecting muted accounts (`403`), validating uploader device & scope via `_resolve_upload_attachment_scope` (active membership for `group`; existing non-blocked peer for `dm` `usr_...`; active participant & non-blocked peer for `dm` `conv_...`; self-target rejected with `400`), and verifying constant-time `SHA-256` digest. |
 | `GET /api/e2ee/attachments/{id}` | Session | Downloads authorized attachment ciphertext (`410 Gone` if revoked, `403` if unauthorized/blocked). |
@@ -107,14 +113,14 @@ Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` 
 ## 4. Real-Time WebSockets Architecture
 
 ### `ws://localhost:10000/ws/public-chat`
-- **Authentication**: Public (anonymous or connected).
-- **Function**: Streams real-time messages, edits, and deletions in the Open Public Chat room. Broadcasts live `watching` viewer count changes. Broadcasts `public_policy_updated` (with updated `policy` object containing `retention_days`, `edit_window_minutes`, `max_message_chars`) immediately whenever an administrator saves platform settings in `/Admin456`.
-- **Client Inbound Actions**: Optional heartbeat ping; incoming chat broadcast subscription.
+- **Authentication**: Authenticated, non-suspended **Paid Member** (`zyphra_session` cookie, `Authorization: Bearer`, or first-frame `{ type: "auth", token }` within `10 s`). Enforces `10` sockets per user (`4429`), `60 s` session/membership re-checks, and `120 s` idle close (`4408`). Close codes: `4401` (not signed in / session ended), `4402` (membership not paid), `4403` (account suspended), `4408` (idle timeout), `4429` (too many sockets), `4503` (server full / pending-auth cap).
+- **Function**: Streams real-time messages, edits, and deletions in the Open Public Chat room, broadcasts `public_policy_updated` (with updated `policy` object containing `retention_days`, `edit_window_minutes`, `max_message_chars`) whenever an administrator saves platform settings in `/Admin456`, and binds optional member presence to the authenticated session (`user:<user_id>`).
+- **Client Inbound Actions**: `{ type: "ping" }`, `{ type: "presence_status", wallet_address?: string | null }` (toggles this session member's own presence on/off; frame wallet addresses never override session identity).
 
 ### `ws://localhost:10000/ws/member-presence`
-- **Authentication**: Connected MetaMask wallet address (`?wallet=0x...` or initial `{ type: "init", wallet_address: "0x..." }`).
-- **Function**: Tracks connected MetaMask members active in the system. Maintains the `Active Live` presence counter, filtering users who have disabled `show_online_presence` and **always excluding Administrators** (`superadmin`, `moderator`, `ADMIN_WALLET_ADDRESSES`).
-- **Client Inbound Actions**: `{ type: "ping" }`, `{ type: "update_wallet", wallet_address: "0x..." }`.
+- **Authentication**: Authenticated, non-suspended **Paid Member** (`zyphra_session` cookie, `Authorization: Bearer`, or first-frame `{ type: "member_online" | "auth", token }` within `10 s`). Same limits and close codes (`4401`, `4402`, `4403`, `4408`, `4429`, `4503`) as `/ws/public-chat`.
+- **Function**: Tracks signed-in Paid Members active in the system using strictly the session's `user:<user_id>` identity (any `wallet_address` in frames is ignored). Maintains the `Active Live` presence counter, filtering users who have disabled `show_online_presence` and **always excluding Administrators** (`superadmin`, `moderator`, `ADMIN_WALLET_ADDRESSES`).
+- **Client Inbound Actions**: `{ type: "ping" }`, `{ type: "member_online", token?: string }` (initial auth frame when not using cookie/Bearer).
 
 ### `ws://localhost:10000/ws/e2ee`
 - **Authentication**: Authenticated user session (`zyphra_session` cookie or first-frame `{ type: "auth", token }`).

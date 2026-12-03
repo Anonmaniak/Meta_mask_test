@@ -47,13 +47,14 @@
    - **Streamlined Composer**: The composer padding has been tightened, file policy notices render only when files are selected, and the paperclip attachment icon is hidden across all three chat interfaces (`canAttach = false`).
    - **Smooth Animated Messaging**: Messages glide in with fluid entrance physics (`@keyframes chatMsgEntrance`), spring curves, optimistic send pulses with automatic message upgrade, sleek hover action clusters (copy, edit, delete), and smooth auto-scrolling (`scroll-behavior: smooth`).
    - **Zero Device & IP Tracking**: Privacy audit verified zero device hardware fingerprinting (purely random CSPRNG `dev_...` IDs), zero client IP logging/storage, strict Permissions-Policy headers disabling camera/mic/geo, and zero third-party trackers.
-   - **Dual-Tier Presence**: Displays **`Watching`** (live public chat viewers) and **`Active Live`** (live connected MetaMask members). `Active Live` is strictly **hidden from non-connected visitors**, and **Admins are excluded** from all online presence counts and indicators (`is_user_online` / `active_live`).
+   - **Dual-Tier Presence & Authenticated Live Sockets**: Displays **`Active Live`** (`{active_live} online now`) in the Members' room header (connected non-admin members; the `viewing` counter was removed from the header). Both `/ws/public-chat` and `/ws/member-presence` now authenticate signed-in, non-suspended **Paid Members** (cookie, Bearer, or first-frame `token` within `10 s`), bind presence strictly to the session's `user_id` (ignoring wallet addresses in frames), enforce `10` sockets per user per channel, and apply `60 s` session/membership rechecks and `120 s` idle timeouts. `Active Live` is strictly **hidden from non-connected visitors**, and **Admins are excluded** from all online presence counts and indicators (`is_user_online` / `active_live`).
    - Cursor pagination (`before_seq`), inline edit/delete window, malicious URI & duplicate-burst spam protection, user block filtering, and moderator controls.
 8. **High-Security E2EE Private & Group Messaging**
    - **Member-Gated `+Add` Control**: Connected members click **`+Add`** to either **Create Group** (RFC 9420 MLS) or **Chat Individual** (Olm v2 1-to-1).
-   - **1-to-1 & Multi-Device Private Chat**: Matrix Foundation **Vodozemac** (`@towns-protocol/vodozemac@0.1.0`) Olm v2 Double Ratchet (`X25519` + `Ed25519`), integrated `@username` directory, infinite cursor pagination (`after_seq`), 60-digit Safety Numbers, interactive Short Authentication Strings (SAS), opt-in read receipts, and peer blocking.
-   - **Encrypted Group Chat**: **IETF RFC 9420 MLS** (`ts-mls@1.6.4`) TreeKEM ratcheting with strict pre-join secrecy (`epoch >= joined_epoch`), post-removal rekeying, optimistic concurrency (`HTTP 409` epoch reconciliation), **Leave Group**, integrated public group discovery, join-request queues, and server-enforced **Minimum ETH** access policies (all groups are free).
-   - **Encrypted File Attachments & Local Vault**: On-device `AES-256-GCM` + `SHA-256` encrypted attachments (`e2eeAttachmentCrypto.ts`) with 14 MB limit, and non-extractable WebCrypto IndexedDB key storage (`e2eeVault.ts`) with inflight promise deduplication. (The paperclip attachment icon is hidden across all chats in the current UI via `canAttach = false` to keep conversations streamlined).
+   - **1-to-1 & Multi-Device Private Chat**: Matrix Foundation **Vodozemac** (`@towns-protocol/vodozemac@0.1.0`) Olm v2 Double Ratchet (`X25519` + `Ed25519`), integrated `@username` directory, infinite cursor pagination (`after_seq`), 60-digit Safety Numbers, interactive Short Authentication Strings (SAS), opt-in read receipts, and peer blocking. DM sends validate active device ownership (`422 invalid_device_ciphertexts` triggers automatic device-list refresh + single retry) and cap `device_ciphertexts` at `256` active entries.
+   - **Encrypted Group Chat**: **IETF RFC 9420 MLS** (`ts-mls@1.6.4`) TreeKEM ratcheting with strict pre-join secrecy (`epoch >= joined_epoch`), post-removal rekeying, optimistic concurrency (`HTTP 409` `epoch_conflict` reconciliation), **Leave Group**, integrated public group discovery, join-request queues, and server-enforced **Minimum ETH** access policies (all groups are free).
+   - **Idempotent Message Sends & Commit-Ordered Cursors**: Retrying a DM or group message with the same `message_id` from the same sender and chat returns the stored original (`replayed: true`) without emitting duplicate live events or `@mention` notices (`409 message_id_conflict` if reused across senders/chats/tables). On PostgreSQL, DM and group inserts use transaction-scoped advisory locks (`pg_advisory_xact_lock`) and `CACHE 1` sequences so `seq` order matches commit visibility order for `after_seq` sync.
+   - **Encrypted File Attachments & Fast Local Vault**: On-device `AES-256-GCM` + `SHA-256` encrypted attachments (`e2eeAttachmentCrypto.ts`) with 14 MB limit, and non-extractable WebCrypto IndexedDB key storage (`e2eeVault.ts`) reusing a single shared `IDBDatabase` connection per tab, caching the master key in memory, using `add()` to prevent cross-tab overwrites, preloading cached envelopes in parallel batches (`200`), and auto-retrying vault startup (`3 s`–`30 s` backoff). (The paperclip attachment icon is hidden across all chats in the current UI via `canAttach = false` to keep conversations streamlined).
 9. **"Contact Admin" Support Conversations (`/support`)**
    - Dedicated **Contact Admin** tab (`/support`, `SupportView.tsx` + `SupportConversation.tsx`) with unread reply badge in the top navigation bar, allowing signed-in users (paid or unpaid) to open up to 5 concurrent support threads (`support_threads`, `support_messages`) and receive live `support_reply` notifications.
    - Admins manage and reply to threads in the **Support Inbox** tab (`AdminSupportInbox.tsx`) of `/Admin456`.
@@ -77,28 +78,28 @@
 ```text
 MetaMask_chatonly/
 ├── backend/                     # Python FastAPI + WebSockets + Neon PostgreSQL backend
-│   ├── app.py                   # ASGI entrypoint, backend/.env loader, security headers, CORS, 503 DB recovery, zero-RPC /api/health & router mounting
+│   ├── app.py                   # ASGI entrypoint, backend/.env loader, RequestBodyLimitMiddleware (1/4/8 MiB), security headers, CORS, 503 DB recovery, zero-RPC /api/health & router mounting
 │   ├── admin_auth.py            # /Admin456 login verifier, global login slowdown (no IPs) & session guard
 │   ├── eth_rpc.py               # Server-side Ethereum Mainnet/Sepolia RPC balance/tx verifier & cached health probe
 │   ├── price_oracle.py          # Live ETH/USD spot oracle (Coinbase/Kraken) with admin fixed fallback
 │   ├── chat_features_db.py      # Atomic pins (advisory/RLock + monotonic timestamps), timers, mute/archive, announcement mode & single-emoji validator
 │   ├── read_markers_db.py       # DM & group unread counters and read baselines
 │   ├── public_attachments_db.py # Members' room non-encrypted attachment storage & retention purge
-│   ├── e2ee_db.py               # Permanent identity, SIWE sessions, Olm prekeys, MLS group store & DM sender/recipient indexes
-│   ├── e2ee_routes.py           # /api/e2ee/* REST endpoints + /ws/e2ee hub (active-member pref guard, DM upload block/participant check)
+│   ├── e2ee_db.py               # Permanent identity, SIWE sessions, Olm prekeys, MLS group store, idempotent sends, DM device checks, commit-ordered seq locks & DM indexes
+│   ├── e2ee_routes.py           # /api/e2ee/* REST endpoints + /ws/e2ee hub (strict payload/device validation, active-member pref guard, DM upload block/participant check)
 │   ├── platform_db.py           # Admission paywall, on-demand balance refresh, access grants, Open Chat, RBAC & audit DB
-│   ├── platform_routes.py       # /api/platform/* REST endpoints + /ws/public-chat & /ws/member-presence
+│   ├── platform_routes.py       # /api/platform/* REST endpoints + authenticated paid-member /ws/public-chat & /ws/member-presence
 │   ├── support_db.py            # "Talk to admin" support threads & messages persistence
 │   ├── chat_db.py               # Database connection pool (PostgreSQL / SQLite fallback)
 │   ├── migrations/              # Versioned PostgreSQL SQL migrations (001 through 015)
-│   ├── run_migrations.py        # Idempotent PostgreSQL migration runner & default settings seeder
-│   └── test_*.py                # 283 automated backend unit & end-to-end security integration tests (+1 live Neon test)
+│   ├── run_migrations.py        # Idempotent PostgreSQL migration runner, CACHE 1 seq guard & default settings seeder
+│   └── test_*.py                # 455 automated backend unit, security & PostgreSQL cursor integration tests (+1 live Neon test)
 ├── frontend/                    # React 19 + TypeScript + Tailwind CSS v4 + Vite 8 SPA
 │   ├── public/favicon.svg       # Circular brass "Z" browser tab favicon
 │   ├── src/components/          # Responsive UI: WelcomeGate/Splash, Header, Messages, Membership, PasteTxHash, Contact Admin, Settings & /Admin456
-│   ├── src/services/            # SIWE, Web3, Payments, Pricing, Olm v2, RFC 9420 MLS, Vault, deviceProvisioning/Revocation, chatEvents, e2eeRealtime & resilientFetch
+│   ├── src/services/            # SIWE, Web3, Payments, Pricing, Olm v2, RFC 9420 MLS, Vault (shared IDB), chatSync, deviceProvisioning/Revocation, chatEvents, e2eeRealtime & resilientFetch
 │   ├── vercel.json              # SPA route rewrite rules (/, /settings, /payments, /support, /Admin456)
-│   └── tests/                   # 62 automated Node.js cryptographic, vault, CSP, notification, chat-event, revocation & sync tests
+│   └── tests/                   # 73 automated Node.js cryptographic, vault, CSP, notification, chat-event, revocation & sync tests
 └── docs/                        # Threat model, system architecture, API reference, and workflows
 ```
 
@@ -128,10 +129,10 @@ npm run dev
 
 ### 3. Run All Automated Tests
 ```bash
-# Backend (283 unit/integration tests across permanent identity, SIWE, verified payments, payment settings grace, free groups, RPC on-demand, data isolation, chat features, Olm v2, MLS, /Admin456 login & RBAC)
+# Backend (455 unit/integration tests across permanent identity, SIWE, verified payments, payment settings grace, free groups, payload limits, idempotency, DM device ownership, presence security, sync cursor ordering, RPC on-demand, data isolation, chat features, Olm v2, MLS, /Admin456 login & RBAC)
 TESTING=1 python -m pytest backend -k "not test_neon_conn" -q
 
-# Frontend (62 cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event tests + linter + production build)
+# Frontend (73 cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event tests + linter + production build)
 npm --prefix frontend test
 npm --prefix frontend run lint
 npm --prefix frontend run build

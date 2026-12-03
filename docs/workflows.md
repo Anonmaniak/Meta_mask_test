@@ -72,9 +72,9 @@ sequenceDiagram
 ## 3. Open Public Chat & Dual Presence Workflow
 
 1. **Paid Member Read & Post Access (Default Landing at `/` once admitted)**: Opening the app after Welcome Gate admission lands on **Chats → Open Chat** (`PUBLIC` room badge in the left channel rail). Both `GET /api/platform/public-chat/messages` and `POST /api/platform/public-chat/messages` require an authenticated Paid Member (`_require_paid_member_ctx`), and live messages stream over `/ws/public-chat`. Legacy guest reading/posting toggles and endpoints are removed.
-2. **Dual-Tier Presence Pipeline**:
-   - **`Watching` Counter**: When any visitor opens Open Chat, the client connects to `/ws/public-chat`. The backend tracks live `watching` viewer counts.
-   - **`Active Live` Counter (Member-Gated, Admins Excluded)**: When a non-admin member connects their MetaMask wallet, the client connects to `/ws/member-presence` passing the authenticated wallet address. `E2EERealtimeHub` excludes administrators (`superadmin`, `moderator`, `ADMIN_WALLET_ADDRESSES`) and users with `show_online_presence = false` from `active_live` counts and per-user online indicators (`is_user_online`). Non-connected visitors never see the `Active Live` metric.
+2. **Authenticated Presence Pipeline (`Active Live`)**:
+   - **`/ws/public-chat` & `/ws/member-presence`**: Both live sockets require a signed-in, non-suspended **Paid Member** (via `zyphra_session` cookie, `Authorization: Bearer`, or first-frame `token` within `10 s`). Sockets enforce a `10`-per-user channel limit (`4429`), re-check session/suspension/membership every `60 s`, and close idle connections after `120 s` (`4408`).
+   - **`Active Live` Counter (Session-Bound, Admins Excluded)**: `App.tsx` opens `/ws/member-presence` only once signed in (`e2eeProfile?.user_id`) and reopens it if the signed-in user changes. The server binds presence strictly to the session's `user:<user_id>` (ignoring wallet addresses sent in frames) and excludes administrators (`superadmin`, `moderator`, `ADMIN_WALLET_ADDRESSES`) and users with `show_online_presence = false` from `active_live` counts and per-user online indicators (`is_user_online`). The Members' room header shows `{active_live} online now` (`viewing` count was removed from the header).
 3. **Paid-Member Composer & Admission Paywall**:
    - Unpaid members receive an admission paywall prompt (`PlatformAdmissionModal`) before reading or posting in Open Public Chat.
    - **Verified Member Post**: Admitted posts carry the user's permanent `user_id`, `@username`, and clean `VERIFIED` badge. Clicking any verified username opens a direct 1-to-1 encrypted chat with that user.
@@ -92,9 +92,9 @@ sequenceDiagram
    - Alice queries Bob's active Ed25519 device bundle(s) (`GET /api/e2ee/users/{bob_id}/devices`).
    - For any target device without an established session in `e2eeVault.ts`, Alice claims a single-use One-Time Prekey (`POST /api/e2ee/prekeys/claim`).
    - Alice initializes an outbound **Vodozemac Olm v2** session and generates ratchet-encrypted envelopes for each of Bob's active devices and Alice's own secondary devices.
-   - Alice relays ciphertexts via `POST /api/e2ee/dm/messages`, which are delivered in real time over `/ws/e2ee`.
-4. **Infinite Message Cursor Pagination**:
-   - Conversations fetch messages using cursor pagination (`after_seq`, `limit=100`) in a loop until the full backlog is loaded, ensuring conversations scale past 60 messages with zero truncation.
+   - Alice relays ciphertexts via `POST /api/e2ee/dm/messages` (capped at `256` active device entries and `4 MiB` body limit), which are delivered in real time over `/ws/e2ee`. The server verifies that `sender_device_id` is active for Alice and every key in `device_ciphertexts` is an active device of Alice or Bob (`422 invalid_device_ciphertexts` otherwise); on `422`, `sendWithDeviceRefresh` clears cached device lists, re-encrypts, and retries once with the same `message_id`. Retrying with the same `message_id` is idempotent (`replayed: true`, no duplicate live notification).
+4. **Infinite Message Cursor Pagination & Parallel Vault Preload**:
+   - Conversations fetch messages using cursor pagination (`after_seq`, `limit=100`) in a loop until the full backlog is loaded (backed by commit-ordered PostgreSQL `seq` locks and `CACHE 1` sequences), and `Chat.tsx` preloads already-decrypted messages from `e2eeVault.ts` in parallel batches of `200` over a shared IndexedDB connection.
 5. **Read Receipts**:
    - Key verification is not shown to members. Device changes are still recorded in the background (`evaluateAndRecordPeerTrust`).
    - When enabled, `POST /api/platform/dm/read-receipt` updates delivery watermarks (`last_read_seq`).
