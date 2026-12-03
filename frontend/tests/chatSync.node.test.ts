@@ -7,6 +7,7 @@ import {
   isMessageIdConflictError,
   isDeviceListChangedError,
   sendWithDeviceRefresh,
+  sendWithEpochRetry,
   type LocalEntryLike,
 } from '../src/services/chatSync.ts';
 
@@ -165,6 +166,132 @@ describe('chat sync: private message refused because the device lists were out o
       const calls: boolean[] = [];
       await assert.rejects(sendWithDeviceRefresh(async (fresh) => { calls.push(fresh); throw err; }), (e) => e === err);
       assert.deepEqual(calls, [false]);
+    }
+  });
+});
+
+describe('chat sync: group sends (messages, reactions, edits, votes) after an epoch conflict', () => {
+  const epochErr = () => Object.assign(new Error('epoch'), {
+    status: 409,
+    detail: { code: 'epoch_conflict', message: 'Epoch mismatch', current_epoch: 3, expected_epoch: 2 },
+  });
+
+  /** A tiny stand-in for the server: stores by message id (a repeat returns the original). */
+  function fakeServer(epoch: { value: number }) {
+    const stored = new Map<string, { epoch: number; payload: string }>();
+    return {
+      stored,
+      submit(id: string, sentEpoch: number, payload: string) {
+        if (stored.has(id)) return { replayed: true, ...stored.get(id)! };
+        if (sentEpoch !== epoch.value) throw epochErr();
+        stored.set(id, { epoch: sentEpoch, payload });
+        return { replayed: false, epoch: sentEpoch, payload };
+      },
+    };
+  }
+
+  it('1. no conflict: one attempt, no resync', async () => {
+    const calls: string[] = [];
+    const out = await sendWithEpochRetry(async () => { calls.push('send'); return 'ok'; }, async () => { calls.push('resync'); });
+    assert.equal(out, 'ok');
+    assert.deepEqual(calls, ['send']);
+  });
+
+  it('2. one epoch conflict: resync, then one re-encrypted attempt with the same id succeeds', async () => {
+    const epoch = { value: 2 };
+    const server = fakeServer(epoch);
+    let local = 1; // this app is one commit behind
+    const sent: Array<{ id: string; epoch: number }> = [];
+    const id = 'emsg_reaction1';
+    const res = await sendWithEpochRetry(
+      async () => { sent.push({ id, epoch: local }); return server.submit(id, local, `👍@${local}`); },
+      async () => { local = epoch.value; },
+    );
+    assert.equal(res.replayed, false);
+    assert.deepEqual(sent, [{ id, epoch: 1 }, { id, epoch: 2 }]); // re-encrypted for the new epoch, same id
+    assert.equal(server.stored.size, 1);
+  });
+
+  it('3. repeated conflicts: gives up after exactly two attempts (no loop) and reports the conflict', async () => {
+    let attempts = 0;
+    let resyncs = 0;
+    await assert.rejects(
+      sendWithEpochRetry(async () => {
+        attempts++;
+        if (attempts > 5) throw new Error('looping'); // a loop fails here instead of hanging the suite
+        throw epochErr();
+      }, async () => { resyncs++; }),
+      (err: any) => err?.detail?.code === 'epoch_conflict',
+    );
+    assert.equal(attempts, 2);
+    assert.equal(resyncs, 1);
+  });
+
+  it('4. network interruption during the retry is reported, never swallowed', async () => {
+    const netErr = new Error('Failed to fetch');
+    let attempts = 0;
+    await assert.rejects(
+      sendWithEpochRetry(async () => { attempts++; if (attempts === 1) throw epochErr(); throw netErr; }, async () => {}),
+      (err) => err === netErr,
+    );
+    assert.equal(attempts, 2);
+    // ... and a failing resync (commits could not be fetched) is reported too, without a second attempt
+    attempts = 0;
+    const syncErr = new Error('commits unavailable');
+    await assert.rejects(
+      sendWithEpochRetry(async () => { attempts++; throw epochErr(); }, async () => { throw syncErr; }),
+      (err) => err === syncErr,
+    );
+    assert.equal(attempts, 1);
+  });
+
+  it('5. duplicate submission: a retry of a stored send is answered with the original, never a second copy', async () => {
+    const epoch = { value: 5 };
+    const server = fakeServer(epoch);
+    const id = 'emsg_vote1';
+    const first = server.submit(id, 5, 'vote:[1]');              // stored, but say the answer was lost
+    const again = await sendWithEpochRetry(async () => server.submit(id, 5, 'vote:[1]'), async () => {});
+    assert.equal(first.replayed, false);
+    assert.equal(again.replayed, true);
+    assert.equal(server.stored.size, 1);
+    // epoch moved on meanwhile: the retry (old epoch) is still answered with the original, not a conflict
+    epoch.value = 6;
+    const later = await sendWithEpochRetry(async () => server.submit(id, 5, 'vote:[1]'), async () => {});
+    assert.equal(later.replayed, true);
+    assert.equal(server.stored.size, 1);
+  });
+
+  it('6. membership changes again during the resync: one more conflict is reported, no loop', async () => {
+    const epoch = { value: 3 };
+    const server = fakeServer(epoch);
+    let local = 2;
+    let resyncs = 0;
+    await assert.rejects(
+      sendWithEpochRetry(
+        async () => server.submit('emsg_edit1', local, 'edit'),
+        async () => {
+          resyncs++;
+          if (resyncs > 5) throw new Error('looping'); // a loop fails here instead of hanging the suite
+          local = epoch.value;
+          epoch.value += 1; // another commit lands meanwhile
+        },
+      ),
+      (err: any) => err?.detail?.code === 'epoch_conflict',
+    );
+    assert.equal(resyncs, 1);
+    assert.equal(server.stored.size, 0); // nothing half-stored
+  });
+
+  it('only an epoch conflict is retried (not a message-id conflict, admins-only, or anything else)', async () => {
+    for (const err of [
+      { status: 409, detail: { code: 'message_id_conflict' } },
+      { status: 403, detail: { code: 'admins_only' } },
+      { status: 409, detail: 'Duplicate' },
+      new Error('boom'),
+    ]) {
+      let attempts = 0;
+      await assert.rejects(sendWithEpochRetry(async () => { attempts++; throw err; }, async () => {}), (e) => e === err);
+      assert.equal(attempts, 1);
     }
   });
 });

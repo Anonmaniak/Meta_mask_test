@@ -97,6 +97,7 @@ def _ensure_schema() -> None:
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor() as cur:
+                chat_db.lock_schema_init(cur)  # first requests at once must not race to CREATE TABLE
                 for stmt in _SCHEMA:
                     cur.execute(stmt.format(ts="TIMESTAMP WITH TIME ZONE") + ";")
             conn.commit()
@@ -112,6 +113,11 @@ def _ensure_schema() -> None:
                 cur.execute(stmt.format(ts="TEXT"))
             chat_db._sqlite_conn.commit()
     _ready_for = target
+
+
+def ensure_schema() -> None:
+    """Creates this module's tables. Called at startup (run_migrations), so requests never have to."""
+    _ensure_schema()
 
 
 def _run(sql: str, params: tuple = (), fetch: Optional[str] = None) -> Tuple[Any, int]:

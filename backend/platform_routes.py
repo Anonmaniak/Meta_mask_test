@@ -429,8 +429,11 @@ def _eth_or_wei_to_wei_str(
 # (valid, unexpired, unrevoked session; account not suspended; paid membership - admins bypass), it
 # re-checks that while open and closes when it stops being true, and closes when it goes silent (the
 # app pings every 20 s). Close codes: 4401 not signed in / session ended, 4402 membership not paid,
-# 4403 account suspended, 4408 silent too long, 4429 too many sockets for this member,
-# 4503 server full or too many sockets still signing in.
+# 4403 account suspended, 4408 silent too long, 4503 server full, too many sockets still signing in,
+# or too many sockets for this member (reason "too_many_connections").
+# The per-member limit uses 4503, not a code of its own: app builds from before Phase 2C retry every
+# second or so on any code they do not know (they stop on 4401/4402 and wait 20-60 s on 4503), so an
+# 11th tab of one of them would reconnect in a loop. Current builds treat both codes the same way.
 # ----------------------------------------------------------------------------
 
 _WS_AUTH_TIMEOUT_SECS = 10.0  # a socket must authenticate within this time
@@ -472,11 +475,14 @@ def _check_live_member(raw_token: str) -> Any:
     return user["user_id"], 0
 
 
-async def _close_ws_quietly(websocket: WebSocket, code: int) -> None:
+async def _close_ws_quietly(websocket: WebSocket, code: int, reason: str = "") -> None:
     try:
-        await websocket.close(code=code)
+        await websocket.close(code=code, reason=reason)
     except Exception:
         pass
+
+
+_WS_CLOSE_TOO_MANY_SOCKETS = 4503  # see the close-code note above
 
 
 async def _authenticate_live_socket(websocket: WebSocket, auth_frame_types: tuple) -> Any:
@@ -843,7 +849,7 @@ async def open_public_chat_websocket(websocket: WebSocket):
         await _close_ws_quietly(websocket, code)
         return
     if not _claim_user_socket("public", sess_uid):
-        await _close_ws_quietly(websocket, 4429)
+        await _close_ws_quietly(websocket, _WS_CLOSE_TOO_MANY_SOCKETS, "too_many_connections")
         return
     member_ident = f"user:{sess_uid}"
 
@@ -901,7 +907,7 @@ async def member_system_presence_websocket(websocket: WebSocket):
         await _close_ws_quietly(websocket, code)
         return
     if not _claim_user_socket("presence", sess_uid):
-        await _close_ws_quietly(websocket, 4429)
+        await _close_ws_quietly(websocket, _WS_CLOSE_TOO_MANY_SOCKETS, "too_many_connections")
         return
     registered = False
     try:

@@ -119,6 +119,7 @@ class PostgresSyncCursorTests(unittest.TestCase):
             json.dumps({r_dev: {"message_type": 1, "ciphertext_b64": _b64(48)}}), "[]",
             e2ee_db.coarse_timestamp_iso(), "message", None, mid,
             [r_dev], sender, recipient, s_dev, sender, 2,  # device check: both devices active
+            sender, recipient, [r_dev], s_dev,             # ... and none of theirs left out
         )
 
     @staticmethod

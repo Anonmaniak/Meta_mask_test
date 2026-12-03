@@ -69,6 +69,11 @@ def _ensure_schema() -> None:
     _sqlite_schema_ready_for = chat_db._sqlite_conn
 
 
+def ensure_schema() -> None:
+    """Creates this module's tables (SQLite; PostgreSQL gets them from migrations). Called at startup."""
+    _ensure_schema()
+
+
 def reset_for_tests() -> None:
     global _sqlite_schema_ready_for
     _sqlite_schema_ready_for = None

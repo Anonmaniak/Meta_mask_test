@@ -157,6 +157,7 @@ def ensure_platform_tables() -> None:
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor() as cur:
+                chat_db.lock_schema_init(cur)  # one table-creating transaction at a time (see chat_db)
                 for mig_file in (
                     "001_chat_platform_schema.sql",
                     "002_drop_legacy_subscription_columns.sql",

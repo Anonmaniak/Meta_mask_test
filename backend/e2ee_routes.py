@@ -1738,15 +1738,21 @@ def send_olm_dm_message(
     except e2ee_db.DuplicateMessageError as de:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(de))
     except e2ee_db.InvalidDmDevicesError as ide:
-        # One answer for unknown, revoked and other users' devices (it never says which). The app
-        # refreshes both members' device lists, encrypts again and resends with the same message_id.
+        # One answer for unknown, revoked and other users' devices (it never says which), and for active
+        # devices the message left out. The app refreshes both members' device lists, encrypts again
+        # and resends with the same message_id.
         raise HTTPException(
             status_code=422,
             detail={
                 "code": "invalid_device_ciphertexts",
-                "message": "Some entries are not for active devices of this chat's two members. "
-                           "Refresh the device lists and encrypt again.",
+                # Worded without "key", "device" or "epoch": app versions from before this check treat
+                # those words as an unrecoverable encryption error and hide their Retry button, and
+                # their Retry (fresh recipient lists) is exactly what fixes this.
+                "message": "The recipient list this message was encrypted for is out of date. "
+                           "Refresh it, encrypt again and resend.",
                 "invalid_device_ids": ide.device_ids,
+                # Active devices the message left out (e.g. registered after the lists were fetched).
+                "missing_device_ids": ide.missing_device_ids,
             },
         )
     except e2ee_db.SenderDeviceInactiveError as sde:  # revoked while this message was being sent

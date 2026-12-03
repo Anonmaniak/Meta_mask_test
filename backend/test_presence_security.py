@@ -330,6 +330,37 @@ class PresenceSecurityTests(_PresenceBase):
         self.assertTrue(self._wait_until(lambda: not self._online(m)))
 
     # ------------------------------------------------------------------ limits
+    # How app builds from before Phase 2C react to a close code on the members-room socket: they stop on
+    # 4401/4402, wait 20-60 s on 4503, and reconnect within about a second on anything else (their
+    # backoff restarts each time because the socket opens before it is refused). Measured with the old
+    # build in a browser: an 11th tab was refused 15 times in 20 s while the limit used 4429.
+    OLD_BUILD_STOPS = (4401, 4402)
+    OLD_BUILD_WAITS = (4503,)
+
+    def test_per_member_limit_does_not_make_old_app_builds_reconnect_in_a_loop(self):
+        alice = self._member()
+        with patch.object(platform_routes, "_WS_MAX_SOCKETS_PER_USER", 1):
+            for url, first in ((PUBLIC, lambda: {"type": "auth", "token": alice["token"]}),
+                               (PRESENCE, lambda: self._presence(alice))):
+                with self.client.websocket_connect(url) as keep:
+                    keep.send_json(first())
+                    self._recv(keep)
+                    with self.client.websocket_connect(url) as extra:
+                        with self.assertRaises(WebSocketDisconnect) as cm:
+                            extra.send_json(first())
+                            self._recv(extra)
+                        code, reason = cm.exception.code, cm.exception.reason
+                    self.assertIn(code, self.OLD_BUILD_STOPS + self.OLD_BUILD_WAITS, url)
+                    self.assertIn(code, self.OLD_BUILD_WAITS, "over the limit is temporary: wait, do not stop")
+                    self.assertEqual(reason, "too_many_connections")
+
+    def test_current_app_handles_the_limit_code_as_before(self):
+        """The current app retries slowly on 4503 exactly as on 4429 (one branch for both), so moving the
+        limit to 4503 changes nothing for it."""
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend", "src", "services",
+                                "platformApi.ts"), encoding="utf-8").read()
+        self.assertEqual(src.count("ev.code === 4503 || ev.code === 4429"), 2)
+
     def test_sockets_per_member_are_limited(self):
         alice, bob = self._member(), self._member()
         with patch.object(platform_routes, "_WS_MAX_SOCKETS_PER_USER", 2):
@@ -338,7 +369,7 @@ class PresenceSecurityTests(_PresenceBase):
                     ws.send_json(self._presence(alice))
                     self.assertEqual(self._recv(ws)["type"], "member_presence_ack")
                 with self.client.websocket_connect(PRESENCE) as a3:
-                    self.assertEqual(self._closed_with(a3, self._presence(alice)), 4429)
+                    self.assertEqual(self._closed_with(a3, self._presence(alice)), 4503)  # see the old-build test
                 with self.client.websocket_connect(PRESENCE) as b1:  # someone else is not affected
                     b1.send_json(self._presence(bob))
                     self.assertEqual(self._recv(b1)["type"], "member_presence_ack")
@@ -592,7 +623,7 @@ class PresenceRealServerTests(_PresenceBase):
             outcomes = [r[1] for r in results]
             channel = "presence" if path == PRESENCE else "public"
             self.assertEqual(outcomes.count(ok), platform_routes._WS_MAX_SOCKETS_PER_USER, outcomes)
-            self.assertEqual(outcomes.count(4429), n - platform_routes._WS_MAX_SOCKETS_PER_USER, outcomes)
+            self.assertEqual(outcomes.count(4503), n - platform_routes._WS_MAX_SOCKETS_PER_USER, outcomes)
             self.assertEqual(platform_routes._ws_sockets_per_user[(channel, alice["id"])],
                              platform_routes._WS_MAX_SOCKETS_PER_USER)
             self.assertEqual(_hub_entries(alice["id"]), platform_routes._WS_MAX_SOCKETS_PER_USER)

@@ -515,8 +515,8 @@ class _PayloadCases:
         a, b = self._user(), self._user()
         limit = e2ee_routes.MAX_DM_DEVICE_CIPHERTEXTS
         self.assertEqual(limit, 256)
-        # Entries must be active devices of the two members: a's sending device + 255 of b's.
-        devices = [a["dev"]] + [self._extra_device(b) for _ in range(limit - 1)]
+        # Entries must be all active devices of the two members: a's sending device + b's 255.
+        devices = [a["dev"], b["dev"]] + [self._extra_device(b) for _ in range(limit - 2)]
         # 256 entries of 12 KB: ~3.1 MB, inside the 4 MiB body limit.
         cts = {d: {"message_type": 1, "ciphertext_b64": _b64_chars(12_000)} for d in devices}
         mid = self._mid()
@@ -774,6 +774,13 @@ class PostgresSchemaMixin:
         finally:
             cls.pool.putconn(conn)
         e2ee_db.ensure_message_seq_cache_one()
+        # Modules that create their tables on first use: create them now, as on a live database that
+        # has already served requests (otherwise the first concurrent requests of a test race to
+        # CREATE TABLE on an empty schema, which production databases never see).
+        import chat_features_db, public_attachments_db, read_markers_db, support_db
+
+        for module in (chat_features_db, public_attachments_db, read_markers_db, support_db):
+            module._ensure_schema()
 
     @classmethod
     def tearDownClass(cls):

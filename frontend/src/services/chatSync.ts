@@ -91,3 +91,21 @@ export async function sendWithDeviceRefresh<T>(attempt: (freshDeviceLists: boole
     return attempt(true);
   }
 }
+
+/**
+ * Runs an encrypted group send (a message, or a reaction / edit / poll vote). If the server answers that
+ * the group's epoch moved on (someone was added or removed meanwhile), runs `resync` (process the new
+ * commits) and then `attempt` once more: `attempt` encrypts afresh with the current group state and must
+ * keep the same message id, so a send that was in fact stored is answered with the original, never a
+ * second copy. Only an epoch conflict is retried, and only once: any other error, or a second conflict,
+ * goes back to the caller unchanged.
+ */
+export async function sendWithEpochRetry<T>(attempt: () => Promise<T>, resync: () => Promise<void>): Promise<T> {
+  try {
+    return await attempt();
+  } catch (err) {
+    if (!isEpochConflictError(err)) throw err;
+    await resync();
+    return attempt();
+  }
+}

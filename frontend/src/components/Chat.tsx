@@ -140,10 +140,10 @@ import { ChatMessagesSkeleton, ListRowsSkeleton, SidebarListSkeleton } from './S
 import {
   mergeLocalEntries,
   retryMessageId,
-  isEpochConflictError,
   isMessageIdConflictError,
   isDeviceListChangedError,
   sendWithDeviceRefresh,
+  sendWithEpochRetry,
 } from '../services/chatSync';
 import { ChatTimeline, TextBubble, initialsFor, QuotedReply } from './chat/ChatTimeline';
 import { jumpToMessage } from './chat/jumpToMessage';
@@ -1762,16 +1762,12 @@ export const Chat: React.FC<ChatProps> = ({
         });
       });
     } else if (activeTab === 'groups' && selectedGroup) {
-      const enc = await encryptMlsGroupMessage(myUserId, selectedGroup.group_id, envelope);
-      await saveVaultDecryptedMessage(myUserId, msgId, envelope);
-      await submitServerMlsGroupMessage(selectedGroup.group_id, {
-        message_id: msgId,
-        sender_device_id: localDeviceId,
-        epoch: enc.epoch,
-        mls_ciphertext_b64: enc.mlsCiphertextB64,
-        event_kind: eventKind,
-        mention_user_ids: mentionIds,
-      });
+      // Same path as a normal group message: an epoch conflict (someone was added or removed meanwhile)
+      // syncs the commits and re-encrypts once, with the same id, instead of failing the reaction / edit
+      // / vote. Any other error still reaches the user as a notice.
+      await sendEncryptedGroupWithEpochRetry(
+        myUserId, localDeviceId, selectedGroup.group_id, msgId, envelope, [], mentionIds, eventKind
+      );
     } else {
       throw new Error('Open a chat first.');
     }
@@ -2288,9 +2284,12 @@ export const Chat: React.FC<ChatProps> = ({
     msgId: string,
     plainEnvelope: E2EEPlaintextEnvelope,
     attachmentIds: string[],
-    mentionIds: string[]
+    mentionIds: string[],
+    eventKind?: 'message' | 'control'
   ) => {
+    // Used for messages AND for reactions / edits / poll votes (eventKind 'control').
     const attemptSend = async () => {
+      // Encrypted afresh on every attempt, with the group state as it is now (after a resync).
       const mlsEncrypted = await encryptMlsGroupMessage(myUserId, groupId, plainEnvelope);
       await saveVaultDecryptedMessage(myUserId, msgId, plainEnvelope);
       await submitServerMlsGroupMessage(groupId, {
@@ -2300,25 +2299,20 @@ export const Chat: React.FC<ChatProps> = ({
         mls_ciphertext_b64: mlsEncrypted.mlsCiphertextB64,
         attachment_ids: attachmentIds,
         mention_user_ids: mentionIds,
+        ...(eventKind ? { event_kind: eventKind } : {}),
       });
     };
-    try {
-      await attemptSend();
-    } catch (err: any) {
-      // Only an epoch conflict is fixed by syncing commits. A message_id conflict (or anything else)
-      // goes straight back to the caller instead of being re-encrypted and sent again.
-      if (!isEpochConflictError(err)) throw err;
-      // Group epoch advanced concurrently (e.g. admin added/removed someone): sync commits and retry once.
-      // The retry keeps the same message id, so if the first attempt was in fact stored the server
-      // returns that original rather than saving a second copy.
+    // Group epoch advanced concurrently (e.g. admin added/removed someone): sync commits and retry once.
+    // Only an epoch conflict is retried. The retry keeps the same message id, so if the first attempt
+    // was in fact stored the server returns that original rather than saving a second copy.
+    await sendWithEpochRetry(attemptSend, async () => {
       const secBefore = await getMlsGroupSecurityInfo(myUserId, groupId);
       const localEpoch = secBefore?.epoch ?? 0;
       const commitFeed = await fetchServerMlsCommits(groupId, localEpoch);
       if (commitFeed.commits.length > 0) {
         await processIncomingMlsCommits(myUserId, groupId, commitFeed.commits);
       }
-      await attemptSend();
-    }
+    });
   };
 
   const handleSendMessage = async (e?: React.FormEvent) => {

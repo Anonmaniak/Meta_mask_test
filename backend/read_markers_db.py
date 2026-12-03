@@ -48,6 +48,7 @@ def _ensure_schema() -> None:
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor() as cur:
+                chat_db.lock_schema_init(cur)  # first requests at once must not race to CREATE TABLE
                 cur.execute(_SCHEMA)
             conn.commit()
         finally:
@@ -158,6 +159,11 @@ def _ensure_baseline(user_id: str) -> None:
             (user_id, BASELINE_KEY, bucket),
         )
         chat_db._sqlite_conn.commit()
+
+
+def ensure_schema() -> None:
+    """Creates this module's table. Called at startup (run_migrations), so requests never have to."""
+    _ensure_schema()
 
 
 def mark_read(user_id: str, scope_key: str, last_read_seq: int) -> None:

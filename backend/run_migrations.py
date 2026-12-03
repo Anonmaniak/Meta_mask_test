@@ -23,6 +23,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chat_db
 import e2ee_db
 import platform_db
+import chat_features_db
+import public_attachments_db
+import read_markers_db
+import support_db
+
+
+def _ensure_module_tables() -> None:
+    """Tables that these modules would otherwise create on the first request that needs them: create
+    them now, before the app serves anything, so no request runs CREATE TABLE (and a burst of first
+    requests on a fresh database cannot race to create the same table)."""
+    for module in (chat_features_db, read_markers_db, public_attachments_db, support_db):
+        module.ensure_schema()
 
 
 def run_all_migrations() -> None:
@@ -31,6 +43,7 @@ def run_all_migrations() -> None:
     platform_db.ensure_platform_tables()
 
     if not e2ee_db._is_pg():
+        _ensure_module_tables()
         print("[OK] Local SQLite schema initialized with all chat, E2EE, and platform tables.")
         return
 
@@ -40,6 +53,7 @@ def run_all_migrations() -> None:
     conn = chat_db._pg_pool.getconn()
     try:
         with conn.cursor() as cur:
+            chat_db.lock_schema_init(cur)  # app instances starting together apply migrations one at a time
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     version VARCHAR(64) PRIMARY KEY,
@@ -50,6 +64,7 @@ def run_all_migrations() -> None:
 
             for filepath in sql_files:
                 version = os.path.basename(filepath)
+                chat_db.lock_schema_init(cur)  # re-taken for each migration's own transaction
                 cur.execute(
                     "SELECT 1 FROM schema_migrations WHERE version = %s;",
                     (version,),
@@ -77,6 +92,7 @@ def run_all_migrations() -> None:
     # Message sync ordering needs the DM/group seq sequences at CACHE 1. Checked after every migration
     # so neither a migration nor a manual change can silently break it (restores it and logs an error).
     e2ee_db.ensure_message_seq_cache_one()
+    _ensure_module_tables()
 
     platform_db.seed_default_settings()
     print("[OK] All PostgreSQL migrations applied and default settings seeded.")
@@ -84,3 +100,4 @@ def run_all_migrations() -> None:
 
 if __name__ == "__main__":
     run_all_migrations()
+

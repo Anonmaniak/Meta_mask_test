@@ -196,6 +196,20 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+SCHEMA_INIT_LOCK_KEY = "zyphra:schema-init"
+
+
+def lock_schema_init(cur) -> None:
+    """PostgreSQL: take the schema-initialization lock for the current transaction.
+
+    Every function that creates or upgrades tables calls this first, in the same transaction as its
+    CREATE / ALTER statements. Two of them (two first requests at once, or two app instances starting
+    together) then run one after the other instead of racing to create the same table, which fails
+    with DuplicateTable or a unique violation on pg_type. The lock is transaction-scoped: it is released
+    by that transaction's COMMIT or ROLLBACK, so it can never be left behind on a pooled connection."""
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (SCHEMA_INIT_LOCK_KEY,))
+
+
 def _init_sqlite_engine():
     global _sqlite_conn
     with _sqlite_lock:
@@ -369,6 +383,7 @@ def _init_chat_db_inner(allow_fallback: bool = True):
             conn = _pg_pool.getconn()
             try:
                 with conn.cursor() as cur:
+                    lock_schema_init(cur)
                     cur.execute("""
                         CREATE TABLE IF NOT EXISTS chat_messages (
                             id VARCHAR(64) PRIMARY KEY,

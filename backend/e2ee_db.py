@@ -41,13 +41,16 @@ class MessageIdConflictError(DuplicateMessageError):
 
 
 class InvalidDmDevicesError(Exception):
-    """A DM names devices that are not ACTIVE devices of its two members (unknown, revoked or another
-    user's). Nothing was stored. `device_ids` lists the offending keys of device_ciphertexts, without
-    saying which of those reasons applies to each."""
+    """A DM was encrypted for an out-of-date set of devices. Nothing was stored.
+    `device_ids`: keys of device_ciphertexts that are not ACTIVE devices of its two members (unknown,
+    revoked or another user's), without saying which of those reasons applies to each.
+    `missing_device_ids`: active devices of the two members that the message leaves out although they
+    can be encrypted to (typically registered after the sender fetched the device lists)."""
 
-    def __init__(self, device_ids: List[str]):
-        super().__init__("device_ciphertexts names devices that are not active devices of this chat's members")
+    def __init__(self, device_ids: List[str], missing_device_ids: Optional[List[str]] = None):
+        super().__init__("device_ciphertexts does not match the active devices of this chat's members")
         self.device_ids = sorted(device_ids)
+        self.missing_device_ids = sorted(missing_device_ids or [])
 
 
 class SenderDeviceInactiveError(Exception):
@@ -126,6 +129,7 @@ def ensure_e2ee_tables() -> None:
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor() as cur:
+                chat_db.lock_schema_init(cur)  # one table-creating transaction at a time (see chat_db)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS chat_users (
                         user_id VARCHAR(64) PRIMARY KEY,
@@ -1982,6 +1986,13 @@ def reset_all_user_devices_lost_keys(user_id: str) -> int:
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor() as cur:
+                # Lock the devices in device_id order first, the same order a DM send locks them in
+                # (_PG_DM_INSERT_SQL), so a reset and a send to this user cannot deadlock.
+                cur.execute(
+                    "SELECT device_id FROM chat_devices WHERE user_id = %s AND status = 'active' "
+                    "ORDER BY device_id FOR UPDATE;",
+                    (user_id,),
+                )
                 cur.execute(
                     """
                     UPDATE chat_devices
@@ -2336,6 +2347,37 @@ def _active_devices_of(user_ids: List[str], device_ids: List[str]) -> Dict[str, 
     return {str(r[0]): str(r[1]) for r in rows}
 
 
+def _missing_dm_devices(user_ids: List[str], included: List[str]) -> List[str]:
+    """Active devices of `user_ids` not in `included` that can be encrypted to (fallback key or an
+    unused one-time key): the devices the completeness check of a DM insert requires."""
+    if _is_pg():
+        conn = chat_db._pg_pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT m.device_id FROM chat_devices m WHERE m.status = 'active' "
+                    "AND m.user_id = ANY(%s::text[]) AND NOT (m.device_id = ANY(%s::text[])) "
+                    "AND (m.fallback_public_key IS NOT NULL OR EXISTS (SELECT 1 FROM chat_one_time_prekeys k "
+                    "WHERE k.device_id = m.device_id AND k.consumed = FALSE));",
+                    (list(user_ids), list(included)),
+                )
+                rows = cur.fetchall()
+            conn.rollback()  # read only: leave no transaction open on the pooled connection
+        finally:
+            chat_db._pg_pool.putconn(conn)
+    else:
+        u_marks = ", ".join("?" for _ in user_ids)
+        d_marks = ", ".join("?" for _ in included) or "NULL"
+        with chat_db._sqlite_lock:
+            rows = chat_db._sqlite_conn.execute(
+                f"SELECT m.device_id FROM chat_devices m WHERE m.status = 'active' AND m.user_id IN ({u_marks}) "
+                f"AND m.device_id NOT IN ({d_marks}) AND (m.fallback_public_key IS NOT NULL OR EXISTS "
+                f"(SELECT 1 FROM chat_one_time_prekeys k WHERE k.device_id = m.device_id AND k.consumed = 0))",
+                (*user_ids, *included),
+            ).fetchall()
+    return sorted(str(r[0]) for r in rows)
+
+
 def _dm_not_stored(
     message_id: str,
     sender_user_id: str,
@@ -2348,17 +2390,24 @@ def _dm_not_stored(
     1. The id is already stored: the original (a retry; Phase 2A) or MessageIdConflictError. A retry of
        a stored message is answered even if one of its devices was revoked since.
     2. The sending device is no longer an active device of the sender: SenderDeviceInactiveError.
-    3. Keys of device_ciphertexts that are not active devices of the two members: InvalidDmDevicesError.
-    4. Otherwise (the id is a group message's): MessageIdConflictError, via _dm_replay_or_conflict."""
+    3. Keys of device_ciphertexts that are not active devices of the two members, or active devices it
+       leaves out: InvalidDmDevicesError (both lists).
+    4. The id belongs to a group message: MessageIdConflictError.
+    5. Otherwise the device set changed again between the insert and these checks (a device left out
+       was revoked meanwhile): InvalidDmDevicesError with empty lists, so the app simply resends."""
     if _select_stored_message("chat_dm_messages", _DM_STORED_COLUMNS, message_id):
         return _dm_replay_or_conflict(message_id, sender_user_id, conversation_id)
     if _active_devices_of([sender_user_id], [sender_device_id]).get(sender_device_id) != sender_user_id:
         raise SenderDeviceInactiveError("Sender device is not registered and active for the authenticated user")
-    active = _active_devices_of([sender_user_id, recipient_user_id], target_ids)
+    members = [sender_user_id, recipient_user_id]
+    active = _active_devices_of(members, target_ids)
     invalid = [d for d in target_ids if d not in active]
-    if invalid:
-        raise InvalidDmDevicesError(invalid)
-    return _dm_replay_or_conflict(message_id, sender_user_id, conversation_id)
+    missing = _missing_dm_devices(members, sorted(set(target_ids) | {sender_device_id}))
+    if invalid or missing:
+        raise InvalidDmDevicesError(invalid, missing)
+    if _select_stored_message("chat_group_messages", _GROUP_STORED_COLUMNS, message_id):
+        raise MessageIdConflictError(_MESSAGE_ID_TAKEN)
+    raise InvalidDmDevicesError([], [])
 
 
 def _group_replay_or_conflict(
@@ -2406,8 +2455,8 @@ def _group_replay_or_conflict(
 #   * The lock comes BEFORE the number. The INSERT reads its row FROM seq_order, and seq's default
 #     nextval() is computed for that row, so it cannot run until the CTE has taken the lock. A CTE that
 #     calls a volatile function is never inlined or dropped by PostgreSQL (EXPLAIN shows `CTE seq_order`
-#     under the Result that computes nextval). The only way the CTE is not read is the NOT EXISTS gate
-#     failing, and then no row is inserted and no number is taken.
+#     under the Result that computes nextval). The only way the CTE is not read is a WHERE gate failing
+#     (NOT EXISTS, or the DM device check), and then no row is inserted and no number is taken.
 #   * The lock lasts until COMMIT. It is transaction-scoped: with autocommit (how the insert functions
 #     run) the statement is its own transaction, so the lock is released by the same commit that makes
 #     the row visible; inside an explicit transaction it would be held until COMMIT or ROLLBACK.
@@ -2492,8 +2541,16 @@ _PG_DM_INSERT_SQL = """
            WHERE status = 'active'
              AND ((device_id = ANY(%s::text[]) AND user_id IN (%s, %s))
                   OR (device_id = %s AND user_id = %s))
+           ORDER BY device_id
            FOR SHARE
          ) AS active_devices) = %s
+      AND NOT EXISTS (
+           SELECT 1 FROM chat_devices m
+           WHERE m.status = 'active' AND m.user_id IN (%s, %s)
+             AND NOT (m.device_id = ANY(%s::text[]) OR m.device_id = %s)
+             AND (m.fallback_public_key IS NOT NULL
+                  OR EXISTS (SELECT 1 FROM chat_one_time_prekeys k
+                             WHERE k.device_id = m.device_id AND k.consumed = FALSE)))
     ON CONFLICT (message_id) DO NOTHING
     RETURNING seq;
 """
@@ -2503,6 +2560,17 @@ _PG_DM_INSERT_SQL = """
 # that transaction commits: a revocation (UPDATE ... status = 'revoked') either commits first, and
 # then this check sees it and stores nothing, or waits until the message is committed. So no message
 # can be stored for a device whose revocation was already committed.
+# ORDER BY device_id: the rows are locked in device_id order whatever plan PostgreSQL picks (the scan
+# order alone changes with the plan and after in-place row updates). Everything that locks SEVERAL
+# device rows uses this same order (see reset_all_user_devices_lost_keys), so two of them can never
+# wait for each other in a cycle (deadlock).
+# Completeness (the NOT EXISTS): the message must also not leave out any active device of the two
+# members that can be encrypted to (it has a fallback key or an unused one-time key). The app caches
+# device lists for 20 s, so a device registered in that window would otherwise silently miss the
+# message; refused instead, the app refreshes its lists once, re-encrypts and resends with the same id
+# (the same path as a revoked device). A device that cannot be encrypted to is not required, so it can
+# never block messages. A device registered after this statement started is not required either: the
+# message was sent before it existed.
 
 _PG_GROUP_INSERT_SQL = """
     WITH seq_order AS (SELECT pg_advisory_xact_lock(hashtext(%s)))
@@ -2560,6 +2628,7 @@ def insert_dm_ciphertext(
                         event_kind, expires_at, message_id,
                         target_ids, sender_user_id, recipient_user_id, sender_device_id, sender_user_id,
                         expected_devices,
+                        sender_user_id, recipient_user_id, target_ids, sender_device_id,
                     ),
                 )
                 row = cur.fetchone()
@@ -2591,6 +2660,13 @@ def insert_dm_ciphertext(
                        WHERE status = 'active'
                          AND ((device_id IN ({marks or "NULL"}) AND user_id IN (?, ?))
                               OR (device_id = ? AND user_id = ?))) = ?
+                  AND NOT EXISTS (
+                       SELECT 1 FROM chat_devices m
+                       WHERE m.status = 'active' AND m.user_id IN (?, ?)
+                         AND NOT (m.device_id IN ({marks or "NULL"}) OR m.device_id = ?)
+                         AND (m.fallback_public_key IS NOT NULL
+                              OR EXISTS (SELECT 1 FROM chat_one_time_prekeys k
+                                         WHERE k.device_id = m.device_id AND k.consumed = 0)))
                 """,
                 (
                     message_id, conv_id, sender_user_id, sender_device_id,
@@ -2599,6 +2675,7 @@ def insert_dm_ciphertext(
                     event_kind, expires_at, message_id,
                     *target_ids, sender_user_id, recipient_user_id, sender_device_id, sender_user_id,
                     expected_devices,
+                    sender_user_id, recipient_user_id, *target_ids, sender_device_id,
                 ),
             )
             if cur.rowcount == 0:

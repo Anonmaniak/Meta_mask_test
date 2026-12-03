@@ -17,6 +17,7 @@ PostgresDeviceOwnershipTests repeats every case on a real PostgreSQL and adds th
 tests, when ZYPHRA_TEST_POSTGRES_URL points at a LOCAL server (a throwaway schema is used).
 """
 
+import json
 import os
 import secrets
 import sys
@@ -177,6 +178,15 @@ class _OwnershipCases:
                             body["detail"]["invalid_device_ids"] == [bad]))
         self.assertEqual(len(set(answers)), 1, answers)
 
+    def test_refusal_text_keeps_the_retry_button_of_older_app_versions(self):
+        """App versions from before this check hide Retry when an error message mentions "key",
+        "device" or "epoch" (they treat it as an encryption failure). Their Retry fetches fresh
+        recipient lists, which is exactly what fixes this refusal, so the text must avoid those words."""
+        a, b = self._user(), self._user()
+        r, _, _ = self._send(a, b, [b["dev"], _dev()])
+        text = r.json()["detail"]["message"].lower()
+        self.assertFalse([w for w in ("key", "device", "epoch") if w in text], text)
+
     def test_malformed_ids_are_still_a_request_validation_error(self):
         a, b = self._user(), self._user()
         r = self._post("/api/e2ee/dm/messages", a, self._dm_body(a, b, cts=self._cts("not-a-device")))
@@ -325,9 +335,10 @@ class PostgresDeviceOwnershipTests(PostgresSchemaMixin, _OwnershipCases, _AppCas
             cur.execute(e2ee_db._PG_DM_INSERT_SQL, (
                 e2ee_db.seq_order_lock_key("dm", conv),
                 mid, conv, a["id"], a["dev"], _b64(32), _b64(32), b["id"], e2ee_routes.OLM_PROTOCOL_ID,
-                '{"%s": {"message_type": 1, "ciphertext_b64": "%s"}}' % (b["devs"][1], _b64()), "[]",
+                json.dumps({d: {"message_type": 1, "ciphertext_b64": _b64()} for d in b["devs"]}), "[]",
                 e2ee_db.coarse_timestamp_iso(), "message", None, mid,
-                [b["devs"][1]], a["id"], b["id"], a["dev"], a["id"], 2,
+                sorted(b["devs"]), a["id"], b["id"], a["dev"], a["id"], 3,
+                a["id"], b["id"], sorted(b["devs"]), a["dev"],
             ))
             self.assertIsNotNone(cur.fetchone(), "stored (not yet committed)")
         done = {}
@@ -341,6 +352,92 @@ class PostgresDeviceOwnershipTests(PostgresSchemaMixin, _OwnershipCases, _AppCas
         self.assertEqual(self._stored(mid), 1)
         r, mid2, events = self._send(a, b, b["devs"])
         self._assert_refused(r, mid2, events, [b["devs"][1]])
+
+    # ------------------------------------------------------------------ lock order (Phase 2E)
+    def _devices_in_reverse_physical_order(self, user, n=3):
+        """n devices registered in DESCENDING id order, so a scan visits them in the reverse of their
+        id order (as an index or sequential scan does after any mix of registrations and updates)."""
+        devs = sorted(f"dev_x{i}{secrets.token_hex(6)}" for i in range(n))
+        for d in reversed(devs):
+            e2ee_db.upsert_device_and_keys(user["id"], d, "p", _b64(32), _b64(32), None, None, _b64(64), "{}", {}, [])
+        c = self._raw_conn()
+        with c.cursor() as cur:
+            cur.execute("SELECT device_id FROM chat_devices WHERE device_id = ANY(%s) ORDER BY ctid;", (devs,))
+            self.assertEqual([r[0] for r in cur.fetchall()], devs[::-1], "physical order is reverse id order")
+        c.rollback()
+        return devs
+
+    def test_device_rows_are_locked_in_device_id_order_whatever_the_plan(self):
+        a, b = self._user(), self._user(devices=2)
+        sub = e2ee_db._PG_DM_INSERT_SQL.split("AND (SELECT COUNT(*) FROM (", 1)[1].split(") AS active_devices", 1)[0]
+        self.assertIn("ORDER BY device_id", sub)
+        c = self._raw_conn()
+        for setting in ("", "SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = off;",
+                        "SET LOCAL enable_seqscan = off;"):
+            with c.cursor() as cur:
+                if setting:
+                    cur.execute(setting)
+                cur.execute("EXPLAIN " + sub, (b["devs"], a["id"], b["id"], a["dev"], a["id"]))
+                plan = [r[0].strip() for r in cur.fetchall()]
+            c.rollback()
+            self.assertTrue(plan[0].startswith("LockRows"), plan)
+            self.assertTrue(plan[1].startswith("->  Sort"), f"rows are sorted before they are locked: {plan}")
+
+    def test_send_and_lost_keys_reset_cannot_deadlock(self):
+        """Before Phase 2E the send and the reset each locked device rows in their own scan order,
+        which depends on the plan and on where the rows sit physically. In opposite orders, with the
+        send part way through its rows, each waited for the other and PostgreSQL aborted one of them
+        (DeadlockDetected, an HTTP 500). Both now lock in device_id order. Here the rows sit in reverse
+        id order and a third session holds the middle row: if either side locked in scan order, the
+        two would deadlock."""
+        import psycopg2
+
+        a, b = self._user(), self._user()
+        devs = self._devices_in_reverse_physical_order(b)
+        holder = self._raw_conn()  # holds the middle device so both stop part way through their rows
+        with holder.cursor() as cur:
+            cur.execute("SELECT 1 FROM chat_devices WHERE device_id = %s FOR UPDATE;", (devs[1],))
+        conv = e2ee_db.make_dm_conversation_id(a["id"], b["id"])
+        mid = self._mid()
+        out = {}
+
+        def send():
+            s = self._raw_conn()
+            try:
+                with s.cursor() as cur:
+                    # a sequential scan visits rows in physical order: the order that used to deadlock
+                    cur.execute("SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = off;")
+                    cur.execute(e2ee_db._PG_DM_INSERT_SQL, (
+                        e2ee_db.seq_order_lock_key("dm", conv), mid, conv, a["id"], a["dev"], _b64(32), _b64(32),
+                        b["id"], e2ee_routes.OLM_PROTOCOL_ID, "{}", "[]", e2ee_db.coarse_timestamp_iso(), "message",
+                        None, mid, sorted(devs + [b["dev"]]), a["id"], b["id"], a["dev"], a["id"], len(devs) + 2,
+                        a["id"], b["id"], sorted(devs + [b["dev"]]), a["dev"]))
+                    out["send"] = "stored" if cur.fetchone() else "not stored"
+                s.commit()
+            except psycopg2.Error as e:
+                out["send"] = type(e).__name__
+                s.rollback()
+
+        def reset():
+            try:
+                e2ee_db.reset_all_user_devices_lost_keys(b["id"])
+                out["reset"] = "done"
+            except psycopg2.Error as e:
+                out["reset"] = type(e).__name__
+
+        ts = threading.Thread(target=send, daemon=True)
+        ts.start()
+        time.sleep(0.4)
+        tr = threading.Thread(target=reset, daemon=True)
+        tr.start()
+        time.sleep(0.4)
+        holder.commit()
+        ts.join(15)
+        tr.join(15)
+        self.assertEqual(out, {"send": "stored", "reset": "done"})
+        self.assertEqual(self._stored(mid), 1)
+        r, mid2, events = self._send(a, b, devs)
+        self._assert_refused(r, mid2, events, devs)  # and every device is revoked afterwards
 
 
 if __name__ == "__main__":

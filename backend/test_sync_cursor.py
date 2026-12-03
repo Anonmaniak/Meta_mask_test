@@ -79,11 +79,16 @@ def group_page_fetcher(group_id: str, viewer_id: str) -> Callable[[int, int], Li
 
 
 def device_of(user_id: str) -> str:
-    """The test device of `user_id`, registered (active) the first time it is needed: a DM is only
-    stored for active devices of its two members."""
+    """The device a test DM uses for `user_id`: its own active device when it has one (users made
+    through the API do), otherwise a test device registered the first time it is needed. A DM is only
+    stored for active devices of its two members, and must not leave out any of them."""
     dev = "dev_" + user_id[-12:]
-    if e2ee_db.get_device(dev) is None:
-        e2ee_db.upsert_device_and_keys(user_id, dev, "sync test", _b64(32), _b64(32), None, None, _b64(64), "{}", {}, [])
+    if e2ee_db.get_device(dev) is not None:
+        return dev
+    existing = e2ee_db.list_user_devices(user_id, include_revoked=False)
+    if existing:
+        return existing[0]["device_id"]
+    e2ee_db.upsert_device_and_keys(user_id, dev, "sync test", _b64(32), _b64(32), None, None, _b64(64), "{}", {}, [])
     return dev
 
 
@@ -364,11 +369,16 @@ class SeqOrderingSafeguardTests(unittest.TestCase):
             # is selected from: no row can be numbered without passing through the lock.
             select_part = sql.split(") SELECT ", 1)[1]
             # A DM is stored only for active devices of its two members (checked in the same statement;
-            # the device rows stay locked FOR SHARE until commit). The check is a WHERE condition, not a
+            # the device rows stay locked FOR SHARE until commit, taken in device_id order), and must not
+            # leave out an active device of theirs that can be encrypted to (the NOT EXISTS). The check is a WHERE condition, not a
             # source of rows: the rows still come only FROM seq_order.
             device_check = (r" AND \(SELECT COUNT\(\*\) FROM \( SELECT 1 FROM chat_devices WHERE status = 'active' "
                             r"AND \(\(device_id = ANY\(%s::text\[\]\) AND user_id IN \(%s, %s\)\) "
-                            r"OR \(device_id = %s AND user_id = %s\)\) FOR SHARE \) AS active_devices\) = %s"
+                            r"OR \(device_id = %s AND user_id = %s\)\) ORDER BY device_id FOR SHARE \) AS active_devices\) = %s"
+                            + r" AND NOT EXISTS \( SELECT 1 FROM chat_devices m WHERE m.status = 'active' AND m.user_id IN \(%s, %s\)"
+                            r" AND NOT \(m.device_id = ANY\(%s::text\[\]\) OR m.device_id = %s\)"
+                            r" AND \(m.fallback_public_key IS NOT NULL OR EXISTS \(SELECT 1 FROM chat_one_time_prekeys k"
+                            r" WHERE k.device_id = m.device_id AND k.consumed = FALSE\)\)\)"
                             if table == "chat_dm_messages" else "")
             self.assertTrue(re.match(r"(%s, )*%s FROM seq_order WHERE NOT EXISTS \(SELECT 1 FROM "
                                      + other + r" WHERE message_id = %s\)" + device_check
