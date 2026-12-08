@@ -7,12 +7,30 @@ services:
     # ONE process, ONE instance: live sockets, presence, rate limits and the session cache are held in
     # this process's memory (see DEPLOYMENT.md "Single-instance limits"). Do not add --workers.
     startCommand: uvicorn app:app --host 0.0.0.0 --port 10000 --no-access-log
-    # Paid plan for production (the free plan sleeps after 15 minutes and restarts often). Editing this
-    # line does NOT change the plan of a service that already exists: change it in the Render dashboard.
-    plan: starter
+    # Initial deployment: Render Free (0.1 CPU, 512 MB, one instance). Editing this line does NOT change
+    # the instance type of a service that already exists: change it in Render -> service -> Settings ->
+    # Instance Type. When you move to a paid instance, also remove or raise MAX_ONLINE_USERS below.
+    plan: free
     numInstances: 1
     healthCheckPath: /api/health
     envVars:
+      # Initial member capacity for Render Free, measured with loadtest_members.py (see DEPLOYMENT.md
+      # "Capacity"). It counts MEMBERS (each holds up to 3 live sockets). Remove it (or set it to the
+      # measured value) after upgrading, so the server sizes itself from the plan's CPU and memory again.
+      - key: MAX_ONLINE_USERS
+        value: "50"
+      # Free web services spin down after 15 minutes without inbound traffic. The self-ping (to
+      # RENDER_EXTERNAL_URL/api/ping every KEEP_ALIVE_INTERVAL_SECS) keeps this one awake around the clock,
+      # which uses about 720-744 of the workspace's 750 free instance hours a month. Set "false" to let it
+      # sleep (first visitor then waits about a minute). See DEPLOYMENT.md "Keep-alive".
+      - key: KEEP_ALIVE_ENABLED
+        value: "true"
+      # Database ping every NEON_KEEP_ALIVE_INTERVAL_SECS (240 s) so Neon never scales to zero: no ~0.5 s
+      # wake-up delay, but the compute runs 24/7 (about 186 CU-hours a month at 0.25 CU). The Neon FREE
+      # plan includes 100 CU-hours per project; past that Neon suspends the database until next month.
+      # On Neon Free set this to "false". See DEPLOYMENT.md "Keep-alive".
+      - key: NEON_KEEP_ALIVE_ENABLED
+        value: "true"
       - key: PORT
         value: "10000"
       - key: KEEP_ALIVE_INTERVAL_SECS

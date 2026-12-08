@@ -68,6 +68,38 @@ def is_connection_error(exc: BaseException) -> bool:
     return isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError, pool.PoolError))
 
 
+# Pool wait statistics (how long requests waited for a free database connection). Read by the admin
+# overview and the load-test tool; they never affect behaviour.
+_pool_stats_lock = threading.Lock()
+_pool_stats = {"acquired": 0, "waited": 0, "timeouts": 0, "total_wait_secs": 0.0, "max_wait_secs": 0.0}
+_POOL_WAIT_COUNT_SECS = 0.01  # a wait longer than this counts as "waited"
+
+
+def _record_pool_wait(waited_secs: float, got: bool) -> None:
+    with _pool_stats_lock:
+        if got:
+            _pool_stats["acquired"] += 1
+        else:
+            _pool_stats["timeouts"] += 1
+        if waited_secs > _POOL_WAIT_COUNT_SECS:
+            _pool_stats["waited"] += 1
+            _pool_stats["total_wait_secs"] += waited_secs
+        if waited_secs > _pool_stats["max_wait_secs"]:
+            _pool_stats["max_wait_secs"] = waited_secs
+
+
+def pool_stats() -> dict:
+    """Connections handed out, how many had to wait (> 10 ms), timeouts, and the longest wait."""
+    with _pool_stats_lock:
+        out = dict(_pool_stats)
+    out["total_wait_secs"] = round(out["total_wait_secs"], 3)
+    out["max_wait_secs"] = round(out["max_wait_secs"], 3)
+    p = _pg_pool
+    out["max_connections"] = getattr(p, "maxconn", None)
+    out["wait_limit_secs"] = _DB_POOL_WAIT_SECS
+    return out
+
+
 if _HAS_PSYCOPG2:
     from psycopg2 import extensions as _pg_ext
 
@@ -111,7 +143,10 @@ if _HAS_PSYCOPG2:
 
         # -- pool API --------------------------------------------------------
         def getconn(self, key=None):
-            if not self._slots.acquire(timeout=_DB_POOL_WAIT_SECS):
+            started = time.monotonic()
+            got = self._slots.acquire(timeout=_DB_POOL_WAIT_SECS)
+            _record_pool_wait(time.monotonic() - started, got)
+            if not got:
                 raise pool.PoolError("timed out waiting for a free database connection (server busy)")
             try:
                 return self._getconn_holding_slot(key)
@@ -140,6 +175,22 @@ if _HAS_PSYCOPG2:
             raise last_err or psycopg2.OperationalError(
                 "Could not obtain a healthy database connection"
             )
+
+        def _putconn(self, conn, key=None, close=False):
+            """psycopg2's own pool CLOSES every returned connection once `minconn` (3) are idle, so any
+            burst of more than 3 concurrent requests opened brand-new TLS connections again and again
+            (measured: a large share of the server's CPU on a 0.1-CPU plan, plus a network round trip
+            each time). Keep up to `maxconn` idle connections instead; dead ones are still discarded
+            and idle ones re-validated (_is_usable)."""
+            if not self.closed and not close and conn is not None and not conn.closed and len(self._pool) < self.maxconn:
+                if key is None:
+                    key = self._rused.get(id(conn))
+                if key is not None:
+                    self._pool.append(conn)
+                    self._used.pop(key, None)
+                    self._rused.pop(id(conn), None)
+                    return None
+            return super()._putconn(conn, key, close)
 
         def putconn(self, conn, key=None, close=False):
             if conn is not None and not close and not conn.closed:

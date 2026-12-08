@@ -37,6 +37,7 @@ from starlette.websockets import WebSocketDisconnect
 from web3 import Web3
 
 import auth_cache
+import capacity
 import chat_db
 import e2ee_db
 import e2ee_routes
@@ -231,9 +232,9 @@ class LiveSocketSignOutTests(_Base):
             self.client.post(f"/api/e2ee/devices/{b2['dev']}/revoke", headers=m["h"])
             self._next_of_type(ws, "__never__")
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and any(uid == m["id"] for uid, _ in e2ee_routes.realtime_hub._socket_sessions.values()):
+        while time.monotonic() < deadline and any(v[0] == m["id"] for v in e2ee_routes.realtime_hub._socket_sessions.values()):
             time.sleep(0.05)
-        self.assertFalse(any(uid == m["id"] for uid, _ in e2ee_routes.realtime_hub._socket_sessions.values()))
+        self.assertFalse(any(v[0] == m["id"] for v in e2ee_routes.realtime_hub._socket_sessions.values()))
 
 
 # ====================================================================================================
@@ -556,6 +557,254 @@ class MigrationRunnerTests(_FreshDatabase, unittest.TestCase):
         self.assertEqual({t: self._q(f"SELECT COUNT(*) FROM {t}")[0][0] for t in existing}, before)
 
 
+# ====================================================================================================
+# 5. Capacity: the limit counts MEMBERS (each with up to three sockets), not sockets
+# ====================================================================================================
+SOCKETS = {"e2ee": "/ws/e2ee", "public": "/ws/public-chat", "presence": "/ws/member-presence"}
+WELCOMES = {"e2ee": "authenticated", "public": "public_connected", "presence": "member_presence_ack"}
+
+
+class CapacityAdmissionTests(_Base):
+    def _open(self, member, ch):
+        """Opens one socket like the app; returns (context manager, websocket) or (None, close code)."""
+        cm = self.client.websocket_connect(SOCKETS[ch])
+        ws = cm.__enter__()
+        frame = {"type": "member_online" if ch == "presence" else "auth", "token": member["token"]}
+        ws.send_json(frame)
+        kind, data = self._recv(ws)
+        if kind == "frame" and data.get("type") == WELCOMES[ch]:
+            self.addCleanup(self._close, cm)
+            return cm, ws
+        self._close(cm)
+        return None, data
+
+    @staticmethod
+    def _close(cm):
+        """Leaves a test socket exactly once (a second __exit__ would wait for the server forever)."""
+        if getattr(cm, "_lt_closed", False):
+            return
+        cm._lt_closed = True
+        try:
+            cm.__exit__(None, None, None)
+        except Exception:
+            pass
+
+    def _member_tokens(self, n):
+        out = []
+        for _ in range(n):
+            u = self._user()
+            out.append({"id": u["id"], "token": u["h"]["Authorization"].split(" ", 1)[1], "h": u["h"]})
+        return out
+
+    def _alive(self, ws):
+        ws.send_json({"type": "ping"})
+        kind, data = self._recv(ws)
+        while kind == "frame" and data.get("type") != "pong":
+            kind, data = self._recv(ws)
+        return kind == "frame"
+
+    def test_cap_admits_that_many_members_with_three_sockets_each(self):
+        a, b, c = self._member_tokens(3)
+        with patch.object(capacity, "max_online_users", return_value=2):
+            opened = {(m["id"], ch): self._open(m, ch) for m in (a, b) for ch in SOCKETS}
+            self.assertTrue(all(ws for _, ws in opened.values()), "2 members x 3 sockets must all connect")
+            # the third member is refused on every channel, gracefully (4503)
+            for ch in SOCKETS:
+                cm, code = self._open(c, ch)
+                self.assertIsNone(cm)
+                self.assertEqual(code, 4503, ch)
+            # and the members already online are unaffected
+            for (_uid, ch), (_cm, ws) in opened.items():
+                self.assertTrue(self._alive(ws), ch)
+
+    def test_member_already_online_can_reconnect_or_open_a_second_tab_at_capacity(self):
+        """A reconnect while the server still holds the dropped connection must not be refused."""
+        a, b = self._member_tokens(2)
+        with patch.object(capacity, "max_online_users", return_value=2):
+            for m in (a, b):
+                for ch in SOCKETS:
+                    self.assertIsNotNone(self._open(m, ch)[0])
+            for ch in SOCKETS:  # a's old sockets are still open (stale), a connects again
+                cm, ws = self._open(a, ch)
+                self.assertIsNotNone(cm, f"{ch}: {ws}")
+
+    def test_raw_socket_ceiling_is_checked_before_sign_in(self):
+        a, b = self._member_tokens(2)
+        with patch.object(capacity, "max_online_users", return_value=1):
+            # one member may hold up to 2 x capacity sockets per channel (headroom for reconnects)
+            for _ in range(e2ee_routes.CAPACITY_SOCKET_HEADROOM):
+                self.assertIsNotNone(self._open(a, "presence")[0])
+            import platform_routes
+            with patch.object(platform_routes, "_check_live_member", wraps=platform_routes._check_live_member) as live:
+                cm = self.client.websocket_connect(SOCKETS["presence"])
+                ws = cm.__enter__()
+                self.addCleanup(self._close, cm)
+                ws.send_json({"type": "member_online", "token": b["token"]})
+                self.assertEqual(self._recv(ws), ("closed", 4503))
+                self.assertEqual(live.call_count, 0)  # refused before any session lookup
+
+    def test_a_member_leaving_frees_a_place(self):
+        a, b, c = self._member_tokens(3)
+        with patch.object(capacity, "max_online_users", return_value=2):
+            self._open(a, "public")
+            cm_b, ws_b = self._open(b, "public")
+            self.assertEqual(self._open(c, "public")[1], 4503)
+            self._close(cm_b)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and any(v[0] == b["id"] for v in e2ee_routes.realtime_hub._socket_sessions.values()):
+                time.sleep(0.05)
+            self.assertIsNotNone(self._open(c, "public")[0])
+
+    def test_free_plan_capacity_and_override(self):
+        free = capacity.compute_capacity(0.1, 512)
+        self.assertEqual(free["max_online_users"], capacity.compute_capacity(0.1, 512)["max_online_users"])
+        self.assertLessEqual(free["max_online_users"], 120, "0.1 CPU must not be sized for far more than measured")
+        self.assertGreaterEqual(free["max_online_users"], 50)
+        self.assertEqual(capacity.compute_capacity(0.1, 512, "50")["max_online_users"], 50)
+        self.assertGreater(capacity.compute_capacity(0.5, 512)["max_online_users"], free["max_online_users"])
+        self.assertGreater(capacity.compute_capacity(1.0, 2048)["max_online_users"], 500)
+
+
+# ====================================================================================================
+# 6. Database pool and the event loop under a slow database
+# ====================================================================================================
+@unittest.skipUnless(PG_URL, "set ZYPHRA_TEST_POSTGRES_URL to a local PostgreSQL to run these tests")
+class DatabasePoolTests(unittest.TestCase):
+    def test_busy_pool_waits_then_serves_and_times_out_cleanly(self):
+        pool = chat_db.ResilientConnectionPool(1, 1, PG_URL)
+        try:
+            before = chat_db.pool_stats()
+            held = pool.getconn()
+            got = {}
+
+            def second():
+                t0 = time.monotonic()
+                c = pool.getconn()  # waits for the only connection instead of failing at once
+                got["wait"] = time.monotonic() - t0
+                pool.putconn(c)
+
+            th = threading.Thread(target=second)
+            th.start()
+            time.sleep(0.5)
+            pool.putconn(held)
+            th.join(10)
+            self.assertGreaterEqual(got.get("wait", 0), 0.4)
+            after = chat_db.pool_stats()
+            self.assertGreaterEqual(after["waited"], before["waited"] + 1)
+            self.assertGreaterEqual(after["max_wait_secs"], 0.4)
+            # a pool that stays busy longer than the wait limit refuses with PoolError (shown to users as 503)
+            held = pool.getconn()
+            with patch.object(chat_db, "_DB_POOL_WAIT_SECS", 0.2):
+                import psycopg2.pool
+                with self.assertRaises(psycopg2.pool.PoolError):
+                    pool.getconn()
+            pool.putconn(held)
+            self.assertGreaterEqual(chat_db.pool_stats()["timeouts"], before["timeouts"] + 1)
+        finally:
+            pool.closeall()
+
+
+@unittest.skipUnless(PG_URL, "set ZYPHRA_TEST_POSTGRES_URL to a local PostgreSQL to run these tests")
+class PoolReuseTests(unittest.TestCase):
+    """psycopg2's pool closed every returned connection once 3 were idle, so busy moments opened new
+    TLS connections over and over (the main cost found by the Render-Free load test)."""
+
+    def test_returned_connections_are_kept_up_to_maxconn(self):
+        pool = chat_db.ResilientConnectionPool(1, 8, PG_URL)
+        try:
+            def pids(conns):
+                out = []
+                for c in conns:
+                    with c.cursor() as cur:
+                        cur.execute("SELECT pg_backend_pid()")
+                        out.append(cur.fetchone()[0])
+                    c.rollback()
+                return out
+
+            first = [pool.getconn() for _ in range(6)]
+            p1 = sorted(pids(first))
+            for c in first:
+                pool.putconn(c)
+            self.assertEqual(len(pool._pool), 6)  # all kept idle (psycopg2 alone would keep 1)
+            with patch("psycopg2.connect", side_effect=AssertionError("a new connection was opened")):
+                second = [pool.getconn() for _ in range(6)]
+            self.assertEqual(sorted(pids(second)), p1)
+            for c in second:
+                pool.putconn(c)
+            # a broken connection is still thrown away, never handed out again
+            bad = pool.getconn()
+            bad.close()
+            pool.putconn(bad)
+            self.assertNotIn(bad, pool._pool)
+        finally:
+            pool.closeall()
+
+
+class EventLoopTests(_Base):
+    """A slow database (Neon waking up, a busy pool) must not freeze the server's single event loop:
+    WebSocket sign-in runs its database lookup in a worker thread."""
+
+    @classmethod
+    def setUpClass(cls):
+        import uvicorn
+
+        super().setUpClass()
+        from app import app as _app
+        cls.server = uvicorn.Server(uvicorn.Config(_app, host="127.0.0.1", port=0, lifespan="off", log_level="critical"))
+        cls.thread = threading.Thread(target=cls.server.run, daemon=True)
+        cls.thread.start()
+        deadline = time.monotonic() + 10
+        while not cls.server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        cls.port = cls.server.servers[0].sockets[0].getsockname()[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.should_exit = True
+        cls.thread.join(10)
+        super().tearDownClass()
+
+    def test_slow_session_lookup_does_not_block_other_requests(self):
+        import json as _json
+        import urllib.request
+        from websockets.sync.client import connect
+
+        m = self._user()
+        token = m["h"]["Authorization"].split(" ", 1)[1]
+        real = e2ee_db.get_session_by_token
+
+        def slow(tok):
+            time.sleep(1.5)  # the database is slow
+            return real(tok)
+
+        with patch.object(e2ee_db, "get_session_by_token", side_effect=slow):
+            done = {}
+
+            def sign_in():
+                with connect(f"ws://127.0.0.1:{self.port}/ws/e2ee", open_timeout=10) as ws:
+                    ws.send(_json.dumps({"type": "auth", "token": token}))
+                    done["frame"] = _json.loads(ws.recv(timeout=10))["type"]
+
+            th = threading.Thread(target=sign_in)
+            th.start()
+            time.sleep(0.3)  # the socket is now waiting for its slow lookup
+            t0 = time.monotonic()
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/ping", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            self.assertLess(time.monotonic() - t0, 0.5, "the event loop was blocked by the database call")
+            th.join(15)
+        self.assertEqual(done.get("frame"), "authenticated")
+
+    def test_admin_overview_reports_server_and_pool(self):
+        import runtime_stats
+
+        s = runtime_stats.process_stats()
+        for key in ("pid", "uptime_secs", "cpu_secs", "rss_mb", "db_pool", "max_online_users"):
+            self.assertIn(key, s)
+        for key in ("acquired", "waited", "timeouts", "max_wait_secs"):
+            self.assertIn(key, s["db_pool"])
+
+
 # ----------------------------------------------------------------------------------------------------
 # PostgreSQL variants of the app-level tests
 # ----------------------------------------------------------------------------------------------------
@@ -571,6 +820,11 @@ class PostgresLegacyPaidGroupTests(PostgresSchemaMixin, LegacyPaidGroupTests):
 
 @unittest.skipUnless(PG_URL, "set ZYPHRA_TEST_POSTGRES_URL to a local PostgreSQL to run these tests")
 class PostgresPaymentNetworkTests(PostgresSchemaMixin, PaymentNetworkTests):
+    pass
+
+
+@unittest.skipUnless(PG_URL, "set ZYPHRA_TEST_POSTGRES_URL to a local PostgreSQL to run these tests")
+class PostgresCapacityAdmissionTests(PostgresSchemaMixin, CapacityAdmissionTests):
     pass
 
 

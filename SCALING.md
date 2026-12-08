@@ -2,38 +2,59 @@
 
 ## The short answer
 
-| Render plan | CPU / memory | Online users the server allows | Notes |
+| Render plan | CPU / memory | Online members the server allows | Notes |
 |---|---|---|---|
-| Free | 0.1 CPU, 512 MB | 200 (built for your first 100) | Sleeps after 15 minutes without traffic |
-| Starter ($7) | 0.5 CPU, 512 MB | about 600 | Memory is the limit |
-| **Standard ($25)** | 1 CPU, 2 GB | **2,000** | The plan for your 2,000-user target |
-| Pro and above | 2+ CPU, 4+ GB | still 2,000 | See "Beyond 2,000" below |
+| **Free** | 0.1 CPU, 512 MB | **50** (`MAX_ONLINE_USERS=50` in `render.yaml`); 60 if the variable is removed | Measured: 50 members pass inside Free-like limits (local test, below). Sleeps after 15 idle minutes unless the keep-alive is on |
+| Starter ($7) | 0.5 CPU, 512 MB | about 300 (automatic) | CPU is the limit. Extrapolated, not measured |
+| Standard ($25) | 1 CPU, 2 GB | about 600 (automatic) | Extrapolated, not measured |
+| Pro and above | 2+ CPU, 4+ GB | still about 600 | One Python process uses one core; see "Beyond one core" |
 
-"Online user" means a signed-in person with the app open. Each one holds three live connections.
+"Online member" means a signed-in person with the app open. Each one normally holds three live connections (`/ws/e2ee`, `/ws/public-chat`, `/ws/member-presence`); extra tabs and devices of a member already online do not count again. 50 members is therefore about 150 connections.
 
-**When you upgrade the plan you do not change any code.** After Render restarts the service, the server reads its new CPU and memory limits, raises the user limit by itself, and gives the database a bigger connection pool (10 up to 20 once the limit reaches 1,000).
+The automatic figures come from **600 members per full CPU core**, measured with realistic use (connections, a 30-second safety poll, encrypted DMs and members'-room posts): 50 members used on average 44.5 % of a 0.1 CPU share. An earlier version of this file said Free 200, Starter 600 and Standard 2,000; those figures counted connecting and broadcasting only, not the polling and message traffic each member also generates, and are withdrawn.
+
+**When you upgrade the plan:** remove `MAX_ONLINE_USERS` in **Render → service → Environment** (editing `render.yaml` does not change an existing service), let the server size itself, then run the staging load test (`backend/DEPLOYMENT.md` section 15) on the new plan before relying on a higher number. If the test passes comfortably, you may set `MAX_ONLINE_USERS` higher.
 
 ## After every plan change: one check (30 seconds)
 
 Open `https://<your-backend>/api/health` and read the `realtime` block:
 
 ```
-"max_online_users": 2000,
+"max_online_users": 600,
 "capacity_source": "detected from container limits (limited by CPU)",
 "detected_cpu_cores": 1.0,
 "detected_memory_mb": 2048
 ```
 
-If `capacity_source` says **"limits not detected"**, Render did not expose its limits to the server. Nothing is broken. The server uses a safe limit of 300 until you tell it the plan size: in Render, Environment, add
-`MAX_ONLINE_USERS` with the number from the table above (200, 600 or 2000), and restart.
+On Free with the variable set it shows `"max_online_users": 50` and `"capacity_source": "MAX_ONLINE_USERS environment variable"`. If `capacity_source` says **"limits not detected"**, Render did not expose its limits; the server uses a safe limit of 300 until you set `MAX_ONLINE_USERS`.
+
+## Measured inside Render-Free limits (Dec 2026, local machine)
+
+`backend/loadtest_members.py --local --free-limits` runs the backend in production mode on PostgreSQL 16 inside Linux cgroups limited to 0.1 CPU and 512 MB, with N members each holding all three sockets. Local numbers: no network distance to Neon, and not Render's own metrics.
+
+| | 50 members (150 sockets), 30 min | 100 members (300 sockets), 15 min |
+|---|---|---|
+| Sign-in / sockets | 51/51 / 150/150 at once in 3.8 s | 101/101 / 300/300 at once in 9.7 s |
+| Unexpected disconnects / 5xx / restart / OOM | 0 / 0 / no / no | 0 / 0 / no / no |
+| API p95 (normal use) | 257 ms (p99 491 ms) | **4.2 s** (p99 7.6 s, max 21 s) |
+| DM delivery p95 / lost / duplicates | 166 ms / 0 / 0 | **4.2 s** / 0 / 0 |
+| Members' room delivery p95 | 152 ms | **2.8 s** |
+| CPU (average of the 0.1 CPU share) | 44.5 % | **85.3 %** (throttled at peaks) |
+| Memory (process RSS max) | 158 MB | 186 MB |
+| Pool waits / time-outs | 852 of 72,969 (max 2.3 s) / 0 | 1,940 of 61,574 (max 2.1 s) / 0 |
+| Result | **passes** | **fails** (too slow, CPU too high); nothing lost |
+
+**Worst case: fallback polling.** If every member's live socket were down at once, each app polls every 4.5 s. With 50 members on 0.1 CPU that gave API p95 6.7 s and 97 % CPU: slow but nothing lost, and it recovers when the sockets return.
+
+**Fix made during this test:** psycopg2's pool closed every returned database connection once three were idle, so under load the server spent most of its 0.1 CPU opening new TLS connections. It now keeps up to `DB_POOL_MAX` idle connections. API p95 at 50 members fell from 12 s to 0.26 s.
 
 ## What happens when the server is full
 
 New people still sign in and can read and send messages. Live updates pause for them: the app retries every 20 to 60 seconds, and Open Chat refreshes itself every 10 seconds meanwhile. Nobody is dropped, and the server is protected from running out of memory.
 
-## What I measured (your code, real PostgreSQL, one CPU core)
+## Earlier measurement: connecting and broadcasting only (one full CPU core, Nov 2026)
 
-Each simulated user held all three live connections. "Expected" figures are extrapolated from the measured 300 and 600 runs, not measured.
+Each simulated user held all three live connections but made no API calls and sent no DMs, so this shows the cost of connecting and broadcasting only, not a whole member. "Expected" figures are extrapolated from the measured 300 and 600 runs, not measured.
 
 | Online users | Time to connect everyone, before | after | Server CPU used, before | after |
 |---|---|---|---|---|
@@ -48,20 +69,20 @@ Before the fix, the cost of connecting grew with the square of the crowd, so the
 
 ## Two things that decide real-world speed
 
-1. **Where your database is.** Your Neon database is in `ap-southeast-1` (Singapore), and `render.yaml` now puts the Render service in `singapore` too. Check in the Render dashboard that the live service really runs in Singapore (a region set when a service was created is not changed by editing `render.yaml`). If it ran in another region, every database call would cross an ocean (well over 100 ms each, not measured here); saving one message takes about 6 database calls, so message saving would crawl. Keep the Render service and Neon in the **same region**. This matters more for 2,000 users than the plan itself.
+1. **Where your database is.** Your Neon database is in `ap-southeast-1` (Singapore), and `render.yaml` now puts the Render service in `singapore` too. Check in the Render dashboard that the live service really runs in Singapore (a region set when a service was created is not changed by editing `render.yaml`). If it ran in another region, every database call would cross an ocean (well over 100 ms each, not measured here); saving one message takes about 6 database calls, so message saving would crawl. Keep the Render service and Neon in the **same region**. This matters as much as the plan itself.
 2. **Message-saving speed** is about: (database connections) divided by (6 calls x round-trip time). Same-region (about 5 ms): hundreds of messages per second. 150 ms away: only about 10 to 20 per second in total.
 
-## Beyond 2,000 users
+## Beyond one core
 
-Paying for a bigger plan will not raise the limit past about 2,000 to 3,000. The live part of the app runs in one Python process, which uses one CPU core however large the plan is, and it keeps its connections in that process's memory, so you cannot simply run two copies. Going to 10,000 online users needs a code change (several servers sharing a message bus such as Redis). That is a separate project, and I'd suggest starting it only once you pass about 1,500 online users.
+Paying for a bigger plan will not raise the limit much past what one core serves (about 600 members by the measurement above, to be confirmed on the plan itself). The live part of the app runs in one Python process, which uses one CPU core however large the plan is, and it keeps its connections in that process's memory, so you cannot simply run two copies. Going to 10,000 online users needs a code change (several servers sharing a message bus such as Redis). That is a separate project, and I'd suggest starting it only once you pass about 1,500 online users.
 
 ## Settings you can change without touching code (Render, Environment)
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `MAX_ONLINE_USERS` | automatic | Fixed user limit. `0` turns the limit off (not recommended) |
+| `MAX_ONLINE_USERS` | `50` on Free (`render.yaml`), else automatic | Fixed limit on distinct online members. Remove or raise it after upgrading. `0` turns the limit off (not recommended) |
 | `DB_POOL_MAX` | 10, or 20 on big plans | Database connections kept ready (Neon allows about 100) |
-| `CAP_USERS_PER_CPU` | 2000 | Users one full CPU core serves; lower it if the server feels slow |
+| `CAP_USERS_PER_CPU` | 600 | Members one full CPU core serves (measured); lower it if the server feels slow |
 
 ## Measured: 100 members polling vs smart polling (Nov 2026)
 

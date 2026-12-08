@@ -46,6 +46,7 @@ import support_db
 import public_attachments_db
 import chat_features_db
 import eth_rpc
+import runtime_stats
 from urllib.parse import quote as _url_quote
 from e2ee_routes import (
     SESSION_COOKIE_NAME,
@@ -798,13 +799,16 @@ async def open_public_chat_websocket(websocket: WebSocket):
     if not sess_uid:
         await _close_ws_quietly(websocket, code)
         return
+    if not realtime_hub.admits_member("public", sess_uid):
+        await _close_ws_quietly(websocket, 4503)  # full: a new member over the capacity
+        return
     if not _claim_user_socket("public", sess_uid):
         await _close_ws_quietly(websocket, _WS_CLOSE_TOO_MANY_SOCKETS, "too_many_connections")
         return
     member_ident = f"user:{sess_uid}"
 
     realtime_hub.register_public(websocket, member_ident=member_ident)
-    realtime_hub.track_session(websocket, sess_uid, token)  # a sign-out closes this socket at once
+    realtime_hub.track_session(websocket, sess_uid, token, "public")  # sign-out closes it; admission counts it
     try:
         is_member = realtime_hub.is_public_member_socket(websocket)
         await websocket.send_json({
@@ -858,13 +862,16 @@ async def member_system_presence_websocket(websocket: WebSocket):
     if not sess_uid:
         await _close_ws_quietly(websocket, code)
         return
+    if not realtime_hub.admits_member("presence", sess_uid):
+        await _close_ws_quietly(websocket, 4503)  # full: a new member over the capacity
+        return
     if not _claim_user_socket("presence", sess_uid):
         await _close_ws_quietly(websocket, _WS_CLOSE_TOO_MANY_SOCKETS, "too_many_connections")
         return
     registered = False
     try:
         realtime_hub.register_member_presence(websocket, f"user:{sess_uid}")
-        realtime_hub.track_session(websocket, sess_uid, token)  # a sign-out closes this socket at once
+        realtime_hub.track_session(websocket, sess_uid, token, "presence")  # sign-out closes it; admission counts it
         registered = True
         await websocket.send_json({
             "type": "member_presence_ack",
@@ -1871,6 +1878,8 @@ def admin_overview_endpoint(admin_ctx: Dict[str, Any] = Depends(require_moderato
         # The admin view counts admin wallets that are using the chat too (members never see them).
         "online": realtime_hub.get_online_stats(include_admins=True),
         "networks": eth_rpc.get_cached_rpc_health_status(),
+        # This server process: memory, CPU time, database pool waits, live connections (runtime_stats.py)
+        "server": {**runtime_stats.process_stats(), "connections": realtime_hub.connection_counts()},
     }
 
 

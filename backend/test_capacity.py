@@ -40,21 +40,22 @@ class TestPlanCapacity(unittest.TestCase):
     def cap(self, cpu, mem):
         return capacity.compute_capacity(cpu, mem)["max_online_users"]
 
-    def test_free_plan_covers_100_users(self):
-        self.assertGreaterEqual(self.cap(0.1, 512), 100)
-        self.assertEqual(self.cap(0.1, 512), 200)  # limited by CPU
+    def test_free_plan_is_sized_from_the_measured_load(self):
+        # 0.1 CPU: measured with loadtest_members.py (50 members ~ half the CPU share); not 200 any more
+        self.assertEqual(self.cap(0.1, 512), 60)  # limited by CPU
+        self.assertGreaterEqual(self.cap(0.1, 512), 50)
 
-    def test_starter_is_limited_by_memory(self):
+    def test_starter_is_limited_by_cpu(self):
         r = capacity.compute_capacity(0.5, 512)
-        self.assertIn("memory", r["source"])
-        self.assertTrue(500 < r["max_online_users"] < 1000)
+        self.assertIn("CPU", r["source"])
+        self.assertEqual(r["max_online_users"], 300)
 
-    def test_standard_plan_reaches_2000(self):
-        self.assertEqual(self.cap(1.0, 2048), 2000)
+    def test_standard_plan_reaches_600(self):
+        self.assertEqual(self.cap(1.0, 2048), 600)
 
     def test_more_cores_do_not_raise_the_cap_for_a_single_process(self):
         self.assertEqual(self.cap(2.0, 4096), self.cap(1.0, 2048))
-        self.assertEqual(self.cap(4.0, 8192), 2000)
+        self.assertEqual(self.cap(4.0, 8192), 600)
 
     def test_upgrading_never_lowers_the_cap(self):
         plans = [(0.1, 512), (0.5, 512), (1.0, 2048), (2.0, 4096)]
@@ -68,7 +69,7 @@ class TestPlanCapacity(unittest.TestCase):
         und = capacity.compute_capacity(None, None)
         self.assertEqual(und["max_online_users"], capacity.UNDETECTED_DEFAULT)
         self.assertIn("MAX_ONLINE_USERS", und["source"])
-        self.assertEqual(capacity.compute_capacity(0.1, 512, "not-a-number")["max_online_users"], 200)
+        self.assertEqual(capacity.compute_capacity(0.1, 512, "not-a-number")["max_online_users"], 60)
 
     def test_reads_container_limits_cgroup_v2_and_v1(self):
         files = {"/sys/fs/cgroup/cpu.max": "10000 100000", "/sys/fs/cgroup/memory.max": "536870912"}

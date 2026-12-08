@@ -147,6 +147,11 @@ _PRESENCE_SECS_PER_SOCKET = float(os.getenv("PRESENCE_SECS_PER_SOCKET", "0.001")
 _ADMIN_IDS_TTL_SECS = float(os.getenv("ADMIN_IDS_TTL_SECS", "30"))
 
 
+# Sockets per channel may reach this many times the member capacity: room for a reconnect while the
+# server still holds the dropped connection, and for a second tab. Bounds memory; see capacity.py.
+CAPACITY_SOCKET_HEADROOM = 2
+
+
 class E2EERealtimeHub:
     def __init__(self) -> None:
         self._admin_ids_cache: Optional[Set[str]] = None
@@ -162,12 +167,24 @@ class E2EERealtimeHub:
         # Maps /ws/member-presence sockets (system-wide connected MetaMask members) -> canonical member identity
         self._member_presence_sockets: Dict[WebSocket, str] = {}
         # Every authenticated live socket (all three channels) -> (user_id, the session token it signed in
-        # with). Lets a sign-out / device sign-out close that login's open sockets at once.
-        self._socket_sessions: Dict[WebSocket, Tuple[str, str]] = {}
+        # with, channel). Lets a sign-out / device sign-out close that login's open sockets at once, and
+        # tells admission control which members are on each channel.
+        self._socket_sessions: Dict[WebSocket, Tuple[str, str, str]] = {}
 
-    def track_session(self, ws: WebSocket, user_id: str, token: Optional[str]) -> None:
+    def track_session(self, ws: WebSocket, user_id: str, token: Optional[str], channel: str = "") -> None:
         if user_id and token:
-            self._socket_sessions[ws] = (user_id, token)
+            self._socket_sessions[ws] = (user_id, token, channel)
+
+    def admits_member(self, kind: str, user_id: str) -> bool:
+        """Admission after sign-in (kind: 'e2ee' | 'public' | 'presence'). The capacity is a number of
+        MEMBERS: a member who already has a socket on this channel (a reconnect whose old connection the
+        server has not noticed dropping yet, or a second tab) is admitted; a new member only while fewer
+        than the capacity are on the channel. at_capacity() caps the raw socket count."""
+        cap = capacity.max_online_users()
+        if cap <= 0:
+            return True
+        members = {uid for uid, _tok, ch in self._socket_sessions.values() if ch == kind}
+        return user_id in members or len(members) < cap
 
     def untrack_session(self, ws: WebSocket) -> None:
         self._socket_sessions.pop(ws, None)
@@ -177,7 +194,7 @@ class E2EERealtimeHub:
         device signed out, expired). Returns how many were closed. Session checks run in a worker
         thread (database)."""
         closed = 0
-        for ws, (uid, token) in list(self._socket_sessions.items()):
+        for ws, (uid, token, _ch) in list(self._socket_sessions.items()):
             if uid != user_id:
                 continue
             try:
@@ -249,13 +266,15 @@ class E2EERealtimeHub:
         }
 
     def at_capacity(self, kind: str) -> bool:
-        """kind: 'public' | 'presence' | 'e2ee'. Capacity comes from the server's CPU/memory (capacity.py)."""
+        """Checked before sign-in (kind: 'public' | 'presence' | 'e2ee'): the channel's sockets have
+        reached CAPACITY_SOCKET_HEADROOM x the member capacity (capacity.py), so no socket is taken at
+        all. Below that, admits_member() decides by members after sign-in."""
         cap = capacity.max_online_users()
         if cap <= 0:
             return False
         counts = self.connection_counts()
         key = {"public": "public_chat", "presence": "member_presence", "e2ee": "encrypted_channel"}[kind]
-        return counts[key] >= cap
+        return counts[key] >= cap * CAPACITY_SOCKET_HEADROOM
 
     def register_public(self, ws: WebSocket, member_ident: Optional[str] = None) -> None:
         capture_main_loop()
@@ -2816,8 +2835,12 @@ async def e2ee_realtime_websocket(websocket: WebSocket):
             user_id = sess["user_id"]
             session_token = frame_tok
 
+        if not realtime_hub.admits_member("e2ee", user_id):
+            await websocket.close(code=4503)  # full: this member is not online yet and the cap is reached
+            user_id = None  # nothing registered: nothing to clean up
+            return
         realtime_hub.register(user_id, websocket)
-        realtime_hub.track_session(websocket, user_id, session_token)
+        realtime_hub.track_session(websocket, user_id, session_token, "e2ee")
         watch = asyncio.ensure_future(_watch_e2ee_session(websocket, user_id, session_token))
         await websocket.send_json({"type": "authenticated", "user_id": user_id})
         await realtime_hub.broadcast_public_presence()

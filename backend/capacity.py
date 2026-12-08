@@ -21,7 +21,12 @@ from typing import Any, Dict, Optional
 # --- measured / chosen constants -------------------------------------------------------------
 PER_USER_MEM_KB = int(os.getenv("CAP_PER_USER_MEM_KB", "600"))      # 3 live connections per user, measured
 BASE_MEM_MB = int(os.getenv("CAP_BASE_MEM_MB", "150"))               # app + libraries + headroom
-USERS_PER_CPU = int(os.getenv("CAP_USERS_PER_CPU", "2000"))          # online users one full core can serve
+# Online members one full core can serve. Measured with loadtest_members.py inside Render-Free limits
+# (0.1 CPU, 512 MB): 50 members with all three live sockets, normal polling, DMs and members'-room posts
+# used about half of the 0.1 CPU on average, with bursts to the full share. 600 per core keeps the average
+# near 50-60% of the CPU share, so bursts stay fast (0.1 CPU -> 60 members). Larger plans are extrapolated
+# from this; confirm with the load test after an upgrade.
+USERS_PER_CPU = int(os.getenv("CAP_USERS_PER_CPU", "600"))
 UNDETECTED_DEFAULT = int(os.getenv("CAP_UNDETECTED_DEFAULT", "300")) # when limits cannot be read
 MIN_CAP = 50
 MAX_CPU_USED = 1.0  # one Python process uses at most one core, however many the plan has

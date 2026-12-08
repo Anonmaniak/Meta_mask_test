@@ -253,7 +253,9 @@ async def lifespan(app: FastAPI):
             )
             t_render.start()
             ka_threads.append(t_render)
-            print(f"[KEEP-ALIVE] Render self-ping active -> {ping_target} every {KEEP_ALIVE_INTERVAL}s")
+            print(f"[KEEP-ALIVE] Render self-ping active -> {ping_target} every {KEEP_ALIVE_INTERVAL}s "
+                  "(keeps a Render Free instance awake 24/7: about 720-744 of the workspace's 750 free "
+                  "instance hours a month; KEEP_ALIVE_ENABLED=false lets it sleep)")
 
         if (
             chat_db._pg_pool is not None
@@ -268,7 +270,9 @@ async def lifespan(app: FastAPI):
             )
             t_neon.start()
             ka_threads.append(t_neon)
-            print(f"[KEEP-ALIVE] Neon PostgreSQL ping active every {NEON_KEEP_ALIVE_INTERVAL}s")
+            print(f"[KEEP-ALIVE] Neon PostgreSQL ping active every {NEON_KEEP_ALIVE_INTERVAL}s "
+                  "(the database never scales to zero: about 186 CU-hours a month at 0.25 CU; the Neon Free "
+                  "plan includes 100 per project. On Neon Free set NEON_KEEP_ALIVE_ENABLED=false)")
 
         rpc_status = eth_rpc.get_cached_rpc_health_status(block_if_empty=True)  # one probe, seeds the cache
         print(
