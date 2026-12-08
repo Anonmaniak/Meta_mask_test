@@ -214,16 +214,18 @@ class GroupDmSpeedTests(unittest.TestCase):
         a = self._user()
         gid = self._group(a)["group_id"]
         self.assertEqual(self._group_msg(a, gid).status_code, 200)  # policy cached
+        self.assertEqual(platform_db.get_group_access_policy(gid)["visibility"], "invite_only")
         platform_db.upsert_group_access_policy(
             group_id=gid,
-            description="",
-            visibility="invite_only",
-            min_eth_balance_wei="999999999999999999999",
-            require_invitation=True,
+            description="now public",
+            visibility="public",
+            require_invitation=False,
             actor_user_id=a["id"],
         )
-        res = self._group_msg(a, gid)
-        self.assertEqual(res.status_code, 403, res.text)
+        pol = platform_db.get_group_access_policy(gid)  # the cached copy was replaced at once
+        self.assertEqual((pol["visibility"], pol["description"]), ("public", "now public"))
+        # Groups have no balance or price rule: a member keeps sending after any policy change
+        self.assertEqual(self._group_msg(a, gid).status_code, 200)
 
     def test_group_send_after_device_revoke_is_refused_immediately(self):
         a = self._user()

@@ -41,39 +41,40 @@ class TestPaymentSettingsChange(_Base):
         return r, m
 
     def test_saving_unchanged_settings_does_not_pause_payments(self):
-        self._enable_paywall(usd=10, rate=2500.0)
+        self._enable_paywall("0.004")
         platform_db.clear_payment_change_state()
-        self._enable_paywall(usd=10, rate=2500.0)  # same values again
+        self._enable_paywall("0.004")  # same values again
         self.assertFalse(self.client.get("/api/platform/pricing").json()["payments_updating"])
 
     def test_price_change_pauses_new_payments_and_pricing_says_so(self):
-        self._enable_paywall(usd=10, rate=2500.0)
+        self._enable_paywall("0.004")
         platform_db.clear_payment_change_state()
-        self._enable_paywall(usd=20, rate=2500.0)
+        self._enable_paywall("0.008")
         body = self.client.get("/api/platform/pricing").json()
         self.assertTrue(body["payments_updating"])
         self.assertTrue(body["payments_updating_until"])
         platform_db.clear_payment_change_state()
         self.assertFalse(self.client.get("/api/platform/pricing").json()["payments_updating"])
 
-    def test_live_rate_on_fixed_rate_edit_does_not_pause(self):
-        platform_db.update_platform_settings({"use_live_eth_price": True}, actor_user_id="t")
+    def test_same_price_written_differently_does_not_pause(self):
+        self._enable_paywall("0.005")
         platform_db.clear_payment_change_state()
-        platform_db.update_platform_settings({"eth_usd_price": 3100.0}, actor_user_id="t")
+        self._enable_paywall("0.0050")  # the same amount: not a price change
         self.assertFalse(platform_db.payments_updating_status()["updating"])
+        self.assertEqual(platform_db.get_platform_settings()[platform_db.MEMBERSHIP_PRICE_KEY], "0.005")
 
     def test_old_price_still_accepted_right_after_a_price_rise(self):
-        self._enable_paywall(usd=10, rate=2000.0)  # 0.005 ETH
+        self._enable_paywall("0.005")  # 0.005 ETH
         platform_db.clear_payment_change_state()
-        self._enable_paywall(usd=20, rate=2000.0)  # now 0.01 ETH
+        self._enable_paywall("0.01")  # now 0.01 ETH
         acc, h = self._member()
         r, _ = self._pay(h, self._tx_result(acc.address, "0.005"), "c1")
         self.assertTrue(r.json()["success"], r.text)
 
     def test_old_price_not_accepted_after_the_grace_period(self):
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         platform_db.clear_payment_change_state()
-        self._enable_paywall(usd=20, rate=2000.0)
+        self._enable_paywall("0.01")
         acc, h = self._member()
         with patch.dict(os.environ, {"PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES": "0"}):
             r, _ = self._pay(h, self._tx_result(acc.address, "0.005"), "c2")
@@ -81,7 +82,7 @@ class TestPaymentSettingsChange(_Base):
         self.assertIn("Insufficient", r.json()["reason"])
 
     def test_payment_to_previous_treasury_is_accepted_during_grace(self):
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         platform_db.clear_payment_change_state()
         platform_db.update_platform_settings({"authorized_payment_destination": NEW_DESTINATION}, actor_user_id="t")
         acc, h = self._member()
@@ -92,7 +93,7 @@ class TestPaymentSettingsChange(_Base):
         self.assertIn(AUTH_DESTINATION, kwargs["allowed_recipients"])
 
     def test_mainnet_payment_accepted_after_switch_to_sepolia_but_never_the_reverse(self):
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         platform_db.clear_payment_change_state()
         # Mainnet -> Sepolia: a Mainnet payment already on its way still counts
         platform_db.update_platform_settings({"default_balance_chain_id": 11155111}, actor_user_id="t")
@@ -106,7 +107,7 @@ class TestPaymentSettingsChange(_Base):
         self.assertEqual(r2.status_code, 400, r2.text)
 
     def test_two_quick_changes_still_accept_the_first_address(self):
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         platform_db.clear_payment_change_state()
         platform_db.update_platform_settings({"authorized_payment_destination": NEW_DESTINATION}, actor_user_id="t")
         third = "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69"
@@ -119,7 +120,7 @@ class TestPaymentSettingsChange(_Base):
 
     def test_group_payment_already_on_its_way_is_still_recorded(self):
         """Money sent for a group before groups became free must not vanish: it can still be confirmed."""
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         acc, h = self._member()
         uid = self.client.get("/api/platform/membership/status", headers=h).json()["user_id"]
         ref = "0x" + "c7" * 32
@@ -136,7 +137,7 @@ class TestPaymentSettingsChange(_Base):
         self.assertFalse(platform_db.has_user_paid_platform_entry(uid, fresh=True))
 
     def test_membership_payment_cannot_be_relabelled_as_a_group_payment(self):
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         acc, h = self._member()
         ref_byte = "c9"
         # first submitted as membership, but still waiting on-chain
@@ -151,7 +152,7 @@ class TestPaymentSettingsChange(_Base):
 
     def test_pasted_hash_after_speed_up_activates_membership(self):
         """MetaMask "Speed up" replaced the payment: the old hash never confirms, the pasted new one does."""
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         acc, h = self._member()
         stuck = dict(self._tx_result(acc.address, "0.005"), status="pending", reason="Transaction not found")
         r_old, _ = self._pay(h, stuck, "d1")
@@ -162,7 +163,7 @@ class TestPaymentSettingsChange(_Base):
         self.assertTrue(self.client.get("/api/platform/membership/status", headers=h).json()["is_platform_paid"])
 
     def test_auto_period_gives_a_year_when_a_year_was_paid(self):
-        self._enable_paywall(usd=10, rate=2000.0)  # monthly 0.005 ETH, yearly 0.06 ETH
+        self._enable_paywall("0.005")  # monthly 0.005 ETH, yearly 0.06 ETH
         acc, h = self._member()
         r, _ = self._pay(h, self._tx_result(acc.address, "0.06"), "d3", period="auto")
         self.assertTrue(r.json()["success"], r.text)
@@ -170,14 +171,14 @@ class TestPaymentSettingsChange(_Base):
         self.assertEqual(r.json()["subscription"]["last_period"], "yearly")
 
     def test_auto_period_still_refuses_an_underpayment(self):
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         acc, h = self._member()
         r, _ = self._pay(h, self._tx_result(acc.address, "0.001"), "d4", period="auto")
         self.assertFalse(r.json()["success"])
         self.assertIn("Insufficient", r.json()["reason"])
 
     def test_admin_sees_who_paid_and_from_which_wallet_and_can_search(self):
-        self._enable_paywall(usd=10, rate=2000.0)
+        self._enable_paywall("0.005")
         _, _, admin_h, _ = self._make_admin()
         acc, h = self._member()
         r_u = self.client.patch("/api/e2ee/account/username", headers=h, json={"username": "payer_d5"})

@@ -1,114 +1,182 @@
-# Production Deployment Guide — Zyphra.in Chat Platform
+# Production Deployment Guide — Zyphra.in
 
-This guide covers deploying the **Zyphra.in** Ethereum Wallet-Linked Chat Platform to production using **Neon PostgreSQL**, **Render** (FastAPI + WebSockets), and **Vercel** (React + Vite SPA).
+Zyphra runs as three parts: a **FastAPI backend** (HTTP API + 3 WebSockets) on **Render**, a **PostgreSQL** database on **Neon**, and a static **React/Vite frontend** (configured for **Vercel**). Nothing in this guide is done automatically: every deploy, setting and payment is an owner action.
 
-> **Security Highlight**: Zyphra.in uses client-side E2EE and read-only Ethereum RPC balance & transaction receipt verification. **Zero server-side wallet private keys** are ever deployed or stored on any server.
+> **What the repository establishes, and what only you can confirm.** The repository contains `backend/render.yaml` (one Render web service, `zyphra-chat-api`, region `singapore`) and `frontend/vercel.json` (Vercel headers and routing). It contains no Render static-site definition and no deployment history. You told us the frontend is on Vercel; confirm in the Vercel dashboard that the live domain (`zyphra.in`) is served by that Vercel project, and in Render that the live API service is in Singapore. Wherever this guide says *Recommended*, it is advice, not configuration in the repository.
 
----
-
-## 1. Provision Neon PostgreSQL
-
-1. Create a PostgreSQL 16+ project on [Neon](https://neon.tech).
-2. Copy the pooled/direct TLS connection string (`postgresql://user:password@ep-....neon.tech/neondb?sslmode=require`).
-3. Apply the versioned database schema (migrations `001` through `008`) and seed default platform settings:
-   ```bash
-   cd backend
-   export NEON_DATABASE_URL="postgresql://user:password@ep-....neon.tech/neondb?sslmode=require"
-   python run_migrations.py
-   ```
-   *(Note: `app.py` also verifies/initializes required tables and seeds default settings idempotently on startup via its `lifespan` handler, and explicitly loads `backend/.env` with `override=True` in local/dev launches.)*
+> **Security**: the server holds no wallet private keys and never moves funds. It only *reads* the blockchain to check membership payments.
 
 ---
 
-## 2. Configure Read-Only Ethereum RPC Endpoints
+## 1. Endpoints and origins
 
-Server-side wallet balance and payment verification (`eth_rpc.py`) queries Ethereum JSON-RPC directly so clients can never spoof ETH balances or transaction receipts. The **Active Ethereum Network** toggle in `/Admin456` (`default_balance_chain_id`) controls whether `1` (Mainnet via `RPC_URL_MAINNET`) or `11155111` (Sepolia via `RPC_URL_SEPOLIA`) is used:
+| Part | Address (production) | Notes |
+| --- | --- | --- |
+| Frontend | `https://zyphra.in` (+ `https://www.zyphra.in` if used) | Vercel. Redirect `www` to the main domain (Recommended), because the wallet sign-in message names one domain (`APP_DOMAIN`). |
+| API | `https://<render-service>.onrender.com/api` (or your API domain) | Set in the frontend as `VITE_BACKEND_URL`. |
+| WebSockets | `wss://<same host>/ws/e2ee`, `/ws/public-chat`, `/ws/member-presence` | The frontend derives `wss://` from `VITE_BACKEND_URL`. |
+| Health | `GET /api/health` (liveness, no database or RPC call), `GET /api/health?deep=1` (also checks the database) | Render health check uses `/api/health`. |
 
-1. Create a read-only API key on [Alchemy](https://www.alchemy.com/), [Infura](https://www.infura.io/), or QuickNode.
-2. Obtain HTTPS endpoints for:
-   - **Ethereum Mainnet (`chain_id = 1`)**: `https://eth-mainnet.g.alchemy.com/v2/<KEY>`
-   - **Ethereum Sepolia Testnet (`chain_id = 11155111`)**: `https://eth-sepolia.g.alchemy.com/v2/<KEY>`
-
----
-
-## 3. Deploy Backend to Render (`backend/render.yaml`)
-
-1. Connect the repository to [Render](https://render.com) with Root Directory set to `backend` (or deploy via Blueprint using `backend/render.yaml`).
-2. **Build Command**:
-   ```bash
-   pip install -r requirements.txt && python run_migrations.py
-   ```
-3. **Start Command**:
-   ```bash
-   uvicorn app:app --host 0.0.0.0 --port $PORT --no-access-log
-   ```
-4. **Environment Variables**:
-
-   | Key | Value |
-   | :--- | :--- |
-   | `NEON_DATABASE_URL` | `postgresql://...?sslmode=require` |
-   | `FRONTEND_URL` | `https://zyphra.in,https://www.zyphra.in` (exact Vercel/custom domain origins, comma-separated, no trailing slash) |
-   | `APP_DOMAIN` | `zyphra.in` (EIP-4361 SIWE domain binding) |
-   | `RPC_URL_MAINNET` | Primary Ethereum Mainnet HTTPS JSON-RPC URL (`chain_id = 1`) |
-   | `RPC_URL_MAINNET_FALLBACK` | Fallback Ethereum Mainnet HTTPS JSON-RPC URL (e.g., `https://ethereum-rpc.publicnode.com`) |
-   | `RPC_URL_SEPOLIA` | Ethereum Sepolia HTTPS JSON-RPC URL (`chain_id = 11155111`) |
-   | `PAYMENT_PRICE_TOLERANCE_PCT` | Optional quote-to-payment tolerance `%` (default `5`) |
-   | `DB_POOL_MIN` / `DB_POOL_MAX` | Optional PostgreSQL pool bounds (default `3` / `10`) |
-   | `RENDER_EXTERNAL_URL` | Optional `https://<your-render-service>.onrender.com` (auto-set by Render) for periodic `/api/ping` keep-alive every `KEEP_ALIVE_INTERVAL_SECS` (default `600` s / 10 min); Neon PostgreSQL also self-pings every `NEON_KEEP_ALIVE_INTERVAL_SECS` (default `240` s / 4 min, under Neon's 5-min auto-suspend) |
-   | `ADMIN_WALLET_ADDRESSES` | Optional comma-separated `0x...` wallet addresses granted `superadmin` RBAC upon SIWE login |
-   | `ADMIN_TOKEN` | Optional break-glass secret, honoured only if >= 24 chars (`python -c "import secrets; print(secrets.token_urlsafe(32))"`) |
-   | `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` | Strong server-only credentials for the `/Admin456` Admin Console login page (login is disabled if unset) |
-
-5. Verify deployment health (append `?deep=1` to also verify Neon PostgreSQL connectivity):
-   ```bash
-   curl https://<your-render-service>.onrender.com/api/health?deep=1
-   ```
-   Expected response:
-   ```json
-   {
-     "status": "healthy",
-     "service": "zyphra-chat-platform",
-     "storage": "postgresql",
-     "database": "ok"
-   }
-   ```
-
-> **Horizontal Scaling Note**: In-process WebSocket hubs (`E2EERealtimeHub` for `/ws/e2ee` and `PublicChatHub` for `/ws/public-chat`) handle single-instance real-time fanout cleanly. If scaling beyond `1` web worker replica, back the WebSocket broadcast layer with Redis Pub/Sub or PostgreSQL `LISTEN/NOTIFY` while keeping persistent state in Neon PostgreSQL.
+**Allowed origins (CORS and WebSockets).** In production (`RENDER` set, or `ENVIRONMENT=production`) the backend accepts browser requests and WebSocket handshakes **only** from the exact origins listed in `FRONTEND_URL` (scheme + host + port). Localhost is never accepted in production. A WebSocket handshake from any other origin, with `null`, or with no `Origin` header is refused with HTTP 403 before anything else runs. A site address missing from `FRONTEND_URL` cannot sign in or receive live updates.
 
 ---
 
-## 4. Deploy Frontend to Render (Static Site)
+## 2. Environments: staging and production
 
-1. In Render: **New → Static Site**, connect the repository, set **Root Directory** to `frontend`.
-2. **Build Command**: `npm ci && npm run build`
-3. **Publish Directory**: `dist`
-4. **Environment Variable**: `VITE_BACKEND_URL` = `https://<your-render-backend>.onrender.com/api`
-   - It must start with `https://`. The build stops with a clear error otherwise, because the page's
-     security policy (written into `index.html` at build time, see `frontend/csp.config.ts`) only lets
-     the app talk to this backend.
-   - After changing this value, redeploy the static site so the policy is rebuilt.
-5. **Redirects/Rewrites** (Settings → Redirects/Rewrites): add a **Rewrite** from `/*` to `/index.html`, so
-   direct loads and refreshes of `/settings`, `/payments`, `/support` and `/Admin456` work.
-6. **Headers** (Settings → Headers), path `/*` (a page cannot set these itself):
-   - `X-Frame-Options: DENY`
-   - `Content-Security-Policy: frame-ancestors 'none'`
-   - `Strict-Transport-Security: max-age=63072000; includeSubDomains`
-   - `X-Content-Type-Options: nosniff`
-   - `Referrer-Policy: no-referrer`
-   - `Permissions-Policy: camera=(), microphone=(), geolocation=(), usb=()`
-   And for path `/assets/*`: `Cache-Control: public, max-age=31536000, immutable`
-7. Attach your custom domain (e.g. `zyphra.in`) and make sure `FRONTEND_URL` and `APP_DOMAIN` on the backend
-   service match it exactly.
+Keep them fully separate: a test-network payment must never be able to credit a production membership.
 
-(`frontend/vercel.json` is only used if you ever host the frontend on Vercel instead.)
+| | Staging | Production |
+| --- | --- | --- |
+| Render service | e.g. `zyphra-chat-api-staging`, deploys from branch `staging` | `zyphra-chat-api`, deploys from `main` |
+| Neon | a **separate** Neon project (or database) with its own URL; never a copy of production data | the production Neon project |
+| Frontend | Vercel Preview for branch `staging`, ideally with a fixed domain such as `staging.zyphra.in` | Vercel Production, `zyphra.in` |
+| `FRONTEND_URL` / `APP_DOMAIN` | the staging frontend origin / host | `https://zyphra.in[,https://www.zyphra.in]` / `zyphra.in` |
+| Payment network | Sepolia: set `ALLOW_TESTNET_PAYMENTS=true`, then choose Sepolia in `/Admin456` | **Ethereum Mainnet only.** Do not set `ALLOW_TESTNET_PAYMENTS` |
+| Treasury | a staging (test) wallet address | the real treasury wallet |
+| Admin login | its own `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` | its own, different values |
+
+**Network lock (enforced in code).** A server running in production mode takes payments on Ethereum Mainnet only: `/Admin456` refuses to select Sepolia, a stored Sepolia choice (including the Sepolia default of a fresh database) is treated as Mainnet, and a Sepolia transaction is rejected. Only a server with `ALLOW_TESTNET_PAYMENTS=true` (staging) may use Sepolia; the start-up log then prints a `[SECURITY][WARN]` line as a reminder. In addition, every RPC endpoint is asked which chain it serves (`eth_chainId`), and an endpoint that serves the wrong network (for example a Sepolia URL pasted into `RPC_URL_MAINNET`) is never used to verify a payment.
 
 ---
 
-## 5. Post-Deployment Verification Checklist (Sepolia & Mainnet)
+## 3. Neon PostgreSQL
 
-1. **Welcome Gate, Splash & Open Public Chat**: Load `/` in a fresh incognito window; confirm the one-time `WelcomeSplash` (`1 in 10,000` / `For 1% of 1%`) plays, `WelcomeGate` renders with zero scrollbar until connected & paid, and after admission **Chats → Open Chat** opens with the **`PUBLIC`** badge and streams messages over HTTPS/WSS.
-2. **SIWE & Admission Paywall**: Click **Connect MetaMask**, complete the 1-click SIWE signature, and verify `PlatformAdmissionModal` displays the USD fee converted to ETH via the live oracle. After verifying payment, confirm your account pill (`@username`, `Paid Member`) and click `View & Edit Profile →` in its dropdown to open **Profile**.
-3. **Sepolia / Mainnet Verification & Support**: Open **Settings** (`/settings`) to verify balance/membership, and open **Support** (`/support`) to submit a "Talk to admin" thread (works both pre- and post-payment when signed in).
-4. **Private Chats**: Open **Private Chats**, find a member, and exchange encrypted messages and a file attachment.
-5. **Encrypted Groups & Paid Group Gate**: Open **Encrypted Groups**, create a Paid or policy-gated group, verify `PaidGroupAdmissionModal` USD-to-ETH conversion on join, approve an eligible member via `Browse Groups & Invites` / Group Security, and test **Leave Group**.
-6. **Admin RBAC Console (`/Admin456`)**: Open `/Admin456`, verify unauthenticated requests show only the login gate, sign in with `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` (rotate any local test password to a strong secret in production!), verify automatic 5-second polling, `Active Ethereum Network` (`1` / `11155111`) switching, live pricing, **Support Inbox** replies, moderation actions, and `audit_logs`, and test **Sign Out**.
+1. Use a Neon project in `ap-southeast-1` (Singapore), the same region as the Render service.
+2. Use the **pooled** connection string (`...-pooler...neon.tech/...?sslmode=require`). The app connects with `sslmode=require` in any case, keeps one pool of 10 connections (20 on large capacity settings; `DB_POOL_MAX` overrides), validates idle connections and uses transaction-scoped locks only, which the pooler supports.
+3. Migrations run in the Render build (`python run_migrations.py`), see section 7.
+4. **No SQLite in production.** On Render (or with `ENVIRONMENT=production`) the server refuses to start if the database cannot be reached, instead of falling back to a local file. Never set `ALLOW_SQLITE_FALLBACK` there. `/api/health` answers 503 if it ever runs without PostgreSQL in production.
+
+---
+
+## 4. Ethereum RPC
+
+| Variable | Used for |
+| --- | --- |
+| `RPC_URL_MAINNET` | Mainnet (chain 1) payment checks. An Alchemy/Infura/QuickNode HTTPS URL; it contains an API key, keep it secret. |
+| `RPC_URL_MAINNET_FALLBACK` | Second Mainnet endpoint if the first fails (e.g. `https://ethereum-rpc.publicnode.com`). |
+| `RPC_URL_SEPOLIA` | Sepolia (chain 11155111) checks, **staging only**. Leave it unset on production. |
+| `RPC_URL` | Legacy fallback for either network; only used if it serves the requested chain. Leave unset. |
+| `PAYMENT_MAINNET_CONFIRMATIONS` | Blocks a Mainnet payment must be buried under before it counts (default `3`, range 1-12). |
+
+---
+
+## 5. Render backend (`backend/render.yaml`)
+
+`render.yaml` defines: Python service, region `singapore`, **plan `starter`**, `numInstances: 1`, health check `/api/health`, build `pip install -r requirements.txt && python run_migrations.py`, start `uvicorn app:app --host 0.0.0.0 --port 10000 --no-access-log` (one process).
+
+> Editing `plan:` in `render.yaml` does **not** change the plan of a service that already exists. Upgrade an existing service in **Render → service → Settings → Instance Type** (Starter or above). The free plan sleeps after 15 minutes and restarts often, dropping every live connection.
+
+**Environment variables** (Render → service → Environment). Secret values only in the dashboard, never in Git:
+
+| Key | Production value |
+| --- | --- |
+| `NEON_DATABASE_URL` | production pooled Neon URL (secret) |
+| `FRONTEND_URL` | `https://zyphra.in` plus every other real site address, comma-separated (no localhost, no trailing slash) |
+| `APP_DOMAIN` | `zyphra.in` (set in `render.yaml`) |
+| `RPC_URL_MAINNET`, `RPC_URL_MAINNET_FALLBACK` | Mainnet endpoints (secret) |
+| `ADMIN_LOGIN_ID`, `ADMIN_LOGIN_PASSWORD` | from `python generate_admin_credentials.py` (secret) |
+| `ADMIN_WALLET_ADDRESSES` | optional: wallets made superadmin at sign-in |
+| `KEEP_ALIVE_INTERVAL_SECS`, `NEON_KEEP_ALIVE_INTERVAL_SECS` | set in `render.yaml` (`600` / `240`) |
+| optional | `DB_POOL_MIN`, `DB_POOL_MAX`, `AUTH_CACHE_TTL_SEC` (30), `MAX_ONLINE_USERS`, `PAYMENT_MAINNET_CONFIRMATIONS` |
+
+**Never set on production:** `ALLOW_TESTNET_PAYMENTS`, `ALLOW_SQLITE_FALLBACK`, `TESTING`, `ENABLE_API_DOCS`, `RPC_URL_SEPOLIA`.
+**Delete if still present** (no longer read): `PLATFORM_ENTRY_FEE_USD`, `PLATFORM_ENTRY_FEE_ETH`, `ETH_USD_PRICE`, `ETH_PRICE_CACHE_SECS`, `ETH_PRICE_STALE_OK_SECS`, `PAYMENT_PRICE_TOLERANCE_PCT`, `BALANCE_REFRESH_SECS`, `EXPECTED_CHAIN_ID`, `AUTHORIZED_PAYMENT_DESTINATION`.
+
+Render sets `RENDER=true` itself, which switches on production mode (origin lock, Mainnet lock, no SQLite). On any other host set `ENVIRONMENT=production`.
+
+---
+
+## 6. Vercel frontend (`frontend/vercel.json`)
+
+1. Project **Root Directory** `frontend`; framework Vite; build `npm run build`; output `dist`.
+2. **Environment variable** `VITE_BACKEND_URL` = `https://<render-service>.onrender.com/api` (Production scope). For staging, the same variable with the staging API URL in the Preview scope. It must be `https://`; the build stops otherwise. The page's security policy (`connect-src`) is written at build time from this value, so **redeploy after changing it**.
+3. `vercel.json` provides the SPA rewrite (which also serves `/terms`, `/privacy`, `/refunds`), security headers (`X-Frame-Options: DENY`, `frame-ancestors 'none'`, HSTS, `nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, COOP) and long caching for `/assets/*`.
+4. Domains: `zyphra.in` on Production; `www.zyphra.in` redirecting to it (Recommended); `staging.zyphra.in` on the `staging` branch (Recommended).
+
+---
+
+## 7. Migrations
+
+`run_migrations.py` (Render build step) applies every file in `backend/migrations/*.sql` that is not yet in `schema_migrations`, in file-name order, **each in its own transaction**, under a PostgreSQL advisory lock. A failing migration is rolled back completely and is not recorded; the build fails and the previous deploy keeps running. Fix it and deploy again: it is applied then. On a fresh database it creates everything; on an existing one it applies only what is new. Files in `migrations/deferred/` are never read.
+
+| Migration | Applied | Effect |
+| --- | --- | --- |
+| `001`-`015` | already applied on existing databases | schema up to the paid-membership era (`001`, `004` no longer create level objects on fresh databases) |
+| `016_eth_membership_price_and_session_devices.sql` | automatically, once, at the first deploy of the ETH release | adds `chat_auth_sessions.device_id`; sets the ETH price to `0` only if the old USD price was 0, otherwise leaves it unset (payments closed until you set it) |
+| `deferred/017_drop_legacy_levels.sql` | **never automatically** | drops the unused level/balance columns and tables. Not part of this release |
+| `deferred/018_clear_legacy_group_prices.sql` | **never automatically** | data only: marks groups an old database still has as "paid" as free. The code already ignores those values; run only if the count query in its header returns more than 0 |
+
+**Check before the first deploy of this release** (Neon SQL editor, read-only):
+
+```sql
+SELECT version FROM schema_migrations ORDER BY version;      -- expect 001 ... 015 (016 after deploy)
+SELECT COUNT(*) FROM group_access_policies
+ WHERE is_paid = TRUE OR entry_fee_wei <> '0' OR entry_fee_eth <> '0'
+    OR entry_fee_usd <> '0' OR entry_fee_yearly_usd <> '0';   -- legacy paid groups (see 018)
+```
+
+If `schema_migrations` already lists `017_drop_legacy_levels.sql` (an earlier upload had that file in the automatic folder), the old level columns are already gone: nothing to undo, but builds from before the ETH release can no longer run on that database.
+
+---
+
+## 8. Deployment sequence (owner actions)
+
+Every step is done by you; nothing deploys on its own. Stop at any failed check.
+
+1. **Rotate credentials** that appeared in earlier ZIPs: Neon password (Neon → Roles → Reset password, then update `NEON_DATABASE_URL`), the Alchemy keys (Alchemy dashboard → app → rotate), `ADMIN_LOGIN_ID`/`ADMIN_LOGIN_PASSWORD` (`python backend/generate_admin_credentials.py`).
+2. **Neon restore window**: Neon → project → Settings → Instant restore. Free plan: 6 hours; paid plans: up to 7 days (Launch) or 30 days (Scale). Note the current time or take a snapshot before step 10.
+3. **Staging database**: create a separate Neon project `zyphra-staging` (same region); copy its pooled URL.
+4. **Deploy staging backend**: `git checkout -b staging && git push origin staging`; in Render create a web service from this repo (Root `backend`, branch `staging`, same build/start commands, Starter or Free), with staging env vars (section 2) incl. `ALLOW_TESTNET_PAYMENTS=true`, `RPC_URL_SEPOLIA`, staging `FRONTEND_URL`/`APP_DOMAIN`.
+5. **Verify staging**: build log shows `[APPLIED] 001...016`, then `curl https://<staging-api>/api/health?deep=1` → `"status":"healthy"`, `"storage":"postgresql"`, `"database":"ok"`. The log shows `[SECURITY][WARN] ALLOW_TESTNET_PAYMENTS is on` (expected on staging only).
+6. **Deploy staging frontend**: Vercel → Settings → Environment Variables → `VITE_BACKEND_URL` (Preview, branch `staging`) = staging API; push `staging`; assign `staging.zyphra.in` to the branch (Recommended).
+7. **Browser journey on staging**: section 9 steps A-K with a test wallet.
+8. **Sepolia payment on staging**: in staging `/Admin456` set the monthly ETH price, a staging treasury, Active network = Sepolia; pay monthly with Sepolia ETH; confirm *Active member*, the Payments page shows it confirmed, and re-submitting the same hash adds no days.
+9. **Approve production configuration** (you): price, treasury address, `FRONTEND_URL`, plan upgrade.
+10. **Deploy production backend**: merge `staging` into `main` (`git checkout main && git merge --no-ff staging && git push origin main`). Render builds and runs migrations (016 once).
+11. **Verify production**: build log `[APPLIED] 016...` (others `[SKIP]`); `/api/health?deep=1` healthy on PostgreSQL; no `[SECURITY][WARN]` lines except ones you expect.
+12. **Deploy production frontend**: Vercel Production `VITE_BACKEND_URL` = production API; redeploy.
+13. **Verify production in a browser**: wallet sign-in, live updates (a DM arrives without reload), groups, members' room, `/terms`, `/privacy`, `/refunds` open.
+14. **One small real Mainnet payment** (section 10).
+15. **Confirm it activated exactly once**: Payments page shows one confirmed payment; `/Admin456` → Payments shows one record; re-submitting the hash says already verified and adds no time.
+
+---
+
+## 9. Browser journey checklist (staging, then production)
+
+A. New wallet connects; B. signs in (one MetaMask signature); C. device set up (Settings → Account and devices lists it); D. pays the monthly price; E. becomes *Active member*; F. private messages both ways; G. a second browser of the same member receives them; H. create a group, invite, join, send; I. reactions, edits and poll votes in the group; J. members' room post appears for another member; K. yearly purchase or renewal extends the end date; L. sign out; M. sign out another device in Settings: that browser is signed out at once and needs a new wallet signature; N. `/Admin456`: set the price, look up a member, grant/revoke free access; O. a page on another website cannot open the live sockets (optional: browser console on another site, `new WebSocket('wss://<api>/ws/e2ee')` fails).
+
+---
+
+## 10. Treasury check and the first real payment
+
+1. In `/Admin456` → Platform Settings, read the **Treasury Destination Address** character by character against the wallet you control (open that wallet and compare all 42 characters, not just the start and end). Confirm **Active network = Ethereum Mainnet**.
+2. Send yourself a tiny test amount to that address from another wallet and see it arrive in the treasury wallet.
+3. Temporarily set a small monthly price (for example `0.001`), save, wait for the "payments updating" pause to end (5 minutes).
+4. From a fresh member wallet, pay the monthly plan. In MetaMask check the recipient equals the treasury address and the network is Ethereum Mainnet before confirming.
+5. Wait for 3 confirmations; the payment window shows the membership active. Check Etherscan: recipient, amount, success.
+6. `/Admin456` → Payments: one verified record with that hash. Re-submit the same hash: *already verified*, no extra days.
+7. Set the real monthly price.
+
+---
+
+## 11. Backups and restore
+
+The repository configures no backups of its own; recovery relies on Neon.
+- History window for instant restore: 6 hours on Free (1 GB cap), up to 7 days on Launch, up to 30 days on Scale (paid plans start at 1 day; raise it in Settings → Instant restore). Use several days once members pay.
+- Before every deploy that adds a migration, note the time or take a snapshot (snapshots outlive the history window).
+- Restore: Neon → Branches → Restore to the noted time (or restore into a new branch and point `NEON_DATABASE_URL` at it), then redeploy the matching backend. A restore also removes everything written after that time (payments, messages); payments can be re-verified from their hashes with admin Retry.
+
+---
+
+## 12. Rollback
+
+1. **Frontend**: Vercel → Deployments → previous deployment → *Promote to Production* (instant).
+2. **Backend**: Render → service → Events/Deploys → previous deploy → *Rollback*. Migration `016` only added a nullable column and one setting, so the previous (ETH-release) build runs on the migrated database. Builds from before the ETH release still run too, **unless** `017` has been applied.
+3. **Database**: migrations have no down scripts. Undoing data or schema changes means a Neon restore (section 11).
+4. Roll back frontend and backend together when the change touched both.
+
+---
+
+## 13. Single-instance limits
+
+Run **one** backend process on **one** instance (`numInstances: 1`, no `--workers`). Live WebSocket delivery, presence, the per-member socket limit, rate limits and the 30-second session cache live in that process's memory. With two instances, live events split between them, presence counts split, limits double, and a signed-out session could still act on the other instance for up to 30 seconds. During a deploy the old and new process overlap briefly; live events in those seconds are recovered by the app's 30-second sync. Scaling out needs a shared broadcast channel and shared session invalidation, which this release does not include.

@@ -5,12 +5,14 @@ import {
   fetchMyPaymentHistory,
   daysLeft,
   formatDate,
+  type LatestPaymentSummary,
   type PaymentRecord,
   type PlatformMembershipStatus,
 } from '../services/platformApi';
 import { formatAddress } from '../services/web3';
 import { PaymentsViewSkeleton } from './Skeleton';
 import { PasteTxHash } from './PasteTxHash';
+import { LegalLinks } from './LegalPage';
 
 interface PaymentsViewProps {
   /** Connected wallet (null = not connected). */
@@ -54,6 +56,25 @@ const statusLabel = (s: PaymentRecord['status']): { tone: Tone; label: string } 
     default:
       return { tone: 'bad', label: 'Reversed' };
   }
+};
+
+/** Where the member's most recent payment stands, in plain words (the server decides, never the app). */
+export const LatestPaymentNotice: React.FC<{ payment: LatestPaymentSummary }> = ({ payment }) => {
+  const st = statusLabel(payment.status as PaymentRecord['status']);
+  const text =
+    payment.status === 'verified'
+      ? `Your last payment${payment.amount_eth ? ` of ${payment.amount_eth} ETH` : ''} was confirmed on-chain.`
+      : payment.status === 'pending'
+        ? 'Your last payment is waiting for network confirmation. It is checked again automatically; your access starts once it is confirmed.'
+        : `Your last payment was not accepted${payment.error_message ? `: ${payment.error_message}` : ''}.${
+            payment.required_eth ? ` The amount needed was ${payment.required_eth} ETH.` : ''
+          }`;
+  return (
+    <div role="status" aria-label="Latest payment" style={{ display: 'flex', gap: 10, alignItems: 'flex-start', fontSize: '0.92rem', lineHeight: 1.45 }}>
+      <Chip tone={st.tone}>{st.label}</Chip>
+      <span style={{ color: 'var(--text-secondary)' }}>{text}</span>
+    </div>
+  );
 };
 
 export const PaymentsView: React.FC<PaymentsViewProps> = ({
@@ -125,8 +146,8 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         <div>
           <h1 style={{ fontSize: 'clamp(1.9rem, 3.4vw, 2.6rem)', fontWeight: 400, letterSpacing: '-0.02em' }}>Membership</h1>
           <p className="deck-subtitle" style={{ maxWidth: '56ch' }}>
-            Your membership and each paid group renew monthly (30 days) or yearly (365 days). Renewing adds time on top of
-            what you have left.
+            One membership gives full access to everything. It lasts 30 days (monthly) or 365 days (yearly, 12 x the
+            monthly price), paid in ETH. Renewing adds time on top of what you have left.
           </p>
         </div>
         <button type="button" className="btn-outline" onClick={() => void load()} disabled={loading}>
@@ -198,8 +219,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                   <span>{status.is_platform_paid ? 'Renew or extend' : 'Pay for membership'}</span>
                 </button>
                 <p className="deck-subtitle" style={{ marginTop: 0 }}>
-                  Monthly ${status.pricing.plans.monthly.usd.toFixed(2)}, or yearly ${status.pricing.plans.yearly.usd.toFixed(2)}.
-                  Paid in ETH at the current rate.
+                  {status.pricing.price_configured
+                    ? `Monthly ${status.pricing.plans.monthly.eth} ETH, or yearly ${status.pricing.plans.yearly.eth} ETH (12 months).`
+                    : 'Membership payments are not open yet: the price has not been set.'}
                 </p>
               </>
             )}
@@ -208,6 +230,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                 Membership is free right now, so there is nothing to pay.
               </p>
             )}
+            {status?.latest_payment && <LatestPaymentNotice payment={status.latest_payment} />}
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 28, minWidth: 0 }}>
@@ -261,6 +284,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                 </div>
               )}
             </section>
+            <LegalLinks />
           </div>
         </div>
       )}

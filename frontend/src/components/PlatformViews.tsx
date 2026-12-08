@@ -9,7 +9,6 @@ import {
   Trash2,
   Ban,
   Flag,
-  RefreshCw,
   Copy,
   Check,
   KeyRound,
@@ -23,7 +22,7 @@ import {
   Pin,
   PinOff,
 } from 'lucide-react';
-import { formatAddress, formatEth } from '../services/web3';
+import { formatAddress } from '../services/web3';
 import { ChatMessagesSkeleton } from './Skeleton';
 import {
   requestE2EEAuthChallenge,
@@ -44,7 +43,6 @@ import {
   blockUser,
   unblockUser,
   submitAbuseReport,
-  verifyMyWalletBalance,
   uploadPublicChatAttachment,
   fetchPublicChatAttachmentBlob,
   type PublicChatMessageRecord,
@@ -63,6 +61,7 @@ import {
   MAX_FILES_PER_MESSAGE,
   MAX_ROOM_FILE_BYTES,
 } from '../services/attachmentLimits';
+import { LegalLinks } from './LegalPage';
 
 type RoomMessage = PublicChatMessageRecord & {
   isOptimistic?: boolean;
@@ -460,7 +459,6 @@ export const OpenPublicChatView: React.FC<{
         display_name: e2eeProfile.username
           ? `@${e2eeProfile.username}`
           : `User-${e2eeProfile.user_id.slice(4, 10)}`,
-        author_level: 7,
         is_guest: false,
         content: trimmed,
         edited_at: null,
@@ -1632,40 +1630,6 @@ export const SettingsView: React.FC<{
       }
     }, [initialSubTab]);
 
-    const [verifying, setVerifying] = useState(false);
-    const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
-    const [historyData, setHistoryData] = useState<any>(null);
-
-    const loadHistory = useCallback(() => {
-      if (e2eeProfile) {
-        fetchMyIdentityHistory()
-          .then((h) => setHistoryData(h))
-          .catch(() => { });
-      }
-    }, [e2eeProfile]);
-
-    useEffect(() => {
-      loadHistory();
-    }, [loadHistory]);
-
-    const handleVerifyRpc = async () => {
-      setVerifying(true);
-      setVerifyMsg(null);
-      try {
-        const res = await verifyMyWalletBalance();
-        onProfileUpdated(res.user);
-        loadHistory();
-        setVerifyMsg(
-          `Verified on-chain via ${res.snapshot.rpc_source} at Block #${res.snapshot.block_number}: ${res.snapshot.balance_eth || formatEth(res.snapshot.balance_wei, 6)
-          } ETH`
-        );
-      } catch (err: any) {
-        setVerifyMsg(friendlyError(err, 'Backend RPC balance verification failed'));
-      } finally {
-        setVerifying(false);
-      }
-    };
-
     // Privacy & Blocks State
     const [blocked, setBlocked] = useState<any[]>([]);
     const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -1784,11 +1748,11 @@ export const SettingsView: React.FC<{
               >
                 <div>
                   <div className="deck-title">
-                    <Award size={20} /> Wallet balance
+                    <Award size={20} /> Your wallet &amp; membership
                   </div>
                   <div className="deck-subtitle">
-                    We check your wallet’s ETH balance directly on the Ethereum network. Some groups
-                    ask for a minimum balance.
+                    Your wallet is your sign-in. One membership payment in ETH gives full access to everything in
+                    Zyphra; there are no levels or balance requirements.
                   </div>
                 </div>
 
@@ -1811,36 +1775,8 @@ export const SettingsView: React.FC<{
                       <span>{siweLoading ? 'Signing...' : 'Verify your wallet'}</span>
                     </button>
                   )
-                ) : (
-                  <button
-                    type="button"
-                    className="btn-solid"
-                    disabled={verifying}
-                    onClick={handleVerifyRpc}
-                  >
-                    <RefreshCw size={14} />
-                    <span>
-                      {verifying ? 'Checking...' : 'Check my balance'}
-                    </span>
-                  </button>
-                )}
+                ) : null}
               </div>
-
-              {verifyMsg && (
-                <div
-                  style={{
-                    marginTop: '14px',
-                    padding: '10px 14px',
-                    background: 'var(--bg-input)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: '10px',
-                    fontSize: '0.9rem',
-                    fontFamily: 'ui-monospace, monospace',
-                  }}
-                >
-                  {verifyMsg}
-                </div>
-              )}
 
               {e2eeProfile && (
                 <div
@@ -1857,51 +1793,10 @@ export const SettingsView: React.FC<{
                       {e2eeProfile.is_platform_paid || e2eeProfile.admin_role ? 'Active' : 'Inactive'}
                     </span>
                   </div>
-                  <div className="spec-badge" style={{ textAlign: 'left', padding: '14px' }}>
-                    <strong>Wallet balance (last checked)</strong>
-                    <span
-                      style={{
-                        fontSize: '1.1rem',
-                        fontWeight: 700,
-                        fontFamily: 'ui-monospace, monospace',
-                        color: 'var(--text-main)',
-                      }}
-                    >
-                      {formatEth(e2eeProfile.qualifying_balance_wei || '0', 6)} ETH
-                    </span>
-                  </div>
                 </div>
               )}
             </div>
 
-            {/* Balance Snapshots History */}
-            {historyData?.balance_snapshots?.length > 0 && (
-              <div className="deck-card">
-                <div className="deck-title" style={{ marginBottom: '10px' }}>
-                  Recent balance checks
-                </div>
-                {historyData.balance_snapshots.slice(0, 6).map((s: any) => (
-                  <div
-                    key={s.snapshot_id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      padding: '8px 0',
-                      borderBottom: '1px solid var(--border-subtle)',
-                      fontSize: '0.86rem',
-                      fontFamily: 'ui-monospace, monospace',
-                    }}
-                  >
-                    <span>
-                      Chain {s.chain_id} • Block #{s.block_number} ({s.rpc_source})
-                    </span>
-                    <span>
-                      {formatEth(s.balance_wei, 6)} ETH
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         )}
 
@@ -2039,6 +1934,7 @@ export const SettingsView: React.FC<{
             )}
           </div>
         )}
+        <LegalLinks className="settings-legal" />
       </div>
     );
   };

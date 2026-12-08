@@ -121,7 +121,7 @@ class TestAccessGrants(_Fixtures):
 
     # ------------------------------------------------------------------ platform membership
     def test_platform_grant_opens_membership_and_revoke_closes_it_at_once(self):
-        self._enable_paywall(usd=10)
+        self._enable_paywall("0.004")
         admin, m = self._admin(), self._member()
         self.assertEqual(self._room(m), 402)  # not paid
 
@@ -148,7 +148,7 @@ class TestAccessGrants(_Fixtures):
         self.assertEqual(self._revoke(admin, m).status_code, 404)
 
     def test_grant_is_a_gift_not_a_payment(self):
-        self._enable_paywall(usd=10)
+        self._enable_paywall("0.004")
         admin, m = self._admin(), self._member()
         before = self.client.get("/api/platform/admin/overview", headers=admin["h"]).json()["stats"]["paid_members"]
         self.assertEqual(self._grant(admin, m).status_code, 200)
@@ -158,7 +158,7 @@ class TestAccessGrants(_Fixtures):
         self.assertEqual(platform_db.list_user_payment_records(m["uid"]), [])
 
     def test_timed_grant_ends_by_itself_and_regrant_replaces_it(self):
-        self._enable_paywall(usd=10)
+        self._enable_paywall("0.004")
         admin, m = self._admin(), self._member()
         r = self._grant(admin, m, days=30)
         g = r.json()["grant"]
@@ -184,7 +184,7 @@ class TestAccessGrants(_Fixtures):
         self.assertEqual(self._room(m), 200)
 
     def test_real_payment_still_works_alongside_a_grant(self):
-        self._enable_paywall(usd=10)
+        self._enable_paywall("0.004")
         admin, m = self._admin(), self._member()
         self._grant(admin, m)
         from unittest.mock import patch
@@ -197,7 +197,7 @@ class TestAccessGrants(_Fixtures):
 
     # ------------------------------------------------------------------ who may grant
     def test_only_superadmin_grants_moderator_can_look(self):
-        self._enable_paywall(usd=10)
+        self._enable_paywall("0.004")
         admin, m, other = self._admin(), self._member(), self._member()
         mod = self._member()
         platform_db.set_admin_role(mod["uid"], "moderator", actor_user_id="system")
@@ -239,7 +239,7 @@ class TestAccessGrants(_Fixtures):
 
     # ------------------------------------------------------------------ records
     def test_listing_and_everything_is_audited(self):
-        self._enable_paywall(usd=0)
+        self._enable_paywall("0")
         admin, m = self._admin(), self._member()
         self._grant(admin, m, note="vip", days=10)
         mine = f"/api/platform/admin/access-grants?user_id={m['uid']}"  # tests share one database
@@ -260,7 +260,7 @@ class TestAccessGrants(_Fixtures):
 
     def test_group_grants_are_refused_because_groups_are_free(self):
         admin, m = self._admin(), self._member()
-        self._enable_paywall(usd=0)
+        self._enable_paywall("0")
         gid = self._paid_group(admin)
         r = self.client.post("/api/platform/admin/access-grants", headers=admin["h"],
                              json={"user_id": m["uid"], "scope_type": "group", "group_id": gid})

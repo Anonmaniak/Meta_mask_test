@@ -1,6 +1,6 @@
 # System Architecture — Zyphra.in Chat Platform
 
-**Zyphra.in** separates **Ethereum wallet authentication & on-chain balance verification** from **permanent internal account identity (`user_id`)** and **client-side End-to-End Encryption (E2EE)**.
+**Zyphra.in** separates **Ethereum wallet authentication & on-chain payment verification** from **permanent internal account identity (`user_id`)** and **client-side End-to-End Encryption (E2EE)**.
 
 ---
 
@@ -20,10 +20,9 @@ flowchart TB
     subgraph Backend["FastAPI + WebSockets Service (Python)"]
         Auth["SIWE Verifier & Admin Guard\n(HttpOnly Cookie + SHA-256 Token Store + admin_auth.py)"]
         Plat["Platform Service\n(Pricing, Payments, Open Chat, Support, Blocks, RBAC)"]
-        Oracle["ETH/USD Price Oracle\n(price_oracle.py: Coinbase/Kraken + Fallback)"]
         Pres["Presence Hub\n(/ws/member-presence [Active Live, Excl. Admins] + /ws/public-chat [Watching])"]
         Relay["Zero-Plaintext E2EE Relay\n(/api/e2ee/* + /ws/e2ee)"]
-        RPC["Ethereum RPC Verifier\n(eth_getBalance + eth_getTransactionReceipt)"]
+        RPC["Ethereum RPC Verifier\n(eth_getTransactionReceipt + eth_getTransaction)"]
     end
 
     subgraph Infra["External Infrastructure & Persistence"]
@@ -46,11 +45,10 @@ flowchart TB
 
     Auth --> PG
     Plat --> PG
-    Plat --> Oracle
     Pres --> PG
     Relay --> PG
     Plat --> RPC
-    RPC -- "eth_getBalance / eth_getTransactionReceipt (Read-Only)" --> ETH
+    RPC -- "eth_getTransactionReceipt / eth_getTransaction (Read-Only)" --> ETH
 ```
 
 ---
@@ -88,12 +86,12 @@ sequenceDiagram
 
 ## 3. Platform Admission Paywall & Server-Side Verified Payments
 
-1. **Platform Admission Paywall (USD-Denominated with Live ETH/USD Oracle)**:
-   - Platform admission fee is set in USD (`platform_entry_fee_usd` = the MONTHLY price, plus an optional `platform_yearly_fee_usd`; both default to `$0` = free until the admin sets them) and converted to ETH at quote time via `price_oracle.py` (Coinbase -> Kraken -> admin-configured `eth_usd_price` fallback, rounded up to 6 decimals), controlled via `platform_settings`.
-   - Visitors start on `WelcomeGate` (after the one-time `WelcomeSplash`). Connected users without platform membership (`is_platform_paid == false`) are prompted with `PlatformAdmissionModal` displaying the USD fee, live ETH quote, rate source, and authorized treasury destination (plus `"Already paid? Paste your transaction hash"` via `PasteTxHash.tsx`).
-   - Access to the chat workspace is granted strictly after verified on-chain payment confirmation (`PAYMENT_PRICE_TOLERANCE_PCT`, default `5%`).
+1. **Membership Payment (One ETH Price, Verified On-Chain)**:
+   - The admin sets one monthly membership price in ETH (`membership_monthly_fee_eth`); a year costs exactly 12 x. `0` = free for everyone; no price set = payments closed and nobody gets in free. There is no USD price, exchange rate or price oracle.
+   - Visitors start on `WelcomeGate` (after the one-time `WelcomeSplash`). Connected users without platform membership (`is_platform_paid == false`) are prompted with `PlatformAdmissionModal` displaying the monthly and yearly price in ETH and the authorized treasury destination (plus `"Already paid? Paste your transaction hash"` via `PasteTxHash.tsx`).
+   - Access to the chat workspace is granted strictly after verified on-chain payment confirmation: at least the exact plan price in wei (no tolerance), on the active network (Ethereum Mainnet only on a production server), to the treasury address, from one of the member's wallets.
 2. **Free Groups & Payment Settings Grace Period**:
-   - All encrypted groups are free (`is_paid` is ignored/forced `False` across policy creation and updates; legacy `group_entry` transactions can still be verified into `payment_records` for admin refund tracking without unlocking paid-group gates).
+   - All encrypted groups are free and have no level, price or minimum-balance requirement (removed fields an older app sends are ignored; legacy `group_entry` transactions can still be verified into `payment_records` for admin refund tracking and unlock nothing).
    - Changing `PAYMENT_SETTING_KEYS` pauses new payments for `PAYMENT_UPDATE_LOCK_MINUTES` (default `5` min) while accepting in-flight payments under `payment_settings_previous` for `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` (default `30` min; Sepolia test ETH is never accepted once Mainnet is active).
 3. **Authoritative On-Chain Payment Verification**:
    - `eth_rpc.py` queries Ethereum Mainnet (`1`) or Sepolia (`11155111`) via JSON-RPC (`eth_getTransactionReceipt` + `eth_getTransaction`).
@@ -114,7 +112,7 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | **Open Public Chat** | **Public / Non-Confidential** (`PUBLIC` UI badge + `X-Chat-Room-Model: public-non-confidential`) | HTTPS/WSS transport; stored in `public_chat_messages` for public scrollback | Requires authenticated Paid Member (`_require_paid_member_ctx` on REST and `/ws/public-chat`, guest access removed); verified (`@username • VERIFIED`) badges, URI/burst spam guards, user block filtering, inline moderator removal, and user mutes/suspensions. **Presence**: `/ws/member-presence` authenticates signed-in Paid Members and binds `Active Live` to session `user:<user_id>` (excluding Admins and hidden-presence users; room header shows `{active_live} online now`). |
 | **Private 1-to-1 Chat** | **End-to-End Encrypted (E2EE)** | **Olm v2 Double Ratchet** (`@towns-protocol/vodozemac`), Ed25519 device bundles, 60-digit Safety Numbers + SAS | Server sees only opaque ciphertexts (`assert_zero_plaintext`). Enforces active sender/participant device ownership (`422 invalid_device_ciphertexts` / `403`, max `256` device entries), idempotent `message_id` retries (`replayed`), bidirectional `user_blocks`, opt-in read receipts, infinite cursor pagination (`after_seq`), and voluntary client-submitted abuse reports. |
-| **Encrypted Group Chat** | **End-to-End Encrypted (E2EE)** | **IETF RFC 9420 MLS** (`ts-mls`), TreeKEM epoch ratcheting, `AES-256-GCM` attachments | All groups are free; server enforces `group_access_policies` (`visibility`, `min_eth_balance_wei`) on invites, join requests, MLS `add` commits, and group posts, plus idempotent `message_id` retries (`replayed`) and `409 epoch_conflict` / `message_id_conflict` separation; MLS enforces cryptographic pre-join and post-removal secrecy. Infinite cursor pagination (`after_seq`). |
+| **Encrypted Group Chat** | **End-to-End Encrypted (E2EE)** | **IETF RFC 9420 MLS** (`ts-mls`), TreeKEM epoch ratcheting, `AES-256-GCM` attachments | All groups are free; server enforces `group_access_policies` (`visibility`, invitation) and account standing on invites, join requests, MLS `add` commits, and group posts, plus idempotent `message_id` retries (`replayed`) and `409 epoch_conflict` / `message_id_conflict` separation; MLS enforces cryptographic pre-join and post-removal secrecy. Infinite cursor pagination (`after_seq`). |
 
 ---
 
@@ -122,7 +120,7 @@ sequenceDiagram
 
 - **Database Layer**: Production connects to **Neon PostgreSQL** via `psycopg2.pool.ThreadedConnectionPool` (`DB_POOL_MIN=3`, `DB_POOL_MAX=10`) with liveness health checks (`SELECT 1` after `DB_POOL_VALIDATE_AFTER_SECS=25` idle seconds, plus retry on connect). If Neon credentials are unset in local development, it gracefully falls back to persistent **SQLite (`backend/local_dev.sqlite3`)** so data persists across restarts (refuses fallback in production unless `ALLOW_SQLITE_FALLBACK=1`).
 - **Keep-Alive & Non-Blocking Real-Time**: On Render/production, `app.py` runs periodic keep-alive threads for the web service (`GET /api/ping` every `KEEP_ALIVE_INTERVAL_SECS=600` s) and Neon PostgreSQL (`SELECT 1` every `NEON_KEEP_ALIVE_INTERVAL_SECS=240` s, under Neon's 5-minute auto-suspend), while `auth_cache` caches hot read-only send/receive lookups and WebSocket DB auth/identity checks run via `asyncio.to_thread(...)`.
-- **On-Demand RPC & Zero-RPC Health**: `GET /api/health` calls `eth_rpc.peek_rpc_health_status()` without triggering Ethereum RPC probes (probing runs at startup and on `/Admin456` overview via `get_cached_rpc_health_status()`, `RPC_HEALTH_TTL_SECS=30`). Minimum-ETH group checks (`verify_user_meets_group_policy`) refresh stale balances on demand on join/discovery (`BALANCE_REFRESH_SECS=600`, `60 s` per-member cooldown), never on login or group message sends.
+- **On-Demand RPC & Zero-RPC Health**: `GET /api/health` calls `eth_rpc.peek_rpc_health_status()` without triggering Ethereum RPC probes (probing runs at startup and on `/Admin456` overview via `get_cached_rpc_health_status()`, `RPC_HEALTH_TTL_SECS=30`). The RPC is used only to verify membership payments: never on login, joining a group or sending messages.
 - **Cold-Start, Smart Polling & Idle-Socket Recovery**: On initial load, `main.tsx` calls `warmUpBackend()` (`GET /api/health?deep=1`) to wake Render/Neon. `Chat.tsx` uses `/ws/e2ee` live state (`isE2EERealtimeLive()`) to poll every `30 s` as a safety net while connected and `4.5 s` only when disconnected, skipping hidden tabs (`visibilitychange`), caches DM peer/own devices briefly (`20 s`), and scopes WebSocket refreshes to the active conversation. If a pooled PostgreSQL connection drops (`OperationalError` / `InterfaceError` / `PoolError`), `app.py` flushes idle pool sockets (`purge_idle_connections()`) and responds with `HTTP 503` + `Retry-After: 1` (`retryable: true`) so `resilientFetch.ts` automatically retries idempotent `GET`/`HEAD`/`OPTIONS` calls (and `retryOn503` writes) with jittered backoff.
 - **Request-Body Size Limits & CORS Ordering**: `RequestBodyLimitMiddleware` (`app.py`) enforces per-route HTTP payload ceilings before body parsing, auth, or DB work—`8 MiB` for encrypted/public attachment uploads, `4 MiB` for DM/group encrypted sends and MLS commits, and `1 MiB` for all other routes—checking both declared `Content-Length` and chunked/streaming bodies (`413 Payload Too Large` / `400 Bad Request`). `CORSMiddleware` is registered outermost so `400`/`413`/`500`/`503` responses also include CORS headers, and allows `FRONTEND_URL` origins plus any local dev/preview port (`localhost`, `127.0.0.1`, `[::1]`) via `allow_origin_regex`.
 - **Commit-Ordered `seq` Cursors & Vault Speed**: On PostgreSQL, DM and group message inserts acquire a per-conversation/group transaction-scoped advisory lock (`pg_advisory_xact_lock` via `seq_order_lock_key`) inside the `INSERT` CTE and `run_migrations.py` enforces `CACHE 1` (`ensure_message_seq_cache_one()`) on `chat_dm_messages` and `chat_group_messages` sequences so `after_seq` cursors never skip concurrently committed messages. On the client, `e2eeVault.ts` shares one `IDBDatabase` connection per tab (`vaultTransaction`), caches the non-extractable master key, preloads decrypted messages in parallel batches (`200`), auto-retries vault startup (`3 s`–`30 s` backoff), and uses `retryMessageId` / `sendWithDeviceRefresh` (`chatSync.ts`) for safe retries.
@@ -131,10 +129,10 @@ sequenceDiagram
 
 ---
 
-## 6. Relational Database Schema Summary (`migrations/` 001 through 015)
+## 6. Relational Database Schema Summary (`migrations/` 001 through 016)
 
 - **Identity & Auth**: `chat_users` (`is_platform_paid`, `platform_paid_at`), `username_history`, `chat_user_wallets`, `wallet_change_history`, `chat_auth_challenges`, `chat_auth_sessions`
 - **E2EE Key Material & Envelopes**: `chat_devices`, `chat_one_time_prekeys`, `chat_mls_key_packages`, `chat_dm_messages` (with `idx_dm_sender_seq` and `idx_dm_recipient_seq`), `chat_dm_receipts`, `chat_groups`, `chat_group_members`, `chat_group_commits`, `chat_group_welcomes`, `chat_group_messages`, `chat_attachments`, `chat_identity_events`
-- **Admission, Subscriptions & Grants**: `payment_records` (authoritative verified on-chain payments with `purpose` and `target_id`), `member_subscriptions` (`009`–`010`), `access_grants` (`014`), `platform_settings` (including `payments_updating_until` and `payment_settings_previous`), `group_access_policies` (`visibility`, `min_eth_balance_wei`; legacy fee columns unused), `wallet_balance_snapshots`
+- **Admission, Subscriptions & Grants**: `payment_records` (authoritative verified on-chain payments with `purpose` and `target_id`), `member_subscriptions` (`009`–`010`), `access_grants` (`014`), `platform_settings` (including `payments_updating_until` and `payment_settings_previous`), `group_access_policies` (`visibility`, `require_invitation`; legacy fee, level and minimum-balance columns unused), `wallet_balance_snapshots` (legacy, unused; dropped by deferred migration `017`)
 - **Public Chat, Chat Features, Support & Read Markers**: `public_chat_messages`, `public_chat_attachments` (`011`), `public_chat_replies` (`013`), `chat_read_markers` (`012`), `chat_message_pins`, `chat_disappearing`, `chat_group_settings`, `chat_conversation_prefs`, `public_chat_reactions`, `user_blocks`, `group_join_requests`, `support_threads`, `support_messages` (`008`)
 - **Governance & Moderation**: `admin_roles`, `message_reports`, `moderation_actions`, `audit_logs` (`entity_id` widened to `VARCHAR(128)` in `015`)

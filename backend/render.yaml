@@ -4,8 +4,14 @@ services:
     env: python
     region: singapore
     buildCommand: pip install -r requirements.txt && python run_migrations.py
+    # ONE process, ONE instance: live sockets, presence, rate limits and the session cache are held in
+    # this process's memory (see DEPLOYMENT.md "Single-instance limits"). Do not add --workers.
     startCommand: uvicorn app:app --host 0.0.0.0 --port 10000 --no-access-log
-    plan: free
+    # Paid plan for production (the free plan sleeps after 15 minutes and restarts often). Editing this
+    # line does NOT change the plan of a service that already exists: change it in the Render dashboard.
+    plan: starter
+    numInstances: 1
+    healthCheckPath: /api/health
     envVars:
       - key: PORT
         value: "10000"

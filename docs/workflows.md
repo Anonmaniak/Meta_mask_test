@@ -31,8 +31,8 @@ sequenceDiagram
 
     alt User has NOT paid platform admission fee (is_platform_paid == false)
         UI->>API: GET /api/platform/pricing
-        API-->>UI: { platform_entry_fee_usd, platform_entry_fee_eth, eth_usd_price, rate_source, authorized_payment_destination }
-        UI->>User: Displays PlatformAdmissionModal (USD fee converted to live ETH)
+        API-->>UI: { price_configured, plans: { monthly: {eth, wei}, yearly: {eth, wei} }, authorized_payment_destination }
+        UI->>User: Displays PlatformAdmissionModal (monthly or yearly price in ETH; yearly = 12 x)
         User->>User: MetaMask eth_sendTransaction to authorized treasury destination
         User-->>UI: Returns tx_hash (saved in localStorage while confirming)
         UI->>API: POST /api/platform/payments/verify { tx_hash, purpose: "platform_entry" }
@@ -107,10 +107,10 @@ Groups are created and managed directly inside the **Chats** console (all groups
 
 1. **Group Creation via `+Add`**:
    - A connected member clicks **`+Add` → Create Group**.
-   - The creator enters a group name, optional description, privacy setting (`invite_only` or `public`), optional minimum ETH balance policy, and initial members.
+   - The creator enters a group name, optional description, privacy setting (`invite_only` or `public`), and initial members.
    - The client creates a local MLS group (`epoch = 0`), claims MLS `KeyPackage`s for all selected members and the creator's secondary devices, and atomically registers the group (`POST /api/e2ee/groups`) and submits the Epoch 1 `Add` Commit with encrypted `Welcome` packages.
-2. **Access Policies (Minimum ETH Balance & Visibility)**:
-   - Groups are always free of entry fees; group admins can configure `visibility` (`public` vs `invite_only`) and optional `min_eth_balance_wei` checked when joining.
+2. **Access Policies (Visibility & Invitation)**:
+   - Groups are free and have no price, level or minimum-balance requirement; group admins configure `visibility` (`public` vs `invite_only`) and whether joining needs an invitation.
 3. **Discovery & Join Requests**:
    - Public discoverable groups appear under **Browse Groups** (`GET /api/platform/groups/discover`).
    - Eligible users submit join requests (`POST /api/platform/groups/{group_id}/join-request`; invite links were removed).

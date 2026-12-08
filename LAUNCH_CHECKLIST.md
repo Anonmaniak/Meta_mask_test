@@ -1,46 +1,30 @@
-# Zyphra launch checklist
+# Zyphra production checklist (final release)
 
-Work top to bottom. Items marked **(blocker)** stop the app from working, or lose data, if skipped.
+Work top to bottom; **(B)** = blocker. Details and exact steps: `backend/DEPLOYMENT.md` (section numbers in brackets). Nothing here is done automatically, and no step has been performed by the release work.
 
-## 1. Code into GitHub (blocker)
-Render builds from GitHub `main`. At scan time the repository's last commit was the first platform push;
-70 modified, 50 new and 17 deleted files were not committed. New files the server imports include
-`backend/chat_features_db.py`, `read_markers_db.py`, `public_attachments_db.py`, `capacity.py` and
-`backend/migrations/009` to `015`. Pushing only the changed files makes the server crash at start.
-- `git add -A` then check `git status` lists **no** `.env` and no `*.sqlite3` (both are ignored), commit, push.
+## Before deploying
+- [ ] (B) Credentials rotated: Neon password, the 3 Alchemy RPC keys, `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` [8.1]. New values only in Render / Vercel dashboards.
+- [ ] (B) Live hosting confirmed in the dashboards: frontend on Vercel serving `zyphra.in`; API service on Render in Singapore [intro].
+- [ ] (B) Render service on a paid instance (Starter or above), one instance, no `--workers` [5].
+- [ ] (B) Neon history window checked; restore point noted or snapshot taken [8.2, 11].
+- [ ] (B) Read-only checks run in Neon: `schema_migrations` list and the legacy paid-group count [7].
+- [ ] `migrations/` holds `001`-`016` only; `017` and `018` stay in `migrations/deferred/` [7].
+- [ ] Production env: `FRONTEND_URL` lists every real site address (no localhost); `APP_DOMAIN=zyphra.in`; Mainnet RPC set; **no** `ALLOW_TESTNET_PAYMENTS`, `ALLOW_SQLITE_FALLBACK`, `TESTING`, `ENABLE_API_DOCS`, `RPC_URL_SEPOLIA`; old USD variables deleted [5].
+- [ ] (B) Draft Terms, Privacy and Refund pages completed and approved by you / a lawyer; every `[OWNER TO CONFIRM: ...]` filled in, and the "Draft for review" notice removed (`frontend/src/legal/legalContent.ts`).
 
-## 2. Secrets (blocker)
-The project zip has contained `backend/.env` with real values (database password, admin password, RPC keys).
-- Rotate the Neon database password, set a new `ADMIN_LOGIN_PASSWORD` (`python backend/generate_admin_credentials.py`), regenerate paid RPC keys.
-- Never zip or share `.env` again.
+## Staging
+- [ ] Separate Neon project; staging Render service from branch `staging` with `ALLOW_TESTNET_PAYMENTS=true`; Vercel Preview with the staging API [2, 8.3-8.6].
+- [ ] Health deep check healthy on PostgreSQL; migrations `001`-`016` applied [8.5].
+- [ ] Browser journey A-O passed [9].
+- [ ] Sepolia payment activates membership once; re-submitting the hash adds no time [8.8].
 
-## 3. Render (backend)
-- Environment: `NEON_DATABASE_URL` (Neon pooled URL), `FRONTEND_URL` (every site address, comma-separated,
-  e.g. `https://zyphra.in,https://www.zyphra.in`), `RPC_URL_MAINNET` (+ `RPC_URL_MAINNET_FALLBACK`),
-  `ADMIN_WALLET_ADDRESSES`, `ADMIN_LOGIN_ID`, `ADMIN_LOGIN_PASSWORD`. Do **not** set `ENABLE_API_DOCS`,
-  `ALLOW_SQLITE_FALLBACK` or `TESTING`.
-- New safety: on Render the server now **refuses to start** without a reachable PostgreSQL (it used to fall
-  back to a local file that Render wipes on every deploy). A failed deploy here means: fix the database URL.
-- Plan: the free plan sleeps after 15 minutes without traffic and restarts often; first visitors then wait
-  30 to 60 s. For paying members use at least the Starter plan (single instance; do not add workers or
-  instances, real-time and caches run in one process).
-- Check `https://<service>.onrender.com/api/health?deep=1`: `"storage": "postgresql"`, `"database": "ok"`.
+## Production
+- [ ] (B) Merge to `main`; build log shows `016` applied once; health deep check healthy [8.10-8.11].
+- [ ] (B) Vercel Production `VITE_BACKEND_URL` = production API (`https://`), redeployed [8.12].
+- [ ] (B) `/Admin456`: monthly ETH price, treasury address (checked character by character), Active network = Ethereum Mainnet [10].
+- [ ] (B) Browser check: sign-in, live DM, group, members' room, policy pages [8.13].
+- [ ] (B) One small real Mainnet payment, activated exactly once [10, 8.15].
 
-## 4. Vercel (frontend) (blocker)
-- Set `VITE_BACKEND_URL=https://<service>.onrender.com/api`, then redeploy. The build now **stops** if it is
-  missing (the app would otherwise call its own site and fail for everyone).
-
-## 5. Admin456 settings before taking money (blocker)
-- Platform Settings: **Treasury Destination Address** (your wallet), **Active network: Ethereum Mainnet**
-  (default is Sepolia testnet), monthly / yearly prices. The server log prints `[CONFIG]` lines until done.
-- Make one small real payment yourself and confirm it verifies.
-
-## 6. Keep-alive
-- GitHub repo secret `RENDER_BACKEND_HEALTH_URL` = `https://<service>.onrender.com/api/health` (the
-  workflow pings every 5 minutes; GitHub may delay or pause scheduled runs, so do not rely on it alone).
-
-## 7. Before announcing
-- Terms of Service, Privacy Policy and refund policy pages (none exist in the app yet; you take payments).
-- Two-account staging run: sign in, pay, DM, group add + Accept, reactions, edit, delete, poll, pin,
-  timer, announcement mode, mute, typing, room mentions, admin banner, free access.
-- Neon: confirm backups / point-in-time restore on your plan.
+## Keep in mind
+- One backend instance only [13]. Rollback: Vercel *Promote* previous, Render *Rollback* previous; database changes need a Neon restore [12].
+- Optional keep-alive: GitHub secret `RENDER_BACKEND_HEALTH_URL` for `.github/workflows/keepalive-render.yml` (not needed on a paid instance, which does not sleep).

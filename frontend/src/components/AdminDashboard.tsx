@@ -12,7 +12,8 @@ import {
   X,
   Megaphone,
 } from 'lucide-react';
-import { formatAddress, formatEth } from '../services/web3';
+import { formatAddress } from '../services/web3';
+import { yearlyFromMonthlyEth } from '../services/ethAmount';
 import { AdminSupportInbox } from './AdminSupportInbox';
 import { AdminFreeAccess } from './AdminFreeAccess';
 import { AdminDashboardSkeleton } from './Skeleton';
@@ -22,7 +23,6 @@ import {
   fetchAdminUsers,
   inspectAdminUser,
   moderateAdminUser,
-  triggerAdminUserBalanceVerify,
   setAdminUserRole,
   fetchAdminGroups,
   adminDeleteGroup,
@@ -414,7 +414,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
                   <th style={{ padding: '8px' }}>Member ID</th>
                   <th style={{ padding: '8px' }}>@Username</th>
                   <th style={{ padding: '8px' }}>Primary Wallet</th>
-                  <th style={{ padding: '8px' }}>Balance</th>
                   <th style={{ padding: '8px' }}>Status</th>
                   <th style={{ padding: '8px' }}>Actions</th>
                 </tr>
@@ -430,9 +429,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
                     </td>
                     <td style={{ padding: '8px', fontFamily: 'ui-monospace, monospace' }}>
                       {u.primary_wallet ? formatAddress(u.primary_wallet, 4) : '—'}
-                    </td>
-                    <td style={{ padding: '8px', fontWeight: 700 }}>
-                      {formatEth(u.qualifying_balance_wei || '0', 3)} ETH
                     </td>
                     <td style={{ padding: '8px' }}>
                       <span className="audit-status" title={u.suspension_reason || ''}>
@@ -460,24 +456,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
                         }}
                       >
                         Inspect
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-outline"
-                        style={{ padding: '3px 8px', fontSize: '0.9rem' }}
-                        onClick={async () => {
-                          try {
-                            const res = await triggerAdminUserBalanceVerify(u.user_id, undefined, adminToken);
-                            setStatusMsg(
-                              `Verified balance for ${u.user_id.slice(0, 10)}: ${formatEth(res.user.qualifying_balance_wei || '0', 3)} ETH`
-                            );
-                            loadAdminData();
-                          } catch (err: any) {
-                            setError(err?.message || 'RPC balance verify failed');
-                          }
-                        }}
-                      >
-                        Check balance
                       </button>
                       <button
                         type="button"
@@ -1044,7 +1022,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
             </div>
           </section>
 
-          {/* Direct Platform Admission Paywall & ETH USD Valuation */}
+          {/* Membership price (ETH), payment network and treasury address */}
           <section className="admin-settings-panel">
             <div className="admin-settings-section-head" style={{ borderBottomColor: 'var(--border-subtle)' }}>
               <ShieldCheck size={16} /> Membership, Pricing &amp; Payments
@@ -1086,81 +1064,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
                   onChange={(e) => setSettings({ ...settings, authorized_payment_destination: e.target.value.trim() })}
                 />
                 <div className="admin-settings-hint">
-                  All membership and paid-group ETH transfers must be sent to this address.
+                  All membership payments must be sent to this address.
                 </div>
               </div>
             </div>
 
             <div className="admin-settings-grid admin-settings-grid--two">
               <div className="admin-settings-field">
-                <label className="admin-settings-label">Monthly price (USD $)</label>
+                <label className="admin-settings-label" htmlFor="admin-monthly-eth">Monthly membership price (ETH)</label>
                 <input
-                  type="number"
+                  id="admin-monthly-eth"
+                  type="text"
+                  inputMode="decimal"
                   className="admin-settings-input"
-                  min={0}
-                  step="0.5"
-                  value={settings.platform_entry_fee_usd ?? 0}
-                  onChange={(e) => setSettings({ ...settings, platform_entry_fee_usd: Number(e.target.value) })}
+                  placeholder="for example 0.05"
+                  value={settings.membership_monthly_fee_eth ?? ''}
+                  onChange={(e) => setSettings({ ...settings, membership_monthly_fee_eth: e.target.value.trim() })}
                 />
-                <div className="admin-settings-hint">0 = free for everyone.</div>
-              </div>
-
-              <div className="admin-settings-field">
-                <label className="admin-settings-label">Yearly price (USD $)</label>
-                <input
-                  type="number"
-                  className="admin-settings-input"
-                  min={0}
-                  step="0.5"
-                  value={settings.platform_yearly_fee_usd ?? 0}
-                  onChange={(e) => setSettings({ ...settings, platform_yearly_fee_usd: Number(e.target.value) })}
-                />
-                <div className="admin-settings-hint">0 = automatic (12 &times; monthly).</div>
-              </div>
-
-              <div className="admin-settings-field">
-                <label className="admin-settings-label">ETH price source</label>
-                <select
-                  className="admin-settings-input"
-                  value={(settings.use_live_eth_price ?? true) ? 'live' : 'fixed'}
-                  onChange={(e) => setSettings({ ...settings, use_live_eth_price: e.target.value === 'live' })}
-                >
-                  <option value="live">Live market rate (recommended)</option>
-                  <option value="fixed">Fixed rate below</option>
-                </select>
-                <div className="admin-settings-hint">How USD prices are quoted in ETH.</div>
-              </div>
-
-              <div className="admin-settings-field">
-                <label className="admin-settings-label">
-                  {(settings.use_live_eth_price ?? true) ? 'Backup price of 1 ETH (USD)' : 'Price of 1 ETH (USD)'}
-                </label>
-                <input
-                  type="number"
-                  className="admin-settings-input"
-                  value={settings.eth_usd_price ?? 2500}
-                  onChange={(e) => setSettings({ ...settings, eth_usd_price: Number(e.target.value) })}
-                />
-                <div className="admin-settings-hint">
-                  {(settings.use_live_eth_price ?? true)
-                    ? 'Used if the live price feed is unavailable.'
-                    : 'Fixed conversion rate for all quotes.'}
-                </div>
+                <div className="admin-settings-hint">0 = free for everyone. A year costs exactly 12 &times; this.</div>
               </div>
             </div>
 
             <div className="admin-settings-summary">
-              Members pay ${Number(settings.platform_entry_fee_usd ?? 0).toFixed(2)}/month or $
-              {(Number(settings.platform_yearly_fee_usd ?? 0) > 0
-                ? Number(settings.platform_yearly_fee_usd)
-                : Number(settings.platform_entry_fee_usd ?? 0) * 12
-              ).toFixed(2)}
-              /year (their choice), converted to ETH at payment time
-              {(settings.use_live_eth_price ?? true)
-                ? ' using the live market rate.'
-                : ` at a fixed $${Number(settings.eth_usd_price ?? 2500).toFixed(0)} per ETH (~${(
-                  (Number(settings.platform_entry_fee_usd ?? 0) || 0) / (Number(settings.eth_usd_price ?? 2500) || 1)
-                ).toFixed(5)} ETH).`}
+              {(() => {
+                const raw = settings.membership_monthly_fee_eth;
+                if (raw === undefined || raw === null || String(raw).trim() === '') {
+                  return 'No price is set yet: nobody can pay, and membership is not free. Enter the monthly price in ETH.';
+                }
+                const yearly = yearlyFromMonthlyEth(String(raw));
+                if (yearly === null) return 'Enter the price as a plain ETH amount, for example 0.05.';
+                if (yearly === '0') return 'Membership is free for everyone.';
+                return `Members pay ${String(raw).trim()} ETH for 30 days, or ${yearly} ETH for 365 days (their choice). Payments are checked on-chain.`;
+              })()}
             </div>
           </section>
 
@@ -1249,8 +1184,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
               </button>
             </div>
 
-            {/* WALLET & PAYMENT DIAGNOSTIC VIEW */}
-            {inspectedUser.qualification_status && (
+            {/* MEMBERSHIP & PAYMENT DIAGNOSTIC VIEW */}
+            {inspectedUser.membership && (
               <div
                 style={{
                   marginTop: '12px',
@@ -1261,21 +1196,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
                 }}
               >
                 <div style={{ fontWeight: 600, fontSize: '0.85rem', marginBottom: '8px' }}>
-                  Wallet &amp; Payment Diagnostics
+                  Membership &amp; Payments
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '8px', fontSize: '0.86rem' }}>
                   <div style={{ padding: '6px 8px', background: 'var(--bg-main)', borderRadius: '6px' }}>
-                    <div style={{ color: 'var(--text-muted)' }}>Verified Balance</div>
-                    <div style={{ fontWeight: 700 }}>{inspectedUser.qualification_status.wallet_balance_eth} ETH</div>
+                    <div style={{ color: 'var(--text-muted)' }}>Member access</div>
+                    <div style={{ fontWeight: 700 }}>{inspectedUser.membership.is_platform_paid ? 'Active' : 'None'}</div>
+                  </div>
+                  <div style={{ padding: '6px 8px', background: 'var(--bg-main)', borderRadius: '6px' }}>
+                    <div style={{ color: 'var(--text-muted)' }}>Paid until</div>
+                    <div style={{ fontWeight: 700 }}>{formatDate(inspectedUser.membership.subscription?.paid_until)}</div>
                   </div>
                   <div style={{ padding: '6px 8px', background: 'var(--bg-main)', borderRadius: '6px' }}>
                     <div style={{ color: 'var(--text-muted)' }}>Verified Payments</div>
-                    <div style={{ fontWeight: 700 }}>{inspectedUser.qualification_status.verified_payments_eth} ETH</div>
+                    <div style={{ fontWeight: 700 }}>{inspectedUser.membership.verified_payments_eth} ETH</div>
                   </div>
                   <div style={{ padding: '6px 8px', background: 'var(--bg-main)', borderRadius: '6px' }}>
                     <div style={{ color: 'var(--text-muted)' }}>Pending Payments</div>
-                    <div style={{ fontWeight: 700 }}>{inspectedUser.qualification_status.pending_payments_count}</div>
+                    <div style={{ fontWeight: 700 }}>{inspectedUser.membership.pending_payments_count}</div>
                   </div>
                 </div>
               </div>

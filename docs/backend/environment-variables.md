@@ -11,23 +11,20 @@ This document details all environment variables used by the **Zyphra.in** Chat P
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `NEON_DATABASE_URL` | **Yes (Prod)** | `:memory:` SQLite in tests | Neon PostgreSQL TLS connection URI (`postgresql://user:pass@host/neondb?sslmode=require`; also accepts `DATABASE_URL` / `POSTGRES_URL` aliases). |
-| `FRONTEND_URL` | **Yes (Prod)** | `https://zyphra.in` (+ local dev regex) | Comma-separated whitelisted CORS origins; first entry is also used as the SIWE `APP_URI`. Local dev/preview origins (`localhost`, `127.0.0.1`, `[::1]` on any port) are additionally allowed via `_LOCAL_DEV_ORIGIN_REGEX`. |
+| `FRONTEND_URL` | **Yes (Prod)** | `https://zyphra.in` | Comma-separated site origins. In production this is the **only** allowlist for CORS and for WebSocket handshakes (exact scheme + host + port, `origin_policy.py`); localhost is refused there. In development, `localhost` / `127.0.0.1` / `[::1]` on any port are also allowed. The first entry is the SIWE `APP_URI`. |
+| `RENDER` / `ENVIRONMENT` | Auto / Optional | - | Production mode when `RENDER` is `1`/`true`/`yes` (Render sets it) or `ENVIRONMENT=production`: origin lock, Mainnet-only payments, no SQLite fallback. |
+| `ALLOW_TESTNET_PAYMENTS` | **Staging only** | unset | On a production-mode server, lets Sepolia payments grant membership. Set only on a staging server with its own database; never on production. |
 | `APP_DOMAIN` | No | `zyphra.in` | Expected domain validated in EIP-4361 Sign-In with Ethereum challenges (`localhost` / `127.0.0.1` also accepted in dev). |
 | `PORT` | No | `10000` | Port for Uvicorn ASGI HTTP & WebSocket server. |
-| `RPC_URL_MAINNET` | Recommended | None | Primary read-only Ethereum Mainnet JSON-RPC endpoint (`chain_id = 1`, `eth_getBalance` + `eth_blockNumber`), used when Admin `Active Ethereum Network` (`default_balance_chain_id`) is `1`. |
+| `RPC_URL_MAINNET` | Recommended | None | Primary read-only Ethereum Mainnet JSON-RPC endpoint (`chain_id = 1`) used to verify membership payments when Admin `Active Ethereum Network` is Mainnet. |
 | `RPC_URL_MAINNET_FALLBACK` | Optional | None | Automatic failover Ethereum Mainnet JSON-RPC endpoint (e.g., `https://ethereum-rpc.publicnode.com`). |
-| `RPC_URL_SEPOLIA` | Recommended | None | Read-only Ethereum Sepolia Testnet JSON-RPC endpoint (`chain_id = 11155111`), used when Admin `Active Ethereum Network` (`default_balance_chain_id`) is `11155111`. |
-| _(removed)_ `EXPECTED_CHAIN_ID`, `AUTHORIZED_PAYMENT_DESTINATION`, `PLATFORM_ENTRY_FEE_USD` | - | - | No longer environment variables. Active network, treasury wallet and membership price are managed only in Admin `/Admin456` -> Platform Settings (stored in the database, audit-logged). Payments are accepted only on the active network. |
-| `PAYMENT_PRICE_TOLERANCE_PCT` | Optional | `5` | Allowed ETH/USD price movement (%) between quote and on-chain payment confirmation. |
-| `ETH_USD_PRICE` | Optional | `2500.0` | Fixed/fallback 1 ETH to USD rate used when live pricing is disabled or all live sources fail. Editable in `/Admin456`. |
-| `ETH_PRICE_CACHE_SECS` | Optional | `60` | Cache TTL (seconds) for live Coinbase/Kraken ETH/USD spot quotes in `price_oracle.py`. |
-| `ETH_PRICE_STALE_OK_SECS` | Optional | `3600` | Max age (seconds) a last-known live ETH/USD quote may still be served if upstream price APIs are unreachable. |
-| `PLATFORM_ENTRY_FEE_ETH` | Legacy / Optional | `0.01` | Legacy ETH-denominated entry fee fallback retained for backward compatibility with older databases. |
-| `DB_POOL_MIN` / `DB_POOL_MAX` | Optional | `3` / `10` | Minimum and maximum PostgreSQL connections maintained in `chat_db` `ThreadedConnectionPool`. |
+| `RPC_URL_SEPOLIA` | Staging / dev | None | Read-only Ethereum Sepolia Testnet JSON-RPC endpoint (`chain_id = 11155111`), used when Admin `Active Ethereum Network` (`default_balance_chain_id`) is `11155111`. Not needed on production, which takes Mainnet payments only. |
+| `RPC_URL` | Legacy | None | Fallback endpoint for either network. Every endpoint is checked with `eth_chainId`; one that serves the wrong network is never used for payment checks. |
+| _(removed)_ `EXPECTED_CHAIN_ID`, `AUTHORIZED_PAYMENT_DESTINATION`, `PLATFORM_ENTRY_FEE_USD`, `PLATFORM_ENTRY_FEE_ETH`, `ETH_USD_PRICE`, `ETH_PRICE_CACHE_SECS`, `ETH_PRICE_STALE_OK_SECS`, `PAYMENT_PRICE_TOLERANCE_PCT`, `BALANCE_REFRESH_SECS` | - | - | No longer read. The active network, treasury wallet and the monthly membership price in ETH are set in `/Admin456` (Platform Settings). Delete these from Render and `backend/.env` if present. |
+| `DB_POOL_MIN` / `DB_POOL_MAX` | Optional | `3` / `10` (`20` when the capacity limit is 1,000+ or off) | Minimum and maximum PostgreSQL connections maintained in `chat_db` `ThreadedConnectionPool`. |
 | `DB_POOL_VALIDATE_AFTER_SECS` | Optional | `25` | Idle duration (seconds) after which a pooled PostgreSQL connection is validated with `SELECT 1`. |
 | `DB_CONNECT_RETRIES` | Optional | `4` | Retry attempts when establishing initial Neon PostgreSQL connections. |
 | `AUTH_CACHE_TTL_SEC` | Optional | `30` | In-memory TTL (seconds) for session/user/settings/group/policy lookups (`0` disables; invalidated immediately on writes). |
-| `BALANCE_REFRESH_SECS` | Optional | `600` | Age threshold (seconds) before a failed minimum-ETH group policy check triggers an on-demand RPC balance refresh (`60 s` per-user cooldown; never runs at login or per message send). |
 | `RENDER_EXTERNAL_URL` | Optional | `""` | Base URL (injected automatically on Render) for periodic self `/api/ping` keep-alive pings on Render. |
 | `KEEP_ALIVE_INTERVAL_SECS` | Optional | `600` | Interval in seconds between Render self-pings (default `600` = 10 minutes; minimum `60`). |
 | `KEEP_ALIVE_ENABLED` | Optional | Auto on `RENDER` | Explicitly enable (`1`) or disable (`0`) the self-ping background loops. |
@@ -54,7 +51,7 @@ This document details all environment variables used by the **Zyphra.in** Chat P
 # Neon PostgreSQL Connection String (falls back to in-memory SQLite in dev/tests)
 NEON_DATABASE_URL=postgresql://user:password@your-neon-host/neondb?sslmode=require
 
-# Ethereum RPC Providers (used strictly for server-side balance verification)
+# Ethereum RPC Providers (used strictly for server-side payment verification)
 RPC_URL_MAINNET=https://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY
 RPC_URL_MAINNET_FALLBACK=https://ethereum-rpc.publicnode.com
 RPC_URL_SEPOLIA=https://eth-sepolia.g.alchemy.com/v2/YOUR_API_KEY
@@ -73,9 +70,6 @@ ADMIN_TOKEN=replace_with_high_entropy_random_secret_min_24_chars
 ADMIN_LOGIN_ID=replace_with_admin_login_id
 ADMIN_LOGIN_PASSWORD=replace_with_strong_admin_password
 
-# Platform Admission Fee in ETH (default: 0.01 ETH) and ETH USD Valuation Rate (default: $2,500)
-PLATFORM_ENTRY_FEE_ETH=0.01
-ETH_USD_PRICE=2500.0
 
 # Server Port
 PORT=10000
@@ -85,7 +79,7 @@ PORT=10000
 
 ## 3. Operational Security Notes
 
-1. **No Chat/Escrow Private Keys Required**: Never place user or custodial wallet private keys in `backend/.env`. All balance checks are strictly read-only JSON-RPC calls.
+1. **No Chat/Escrow Private Keys Required**: Never place user or custodial wallet private keys in `backend/.env`. Payment checks are strictly read-only JSON-RPC calls.
 2. **Database TLS**: Always include `?sslmode=require` on `NEON_DATABASE_URL` in staging and production.
 3. **Explicit CORS Origins**: Enumerate exact origins in `FRONTEND_URL` rather than `*` so authenticated `HttpOnly` session cookies (`zyphra_session`) remain strictly scoped.
 4. **Server-Only `/Admin456` Credentials**: Keep `ADMIN_LOGIN_ID` and `ADMIN_LOGIN_PASSWORD` exclusively in `backend/.env` or hosting secret managers—never in `frontend/.env` (`VITE_*` variables are exposed to browsers)—and rotate any local development password to a strong secret before deploying.

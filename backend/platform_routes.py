@@ -3,10 +3,10 @@ Unified Chat Platform API Router (`/api/platform/*` & `/ws/public-chat`).
 
 Covers:
 1. Open Public Chat (readable feed, configurable guest policy, edit/delete, URL safety, WS broadcast)
-2. Username Search Directory, Extended Profiles, Identity/Wallet/Level History, User Blocks,
+2. Username Search Directory, Extended Profiles, Identity/Wallet History, User Blocks,
    Optional DM Read Receipts & Abuse Reporting
-3. Configurable Wallet-Based Levels (starting at Level 7) & Server-Side Ethereum RPC Balance Verification
-4. Group Access Policies (`min_eth_balance_wei`, `visibility`, paid/free), Invite Links,
+3. Paid Membership: one ETH price, server-side verification of the payment transaction
+4. Group Access Policies (`visibility`, invitation), Invite Links,
    Public Group Discovery, Policy-Gated Join Requests & Leave Group
 5. Role-Based Admin Console (`superadmin`, `moderator`) & Immutable Audit Logs
 """
@@ -18,7 +18,7 @@ import hashlib
 import secrets
 import logging
 import time
-from decimal import Decimal, InvalidOperation
+
 from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger("platform_routes")
@@ -54,6 +54,7 @@ from e2ee_routes import (
     _check_rate_limit,
     _schedule_ws_notify,
     schedule_public_ws_broadcast,
+    schedule_close_ended_sessions,
     realtime_hub,
     get_optional_session,
     require_authenticated_session,
@@ -278,10 +279,6 @@ class AbuseReportCreateRequest(StrictModel):
     message_id: Optional[str] = Field(None, max_length=64)
 
 
-class VerifyBalanceRequest(StrictModel):
-    chain_id: Optional[int] = Field(None, ge=1)
-
-
 class PaymentVerifyRequest(StrictModel):
     transaction_reference: str = Field(..., min_length=10, max_length=128)
     chain_id: Optional[int] = Field(None, ge=1)
@@ -293,26 +290,20 @@ class PaymentVerifyRequest(StrictModel):
 
 
 class GroupPolicyUpdateRequest(StrictModel):
-    model_config = {"extra": "ignore"}  # older app versions may still send the removed avatar_url / min_level
+    # Older app versions may still send removed fields (avatar_url, min_level, a minimum ETH balance,
+    # a group price): they are accepted and ignored. Groups have no price or balance requirement.
+    model_config = {"extra": "ignore"}
     description: str = Field("", max_length=500)
     visibility: str = Field("invite_only", pattern=r"^(public|invite_only)$")
-    min_eth_balance_wei: Optional[str] = Field(None, pattern=r"^[0-9]{1,36}$")
-    min_eth_balance_eth: Optional[str] = Field(None, max_length=32)
     require_invitation: bool = True
-    # None = "not sent": keep the group's current paid status / legacy fee. (A missing field used to
-    # default to False, so a superadmin saving only the description in the app made a paid group free.)
-    is_paid: Optional[bool] = None
-    entry_fee_eth: Optional[str] = Field(None, max_length=32)  # legacy fixed-ETH fee
-    entry_fee_usd: Optional[float] = Field(None, ge=0, le=100000)  # MONTHLY price in USD
-    entry_fee_yearly_usd: Optional[float] = Field(None, ge=0, le=1000000)  # YEARLY price in USD (0 = 12 x monthly)
+
+
+# The monthly membership price as the admin types it, in ETH ("0.05"): at most 18 decimals.
+ETH_AMOUNT_PATTERN = r"^[0-9]{1,6}(\.[0-9]{1,18})?$"
 
 
 class AdminPricingUpdateRequest(StrictModel):
-    platform_entry_fee_usd: Optional[float] = Field(None, ge=0, le=100000)
-    platform_yearly_fee_usd: Optional[float] = Field(None, ge=0, le=1000000)
-    use_live_eth_price: Optional[bool] = None
-    platform_entry_fee_eth: Optional[str] = Field(None, max_length=32)  # legacy, ignored for pricing
-    eth_usd_price: Optional[float] = Field(None, gt=0)
+    membership_monthly_fee_eth: Optional[str] = Field(None, max_length=26, pattern=ETH_AMOUNT_PATTERN)
     authorized_payment_destination: Optional[str] = Field(None, max_length=64)
 
 
@@ -364,12 +355,8 @@ class AdminSettingsUpdateRequest(BaseModel):
     username_reservation_days: Optional[int] = Field(None, ge=0, le=365)
     default_balance_chain_id: Optional[int] = Field(None, ge=1)
     authorized_payment_destination: Optional[str] = Field(None, max_length=42)
-    # Membership pricing (previously silently dropped by this model, so the admin
-    # dashboard could never actually change the fee)
-    platform_entry_fee_usd: Optional[float] = Field(None, ge=0, le=100000)  # MONTHLY membership price
-    platform_yearly_fee_usd: Optional[float] = Field(None, ge=0, le=1000000)  # YEARLY price (0 = 12 x monthly)
-    use_live_eth_price: Optional[bool] = None
-    eth_usd_price: Optional[float] = Field(None, gt=0)
+    # MONTHLY membership price in ETH; a year costs exactly 12 x this. "0" = membership is free.
+    membership_monthly_fee_eth: Optional[str] = Field(None, max_length=26, pattern=ETH_AMOUNT_PATTERN)
     # Banner at the top of the app for everyone ("" removes it)
     announcement_text: Optional[str] = Field(None, max_length=280)
     announcement_level: Optional[str] = Field(None, pattern=r"^(info|warning)$")
@@ -378,42 +365,6 @@ class AdminSettingsUpdateRequest(BaseModel):
 
 class PaymentDestinationUpdateRequest(StrictModel):
     destination_address: str = Field(..., min_length=42, max_length=42)
-
-
-def _eth_or_wei_to_wei_str(
-    wei_str: Optional[str], eth_str: Optional[str], field_label: str = "ETH requirement"
-) -> str:
-    if wei_str is not None and str(wei_str).strip() != "":
-        s = str(wei_str).strip()
-        try:
-            val = int(s)
-            if val < 0:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"{field_label} cannot be negative",
-                )
-            return str(val)
-        except (ValueError, TypeError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid {field_label} value: {wei_str}",
-            ) from exc
-    if eth_str is not None and str(eth_str).strip() != "":
-        s = str(eth_str).strip()
-        try:
-            dec = Decimal(s)
-            if dec < 0:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"{field_label} cannot be negative",
-                )
-            return str(int(Web3.to_wei(dec, "ether")))
-        except (InvalidOperation, ValueError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid {field_label} value: {eth_str}",
-            ) from exc
-    return "0"
 
 
 # ============================================================================
@@ -671,7 +622,6 @@ def post_open_public_chat_message(
             author_user_id=user["user_id"],
             guest_id=None,
             display_name=disp,
-            author_level=int(user.get("current_level") or 7),
             is_guest=False,
             reply_to_message_id=reply_to_id,
         )
@@ -854,6 +804,7 @@ async def open_public_chat_websocket(websocket: WebSocket):
     member_ident = f"user:{sess_uid}"
 
     realtime_hub.register_public(websocket, member_ident=member_ident)
+    realtime_hub.track_session(websocket, sess_uid, token)  # a sign-out closes this socket at once
     try:
         is_member = realtime_hub.is_public_member_socket(websocket)
         await websocket.send_json({
@@ -885,6 +836,7 @@ async def open_public_chat_websocket(websocket: WebSocket):
         pass
     finally:
         _release_user_socket("public", sess_uid)
+        realtime_hub.untrack_session(websocket)
         realtime_hub.unregister_public(websocket)
         await realtime_hub.broadcast_public_presence()
 
@@ -912,6 +864,7 @@ async def member_system_presence_websocket(websocket: WebSocket):
     registered = False
     try:
         realtime_hub.register_member_presence(websocket, f"user:{sess_uid}")
+        realtime_hub.track_session(websocket, sess_uid, token)  # a sign-out closes this socket at once
         registered = True
         await websocket.send_json({
             "type": "member_presence_ack",
@@ -936,6 +889,7 @@ async def member_system_presence_websocket(websocket: WebSocket):
         pass
     finally:
         _release_user_socket("presence", sess_uid)
+        realtime_hub.untrack_session(websocket)
         if registered:
             realtime_hub.unregister_member_presence(websocket)
             await realtime_hub.broadcast_public_presence()
@@ -980,18 +934,16 @@ def update_my_profile(
 
 
 @router.get("/profile/history")
-def get_my_identity_and_balance_history(
+def get_my_identity_history(
     ctx: Dict[str, Any] = Depends(require_authenticated_session),
 ):
     uid = ctx["user"]["user_id"]
     wallet_hist = platform_db.list_wallet_history(uid)
-    bal_hist = platform_db.list_user_balance_history(uid)
     return {
         "user_id": uid,
         "username_history": platform_db.list_username_history(uid),
         "wallets": wallet_hist["wallets"],
         "wallet_history": wallet_hist["history"],
-        "balance_snapshots": bal_hist["snapshots"],
     }
 
 
@@ -1077,81 +1029,6 @@ def submit_abuse_report(
 
 
 # ============================================================================
-# 3. RPC WALLET BALANCE VERIFICATION
-# ============================================================================
-
-
-@router.post("/wallet/verify-balance")
-def verify_my_wallet_balance_via_rpc(
-    payload: Optional[VerifyBalanceRequest] = None,
-    ctx: Dict[str, Any] = Depends(require_authenticated_session),
-):
-    """
-    Queries the backend Ethereum RPC node directly (`eth_getBalance` + `block_number`)
-    for the authenticated user's active primary wallet, persists a verified snapshot,
-    and updates `current_level` / `highest_level`. Never trusts browser-reported balances.
-    """
-    user = ctx["user"]
-    uid = user["user_id"]
-    _check_rate_limit("verify_balance", uid, max_hits=10, window_sec=60.0)
-
-    primary_wallet = user.get("primary_wallet")
-    if not primary_wallet:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No active primary Ethereum wallet is linked to this account",
-        )
-
-    settings = platform_db.get_platform_settings()
-    chain_id = int(
-        (payload.chain_id if payload and payload.chain_id else None)
-        or settings.get("default_balance_chain_id")
-        or 1
-    )
-
-    try:
-        rpc_res = eth_rpc.verify_onchain_eth_balance(primary_wallet, chain_id=chain_id)
-    except eth_rpc.EthereumRpcUnavailableError as rpc_err:
-        platform_db.record_audit_log(
-            actor_user_id=uid,
-            action="verification_failure",
-            entity_type="wallet_balance",
-            entity_id=uid,
-            details={
-                "event_type": "verification_failure",
-                "target_type": "wallet_balance",
-                "wallet_address": primary_wallet,
-                "chain_id": chain_id,
-                "result": "temporary_error",
-                "safe_error_code": "RPC_UNAVAILABLE",
-                "reason": "Ethereum RPC service is temporarily unavailable",
-            },
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(rpc_err),
-        )
-    except ValueError as ve:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
-
-    snap = platform_db.record_verified_balance_snapshot(
-        user_id=uid,
-        wallet_address=rpc_res["wallet_address"],
-        chain_id=rpc_res["chain_id"],
-        balance_wei_int=rpc_res["balance_wei_int"],
-        block_number=rpc_res["block_number"],
-        rpc_source=rpc_res["rpc_source"],
-    )
-    snap["balance_eth"] = rpc_res["balance_eth"]
-    updated_user = e2ee_db.get_user_by_id(uid)
-    return {
-        "success": True,
-        "snapshot": snap,
-        "user": updated_user,
-    }
-
-
-# ============================================================================
 # AUTHORITATIVE SERVER-SIDE VERIFIED PAYMENT RECORDS
 # ============================================================================
 
@@ -1203,7 +1080,8 @@ def submit_and_verify_payment(
     - Recipient must match the server-controlled authorized payment destination.
     - Sender must match the authenticated user's primary wallet.
     - Transaction must be on an allowed chain/network and succeeded on-chain.
-    - Unverified/pending/failed payments do NOT count toward level qualification.
+    - Amount must be at least the admin's fixed ETH price for the plan (yearly = 12 x monthly).
+    - Unverified/pending/failed payments never grant membership.
     - If verification fails temporarily, stores a safe retryable state.
     - If DB fails, an error is logged and payment is not reported as verified.
     """
@@ -1336,21 +1214,37 @@ def submit_and_verify_payment(
             req_wei = int(((legacy_group.get("metadata") or {}).get("required_wei")) or 0)
         except (TypeError, ValueError):
             req_wei = 0
-    grp_pol: Optional[Dict[str, Any]] = None
     yearly_req_wei = 0  # only used with billing_period "auto"
     if req_purpose == "platform_entry":
-        # Minimum acceptable payment = the chosen plan's USD price in ETH, minus a small tolerance
-        # for ETH price movement between the quote and the transaction being mined.
-        tol_pct = float(os.getenv("PAYMENT_PRICE_TOLERANCE_PCT", "5"))
-        plans_now = platform_db.get_platform_pricing()["plans"]
+        # The required amount is the admin's fixed ETH price for the chosen plan (yearly = 12 x monthly).
+        # No exchange rate is involved, so there is no tolerance: the payment must be at least this.
+        pricing_now = platform_db.get_platform_pricing()
+        if not pricing_now["price_configured"]:
+            # Fail closed, but keep the claim: the hash is recorded for this member as pending, so it can
+            # be verified (Retry) once the admin has set the price, and nobody else can take it.
+            try:
+                payment, _ = platform_db.create_or_submit_payment_record(
+                    user_id=uid, transaction_reference=clean_ref, chain_id=cid, wallet_address=user_wallet,
+                )
+                if payment.get("user_id") == uid and payment.get("status") != "verified":
+                    platform_db.record_pending_payment_retry(
+                        payment["payment_id"], error_message="Membership price is not set yet",
+                    )
+            except Exception as db_err:
+                logger.error("Database error saving pending payment: %s", db_err)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Membership payments are not open yet (the price has not been set). Safe to retry later.",
+            )
+        plans_now = pricing_now["plans"]
 
         def _min_for(period: str) -> int:
             quoted = int(plans_now[period]["wei"] or 0)
-            # Just after a price change, a member who paid the old quoted price is still accepted.
+            # Just after a price change, a member who paid the previous price is still accepted.
             prev_w = _previous_plan_wei(prev_settings, period)
             if prev_w > 0 and quoted > 0:
                 quoted = min(quoted, prev_w)
-            return int(quoted * (100.0 - tol_pct) / 100.0)
+            return quoted
 
         req_wei = _min_for(req_period)
         if auto_period:
@@ -1390,9 +1284,8 @@ def submit_and_verify_payment(
             "user": e2ee_db.get_user_by_id(uid),
         }
 
-    # The ETH price can move while a transaction waits to be mined. If this payment was already
-    # submitted for the same period, keep the lower of the two minimums so a member who paid the
-    # quoted amount is not failed just because ETH rose (or the admin raised the price) meanwhile.
+    # If this payment was already submitted for the same period, keep the lower of the two minimums so
+    # a member who paid the price shown to them is not failed because the admin raised it meanwhile.
     try:
         prev_meta = payment.get("metadata") or {}
         prev_req = int(prev_meta.get("required_wei") or 0)
@@ -1693,9 +1586,14 @@ def admin_retry_payment_verification_endpoint(
                 p_period = platform_db.normalize_billing_period(meta.get("billing_period"))
             except ValueError:
                 p_period = "monthly"
-            tol = float(os.getenv("PAYMENT_PRICE_TOLERANCE_PCT", "5"))
-            base_wei = int(platform_db.get_platform_pricing()["plans"][p_period]["wei"] or 0)
-            stored_req = int(base_wei * (100.0 - tol) / 100.0)
+            pricing_now = platform_db.get_platform_pricing()
+            if not pricing_now["price_configured"]:
+                # Never credit an unpriced payment: no price means no known minimum (fail closed).
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="The membership price is not set yet, so this payment cannot be verified.",
+                )
+            stored_req = int(pricing_now["plans"][p_period]["wei"] or 0)
         if stored_req > 0 and int(v_res.get("amount_atomic") or 0) < stored_req:
             updated = platform_db.record_failed_payment(
                 payment_id=payment_id,
@@ -1752,20 +1650,6 @@ def _require_group_admin_or_platform_admin(
     )
 
 
-def _public_group_price_fields(group_id: str) -> Dict[str, Any]:
-    """Current entry price of a group (USD + live ETH conversion) for the UI."""
-    gp = platform_db.get_group_pricing(group_id)
-    return {
-        "entry_fee_usd": gp["entry_fee_usd"],
-        "entry_fee_eth": gp["entry_fee_eth"],
-        "entry_fee_wei": gp["entry_fee_wei"],
-        "entry_fee_yearly_usd": gp["entry_fee_yearly_usd"],
-        "plans": gp["plans"],
-        "eth_usd_price": gp["eth_usd_price"],
-        "rate_source": gp["rate_source"],
-    }
-
-
 @router.get("/groups/discover")
 def discover_public_groups(
     request: Request,
@@ -1773,12 +1657,7 @@ def discover_public_groups(
 ):
     opt_ctx = _require_paid_member_ctx(request, authorization)
     viewer_uid = opt_ctx["user"]["user_id"]
-    groups = platform_db.list_discoverable_groups(viewer_user_id=viewer_uid)
-    for g in groups:
-        g["min_eth_balance_eth"] = str(Web3.from_wei(int(g["min_eth_balance_wei"] or "0"), "ether"))
-        if g.get("is_paid"):
-            g.update(_public_group_price_fields(g["group_id"]))
-    return {"groups": groups}
+    return {"groups": platform_db.list_discoverable_groups(viewer_user_id=viewer_uid)}
 
 
 @router.get("/groups/{group_id}/policy")
@@ -1790,7 +1669,6 @@ def get_group_policy_endpoint(
     if not grp:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     pol = platform_db.get_group_access_policy(group_id)
-    pol["min_eth_balance_eth"] = str(Web3.from_wei(int(pol["min_eth_balance_wei"] or "0"), "ether"))
     return {"group_id": group_id, "name": grp["name"], "policy": pol}
 
 
@@ -1807,42 +1685,30 @@ def update_group_policy_endpoint(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
 
     actor_uid: Optional[str] = None
-    # True only when _resolve_admin_actor actually verified a superadmin. A header that is merely
-    # present (stale, forged or garbage) must never grant pricing control.
-    admin_verified = False
     if x_admin_token:
         try:
             actor = _resolve_admin_actor(request, authorization, x_admin_token, min_role="superadmin")
             actor_uid = actor["actor_user_id"]
-            admin_verified = actor.get("role") == "superadmin"
         except HTTPException:
             # Invalid admin token: fall back to the caller's normal session, with normal rights.
             actor_uid = None
-            admin_verified = False
 
     if not actor_uid:
         ctx = require_authenticated_session(request, authorization)
         actor_uid = ctx["user"]["user_id"]
         _require_group_admin_or_platform_admin(group_id, actor_uid)
 
-    min_wei = _eth_or_wei_to_wei_str(payload.min_eth_balance_wei, payload.min_eth_balance_eth)
-
-    # Groups are always free: any price fields an older app version still sends are ignored.
-
+    # Groups have no price or balance requirement: removed fields an older app still sends are ignored.
     try:
         pol = platform_db.upsert_group_access_policy(
             group_id=group_id,
             description=payload.description,
             visibility=payload.visibility,
-            min_eth_balance_wei=min_wei,
             require_invitation=payload.require_invitation,
             actor_user_id=actor_uid,
         )
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
-
-    pol["min_eth_balance_eth"] = str(Web3.from_wei(int(pol["min_eth_balance_wei"] or "0"), "ether"))
-    pol.update(_public_group_price_fields(group_id))
     return {"success": True, "policy": pol}
 
 
@@ -1867,18 +1733,7 @@ def revoke_group_invite_endpoint(group_id: str, invite_code: str):
 
 
 def _group_join_error(exc: Exception) -> HTTPException:
-    """Join-request errors -> HTTP. A paid group the member has not paid for answers 402 with the group's
-    id and name, so the app can open that group's payment window instead of showing a dead-end message."""
-    if isinstance(exc, platform_db.GroupPaymentRequired):
-        return HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail={
-                "code": "group_payment_required",
-                "message": str(exc),
-                "group_id": exc.group_id,
-                "group_name": exc.group_name,
-            },
-        )
+    """Join-request errors -> HTTP."""
     if isinstance(exc, PermissionError):
         return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
@@ -1953,18 +1808,11 @@ def delete_group_endpoint(
     group_id: str,
     ctx: Dict[str, Any] = Depends(require_paid_member),
 ):
-    """A group admin deletes their own group. Paid groups only by the platform superadmin: the members
-    paid for access, so a group admin cannot take that away."""
+    """A group admin deletes their own group."""
     uid = ctx["user"]["user_id"]
     if not e2ee_db.get_mls_group(group_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     _require_group_admin_or_platform_admin(group_id, uid)
-    pol = platform_db.get_group_access_policy(group_id)
-    if pol.get("is_paid") and platform_db.get_admin_role(uid) != "superadmin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Paid groups can only be deleted by the platform admin, because members paid for access.",
-        )
     return _delete_group_and_notify(group_id, uid)
 
 
@@ -1973,7 +1821,7 @@ def admin_delete_group_endpoint(
     group_id: str,
     admin_ctx: Dict[str, Any] = Depends(require_superadmin),
 ):
-    """Admin456: delete any group (free or paid)."""
+    """Admin456: delete any group."""
     return _delete_group_and_notify(group_id, admin_ctx["actor_user_id"])
 
 
@@ -2044,10 +1892,6 @@ def admin_inspect_user_endpoint(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     wallet_hist = platform_db.list_wallet_history(target_user_id)
-    bal_hist = platform_db.list_user_balance_history(target_user_id)
-
-    ext = platform_db.get_extended_user_fields(target_user_id) or {}
-    bal_wei = int(ext.get("qualifying_balance_wei") or 0) if ext.get("primary_wallet") else 0
     pay_wei = platform_db.get_user_verified_payment_total_wei(target_user_id)
     user_payments = platform_db.list_user_payment_records(target_user_id, limit=50)
     pending_count = sum(1 for p in user_payments if p.get("status") == "pending")
@@ -2057,10 +1901,10 @@ def admin_inspect_user_endpoint(
         "username_history": platform_db.list_username_history(target_user_id),
         "wallets": wallet_hist["wallets"],
         "wallet_history": wallet_hist["history"],
-        "balance_snapshots": bal_hist["snapshots"],
         "devices": e2ee_db.list_user_devices(target_user_id, include_revoked=True),
-        "qualification_status": {
-            "wallet_balance_eth": str(Web3.from_wei(bal_wei, "ether")),
+        "membership": {
+            "is_platform_paid": platform_db.has_user_paid_platform_entry(target_user_id, fresh=True),
+            "subscription": platform_db.get_subscription(target_user_id, "platform", "platform"),
             "verified_payments_eth": str(Web3.from_wei(pay_wei, "ether")),
             "pending_payments_count": pending_count,
         },
@@ -2086,55 +1930,8 @@ def admin_moderate_user_endpoint(
         moderator_user_id=admin_ctx["actor_user_id"],
         duration_hours=payload.duration_hours,
     )
+    schedule_close_ended_sessions(target_user_id)  # a suspension ends the logins: close their live sockets
     return {"success": True, "user": updated}
-
-
-@router.post("/admin/users/{target_user_id}/verify-balance")
-def admin_trigger_user_balance_verification(
-    target_user_id: str,
-    payload: Optional[VerifyBalanceRequest] = None,
-    _admin_ctx: Dict[str, Any] = Depends(require_moderator),
-):
-    user = e2ee_db.get_user_by_id(target_user_id)
-    if not user or not user.get("primary_wallet"):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="User or primary wallet not found")
-
-    settings = platform_db.get_platform_settings()
-    chain_id = int(
-        (payload.chain_id if payload and payload.chain_id else None)
-        or settings.get("default_balance_chain_id")
-        or 1
-    )
-    try:
-        rpc_res = eth_rpc.verify_onchain_eth_balance(user["primary_wallet"], chain_id=chain_id)
-    except eth_rpc.EthereumRpcUnavailableError as rpc_err:
-        platform_db.record_audit_log(
-            actor_user_id=target_user_id,
-            action="verification_failure",
-            entity_type="wallet_balance",
-            entity_id=target_user_id,
-            details={
-                "event_type": "verification_failure",
-                "target_type": "wallet_balance",
-                "wallet_address": user.get("primary_wallet"),
-                "chain_id": chain_id,
-                "result": "temporary_error",
-                "safe_error_code": "RPC_UNAVAILABLE",
-                "reason": "Ethereum RPC service is temporarily unavailable",
-            },
-        )
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(rpc_err))
-
-    snap = platform_db.record_verified_balance_snapshot(
-        user_id=target_user_id,
-        wallet_address=rpc_res["wallet_address"],
-        chain_id=rpc_res["chain_id"],
-        balance_wei_int=rpc_res["balance_wei_int"],
-        block_number=rpc_res["block_number"],
-        rpc_source=rpc_res["rpc_source"],
-    )
-    snap["balance_eth"] = rpc_res["balance_eth"]
-    return {"success": True, "snapshot": snap, "user": e2ee_db.get_user_by_id(target_user_id)}
 
 
 @router.post("/admin/users/{target_user_id}/role")
@@ -2235,12 +2032,7 @@ def admin_list_groups_endpoint(
     limit: int = Query(100, ge=1, le=300),
     _admin_ctx: Dict[str, Any] = Depends(require_moderator),
 ):
-    groups = platform_db.admin_list_all_groups(limit=limit)
-    for g in groups:
-        g["policy"]["min_eth_balance_eth"] = str(
-            Web3.from_wei(int(g["policy"]["min_eth_balance_wei"] or "0"), "ether")
-        )
-    return {"groups": groups}
+    return {"groups": platform_db.admin_list_all_groups(limit=limit)}
 
 
 @router.get("/admin/reports")
@@ -2468,6 +2260,27 @@ def get_public_pricing():
     return platform_db.get_platform_pricing()
 
 
+def _latest_payment_summary(uid: str) -> Optional[Dict[str, Any]]:
+    recs = platform_db.list_user_payment_records(uid, limit=1)
+    if not recs:
+        return None
+    r = recs[0]
+    meta = r.get("metadata") or {}
+    return {
+        "payment_id": r.get("payment_id"),
+        "status": r.get("status"),
+        "purpose": r.get("purpose"),
+        "transaction_reference": r.get("transaction_reference"),
+        "chain_id": r.get("chain_id"),
+        "amount_eth": r.get("amount_formatted"),
+        "billing_period": meta.get("billing_period"),
+        "required_eth": platform_db.format_wei_as_eth(int(meta.get("required_wei") or 0)) if meta.get("required_wei") else None,
+        "error_message": r.get("error_message"),
+        "created_at": r.get("created_at"),
+        "verified_at": r.get("verified_at"),
+    }
+
+
 @router.get("/membership/status")
 def get_membership_status(ctx: Dict[str, Any] = Depends(require_authenticated_session)):
     """Returns the caller's authoritative platform membership status and current platform pricing."""
@@ -2487,7 +2300,10 @@ def get_membership_status(ctx: Dict[str, Any] = Depends(require_authenticated_se
         "platform_paid_at": ext.get("platform_paid_at"),
         "platform_paid_until": (platform_sub or {}).get("paid_until"),
         "platform_period": (platform_sub or {}).get("last_period"),
-        "membership_is_free": float(pricing.get("platform_monthly_fee_usd") or 0) <= 0,
+        "membership_is_free": bool(pricing.get("membership_free")),
+        # The member's most recent payment, so the app can say plainly where it stands
+        # (pending confirmation / failed and why / verified). None if they never submitted one.
+        "latest_payment": _latest_payment_summary(uid),
         # Free access given by an admin (the member sees "Free access", not a payment prompt)
         "platform_free_access": (
             {"expires_at": platform_grant["expires_at"], "lifetime": platform_grant["lifetime"]} if platform_grant else None
@@ -2501,48 +2317,6 @@ def get_membership_status(ctx: Dict[str, Any] = Depends(require_authenticated_se
     }
 
 
-@router.get("/groups/{group_id}/pricing")
-def get_group_pricing_endpoint(
-    group_id: str,
-    request: Request,
-    authorization: Optional[str] = Header(None),
-):
-    """Returns group admission fee in ETH and USD, and whether caller has paid."""
-    grp = e2ee_db.get_mls_group(group_id)
-    if not grp:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
-    gp = platform_db.get_group_pricing(group_id)
-    pricing = platform_db.get_platform_pricing()
-    fee_eth_str = gp["entry_fee_eth"]
-    fee_usd = gp["entry_fee_usd"]
-    eth_usd = gp["eth_usd_price"]
-
-    has_paid = False
-    try:
-        # Same token resolution as every other endpoint: case-insensitive Bearer OR session cookie.
-        ctx = get_optional_session(request, authorization)
-        if ctx:
-            has_paid = platform_db.has_user_paid_group_entry(ctx["user"]["user_id"], group_id)
-    except Exception:
-        logger.warning("group pricing: could not resolve caller payment status", exc_info=True)
-
-    return {
-        "group_id": group_id,
-        "name": grp.get("name"),
-        "is_paid": bool(gp["is_paid"]),
-        "entry_fee_eth": fee_eth_str,
-        "entry_fee_wei": gp["entry_fee_wei"],
-        "entry_fee_usd": fee_usd,
-        "entry_fee_yearly_usd": gp.get("entry_fee_yearly_usd"),
-        "plans": gp["plans"],
-        "eth_usd_price": eth_usd,
-        "rate_source": gp["rate_source"],
-        "has_paid": has_paid,
-        "authorized_payment_destination": pricing.get("authorized_payment_destination"),
-        "allowed_payment_chain_ids": pricing.get("allowed_payment_chain_ids", [1, 11155111]),
-    }
-
-
 @router.put("/admin/pricing")
 def admin_update_pricing_endpoint(
     payload: AdminPricingUpdateRequest,
@@ -2550,19 +2324,11 @@ def admin_update_pricing_endpoint(
     authorization: Optional[str] = Header(None),
     x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
 ):
-    """Superadmin endpoint to configure platform entry fee in ETH, ETH USD valuation, and destination."""
+    """Superadmin endpoint: the monthly membership price in ETH (a year is 12 x) and the treasury address."""
     actor = _resolve_admin_actor(request, authorization, x_admin_token, min_role="superadmin")
     updates: Dict[str, Any] = {}
-    if payload.platform_entry_fee_usd is not None:
-        updates["platform_entry_fee_usd"] = payload.platform_entry_fee_usd
-    if payload.platform_yearly_fee_usd is not None:
-        updates["platform_yearly_fee_usd"] = payload.platform_yearly_fee_usd
-    if payload.use_live_eth_price is not None:
-        updates["use_live_eth_price"] = payload.use_live_eth_price
-    if payload.platform_entry_fee_eth is not None:
-        updates["platform_entry_fee_eth"] = payload.platform_entry_fee_eth
-    if payload.eth_usd_price is not None:
-        updates["eth_usd_price"] = payload.eth_usd_price
+    if payload.membership_monthly_fee_eth is not None:
+        updates[platform_db.MEMBERSHIP_PRICE_KEY] = payload.membership_monthly_fee_eth
     if payload.authorized_payment_destination is not None:
         updates["authorized_payment_destination"] = payload.authorized_payment_destination
 

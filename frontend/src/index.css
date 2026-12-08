@@ -1891,6 +1891,8 @@ select.admin-settings-input {
 }
 
 .plan-card__price small {
+  display: block; /* "per month" on its own line under the ETH amount, never split across lines */
+  margin-top: 4px;
   font-family: var(--font-ui);
   font-size: 0.86rem;
   font-weight: 500;

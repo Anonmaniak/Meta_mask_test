@@ -333,6 +333,9 @@ def ensure_e2ee_tables() -> None:
                     cur.execute(f"ALTER TABLE {_tbl} ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP WITH TIME ZONE;")
                     cur.execute(f"ALTER TABLE {_tbl} ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE;")
                     cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{_tbl}_expires ON {_tbl}(expires_at) WHERE expires_at IS NOT NULL;")
+                # The device a login registered (see bind_session_to_device): signing a device out ends it.
+                cur.execute("ALTER TABLE chat_auth_sessions ADD COLUMN IF NOT EXISTS device_id VARCHAR(64);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_sessions_device ON chat_auth_sessions(device_id) WHERE device_id IS NOT NULL;")
             conn.commit()
             _e2ee_tables_initialized = True
         finally:
@@ -547,6 +550,10 @@ def ensure_e2ee_tables() -> None:
                     cur.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_col}")
                 except Exception:
                     pass  # already there
+        try:
+            cur.execute("ALTER TABLE chat_auth_sessions ADD COLUMN device_id TEXT")
+        except Exception:
+            pass  # already there
         chat_db._sqlite_conn.commit()
         _e2ee_tables_initialized = True
 
@@ -1386,6 +1393,93 @@ def revoke_session_token(raw_token: str) -> None:
                 (token_hash,),
             )
             chat_db._sqlite_conn.commit()
+
+
+def bind_session_to_device(session_id: str, user_id: str, device_id: str) -> None:
+    """Records which device this login registered. The app re-confirms its device on every start,
+    so every active login is tied to the device in that browser (latest registration wins)."""
+    _ready()
+    if not session_id or not device_id:
+        return
+    if _is_pg():
+        conn = chat_db._pg_pool.getconn()
+        try:
+            conn.autocommit = True  # one UPDATE: one round trip
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE chat_auth_sessions SET device_id = %s "
+                    "WHERE session_id = %s AND user_id = %s AND device_id IS DISTINCT FROM %s;",
+                    (device_id, session_id, user_id, device_id),
+                )
+        finally:
+            try:
+                conn.autocommit = False
+            except Exception:
+                pass
+            chat_db._pg_pool.putconn(conn)
+    else:
+        with chat_db._sqlite_lock:
+            cur = chat_db._sqlite_conn.cursor()
+            cur.execute(
+                "UPDATE chat_auth_sessions SET device_id = ? WHERE session_id = ? AND user_id = ?",
+                (device_id, session_id, user_id),
+            )
+            chat_db._sqlite_conn.commit()
+
+
+@auth_cache.invalidates_auth_cache
+def revoke_sessions_for_device(user_id: str, device_id: str, keep_session_id: Optional[str] = None) -> int:
+    """Signs out the browser that holds `device_id`: every live login of this member tied to that device,
+    except `keep_session_id` (the login doing the revoking is never signed out by its own action).
+
+    Logins from before devices were tied to logins (device_id NULL) cannot be told apart, so when NO
+    live login is tied to the device, all of the member's untied logins are ended too, except
+    `keep_session_id` (the login doing the revoking). Their owners sign in again with their wallet.
+    Returns how many logins were ended. Clears the auth cache, so the change is immediate here."""
+    _ready()
+    if not device_id:
+        return 0
+    if _is_pg():
+        conn = chat_db._pg_pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE chat_auth_sessions SET revoked = TRUE "
+                    "WHERE user_id = %s AND device_id = %s AND revoked = FALSE AND expires_at > CURRENT_TIMESTAMP "
+                    "AND session_id <> %s;",
+                    (user_id, device_id, keep_session_id or ""),
+                )
+                n = cur.rowcount
+                if n == 0:
+                    cur.execute(
+                        "UPDATE chat_auth_sessions SET revoked = TRUE "
+                        "WHERE user_id = %s AND device_id IS NULL AND revoked = FALSE "
+                        "AND expires_at > CURRENT_TIMESTAMP AND session_id <> %s;",
+                        (user_id, keep_session_id or ""),
+                    )
+                    n = cur.rowcount
+            conn.commit()
+            return int(n or 0)
+        finally:
+            chat_db._pg_pool.putconn(conn)
+    now_s = now_iso()
+    with chat_db._sqlite_lock:
+        cur = chat_db._sqlite_conn.cursor()
+        cur.execute(
+            "UPDATE chat_auth_sessions SET revoked = 1 "
+            "WHERE user_id = ? AND device_id = ? AND revoked = 0 AND expires_at > ? AND session_id <> ?",
+            (user_id, device_id, now_s, keep_session_id or ""),
+        )
+        n = cur.rowcount
+        if n == 0:
+            cur.execute(
+                "UPDATE chat_auth_sessions SET revoked = 1 "
+                "WHERE user_id = ? AND device_id IS NULL AND revoked = 0 AND expires_at > ? AND session_id <> ?",
+                (user_id, now_s, keep_session_id or ""),
+            )
+            n = cur.rowcount
+        chat_db._sqlite_conn.commit()
+        return int(n or 0)
 
 
 # ============================================================================
@@ -2971,7 +3065,6 @@ def create_mls_group(
             "group_id": group_id,
             "description": "",
             "visibility": "invite_only",
-            "min_eth_balance_wei": "0",
             "require_invitation": True,
         },
         "created_at": bucket,
@@ -3661,7 +3754,6 @@ def list_group_invitations_for_user(user_id: str) -> List[Dict[str, Any]]:
             "group_id": gid,
             "group_name": g["name"],
             "description": pol.get("description") or "",
-            "is_paid": bool(pol.get("is_paid")),
             "member_count": len(active_users),
             "invited_by_user_id": inviter_id,
             "invited_by_username": inviter.get("username"),

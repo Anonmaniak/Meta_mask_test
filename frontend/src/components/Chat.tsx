@@ -335,18 +335,6 @@ function envFields(env: E2EEPlaintextEnvelope): EventEnvelopeFields {
   };
 }
 
-function parseEthStringToWeiString(ethVal: string): string {
-  const trimmed = (ethVal || '').trim();
-  if (!trimmed || trimmed === '0' || trimmed === '.') return '0';
-  const parts = trimmed.split('.');
-  if (parts.length > 2) return '0';
-  const whole = parts[0] ? BigInt(parts[0].replace(/[^0-9]/g, '') || '0') : 0n;
-  const fractionStr = (parts[1] || '').replace(/[^0-9]/g, '').slice(0, 18).padEnd(18, '0');
-  const fraction = BigInt(fractionStr);
-  const wei = whole * 1000000000000000000n + fraction;
-  return wei.toString();
-}
-
 export const Chat: React.FC<ChatProps> = ({
   account,
   chainIdHex,
@@ -476,8 +464,6 @@ export const Chat: React.FC<ChatProps> = ({
   const [creatingGroupBusy, setCreatingGroupBusy] = useState(false);
   const [createGroupError, setCreateGroupError] = useState<string | null>(null);
   const [newGroupVisibility, setNewGroupVisibility] = useState<'invite_only' | 'public'>('invite_only');
-  const [newGroupMinEth, setNewGroupMinEth] = useState<string>('0');
-  // Platform superadmin only: create the group as a paid group (price in USD)
   const [showGroupOpts, setShowGroupOpts] = useState(false);
 
   // Composer, attachments, & modals
@@ -2133,7 +2119,6 @@ export const Chat: React.FC<ChatProps> = ({
           creator_device_id: localDeviceId,
           ciphersuite: MLS_CIPHERSUITE_NAME,
           visibility: newGroupVisibility,
-          min_eth_balance_wei: parseEthStringToWeiString(newGroupMinEth),
           require_invitation: true,
         });
         await localInit.finalizeWithServerGroupId(created.group.group_id);
@@ -4440,7 +4425,7 @@ export const Chat: React.FC<ChatProps> = ({
               >
                 {showGroupOpts
                   ? 'Hide Access Policy Options'
-                  : `Who can join: ${newGroupVisibility === 'public' ? 'anyone, via the group list' : 'by invitation only'}. ${Number(newGroupMinEth || 0) > 0 ? `Minimum balance ${newGroupMinEth} ETH.` : 'No minimum balance.'}`}
+                  : `Who can join: ${newGroupVisibility === 'public' ? 'any member, via the group list' : 'by invitation only'}.`}
               </button>
 
               {showGroupOpts && (
@@ -4451,7 +4436,7 @@ export const Chat: React.FC<ChatProps> = ({
                     background: 'var(--bg-surface)',
                     border: '1px solid var(--border-subtle)',
                     display: 'grid',
-                    gridTemplateColumns: '1fr 1fr',
+                    gridTemplateColumns: '1fr',
                     gap: '8px',
                     fontSize: '0.9rem',
                   }}
@@ -4476,24 +4461,6 @@ export const Chat: React.FC<ChatProps> = ({
                       <option value="invite_only">Invite Only</option>
                       <option value="public">Public</option>
                     </select>
-                  </div>
-                  <div>
-                    <label style={{ color: 'var(--text-muted)' }}>Min ETH</label>
-                    <input
-                      type="text"
-                      value={newGroupMinEth}
-                      onChange={(e) => setNewGroupMinEth(e.target.value)}
-                      placeholder="0"
-                      style={{
-                        width: '100%',
-                        marginTop: '3px',
-                        backgroundColor: 'var(--bg-input)',
-                        border: '1px solid var(--border-strong)',
-                        color: 'var(--text-main)',
-                        borderRadius: '6px',
-                        padding: '7px 10px',
-                      }}
-                    />
                   </div>
                 </div>
               )}

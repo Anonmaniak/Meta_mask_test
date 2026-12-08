@@ -132,29 +132,21 @@ class TestAuditFixesRound2(_Fixtures):
         self.assertEqual(self._upload(outsider, "group", gid).status_code, 403)
 
     # ------------------------------------------------------------------ 3. pricing session resolution
-    def test_group_pricing_reads_cookie_and_lowercase_bearer(self):
-        _, _, admin_h, admin_dev = self._make_admin()
-        self.client.cookies.clear()
-        gid = self._create_group(admin_h, admin_dev, visibility="public").json()["group"]["group_id"]
+    def test_membership_status_reads_cookie_and_lowercase_bearer(self):
+        # (The group price endpoint this used to cover was removed: groups are free.)
         m = self._member()
-        with patch("platform_db.has_user_paid_group_entry", return_value=True) as paid:
-            # lowercase scheme
-            r = self.client.get(f"/api/platform/groups/{gid}/pricing", headers={"Authorization": f"bearer {m['tok']}"})
-            self.assertEqual(r.status_code, 200, r.text)
-            self.assertTrue(r.json()["has_paid"])
-            # cookie only, no header
-            self.client.cookies.set(e2ee_routes.SESSION_COOKIE_NAME, m["tok"])
-            try:
-                r = self.client.get(f"/api/platform/groups/{gid}/pricing")
-            finally:
-                self.client.cookies.clear()
-            self.assertEqual(r.status_code, 200, r.text)
-            self.assertTrue(r.json()["has_paid"])
-            self.assertTrue(all(c.args[0] == m["uid"] for c in paid.call_args_list))
-        # anonymous caller: has_paid False, endpoint still works
-        r = self.client.get(f"/api/platform/groups/{gid}/pricing")
-        self.assertEqual(r.status_code, 200)
-        self.assertFalse(r.json()["has_paid"])
+        self.client.cookies.clear()
+        r = self.client.get("/api/platform/membership/status", headers={"Authorization": f"bearer {m['tok']}"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["user_id"], m["uid"])
+        self.client.cookies.set(e2ee_routes.SESSION_COOKIE_NAME, m["tok"])
+        try:
+            r = self.client.get("/api/platform/membership/status")
+        finally:
+            self.client.cookies.clear()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["user_id"], m["uid"])
+        self.assertEqual(self.client.get("/api/platform/membership/status").status_code, 401)
 
     # ------------------------------------------------------------------ 4. prefs for former members
     def test_conversation_prefs_refused_after_leaving_group(self):

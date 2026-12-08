@@ -397,7 +397,7 @@ class TestChatFeatures(_Fixtures):
         platform_db.auth_cache.invalidate_all()
 
     def test_renewal_reminders(self):
-        self._enable_paywall(usd=10)
+        self._enable_paywall("0.004")
         m = self._member()
         stages = []
         for delta in (timedelta(days=30), timedelta(days=5), timedelta(hours=10), timedelta(days=-2), timedelta(days=-20)):
@@ -414,7 +414,7 @@ class TestChatFeatures(_Fixtures):
         self.client.post("/api/platform/admin/access-grants", headers=admin["h"], json={"user_id": m["uid"], "scope_type": "platform"})
         self.assertEqual(self.client.get("/api/platform/reminders", headers=m["h"]).json()["reminders"], [])
         # free membership: no reminders
-        self._enable_paywall(usd=0)
+        self._enable_paywall("0")
         other = self._member()
         self._set_platform_until(other["uid"], timedelta(days=2))
         self.assertEqual(self.client.get("/api/platform/reminders", headers=other["h"]).json()["reminders"], [])

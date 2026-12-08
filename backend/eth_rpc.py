@@ -1,11 +1,11 @@
 """
-Read-Only Ethereum RPC Balance Verification Service (Mainnet & Sepolia).
+Read-Only Ethereum RPC Payment Verification Service (Mainnet & Sepolia).
 
 Security Guarantees:
 - Zero server-side private keys (no signing or escrow wallet on backend).
-- Never trusts browser-reported wallet balances for level qualification or group gates.
-- Queries authoritative on-chain `eth_getBalance` + `eth_blockNumber` via Web3 HTTPProvider
-  with automatic Mainnet fallback and clean timeout/error handling.
+- Membership payments are verified from the transaction receipt on-chain (status, recipient, sender,
+  amount, chain, confirmations); the browser's word is never trusted.
+- Web3 HTTPProvider with automatic Mainnet fallback and clean timeout/error handling.
 """
 
 import os
@@ -13,8 +13,11 @@ import re
 import sys
 import threading
 import time
+import logging
 from typing import Optional, Dict, Any, List, Tuple
 from web3 import Web3
+
+logger = logging.getLogger("zyphra.eth_rpc")
 
 
 def is_test_environment() -> bool:
@@ -83,10 +86,21 @@ def get_w3_with_source(target_chain_id: int = 1) -> Tuple[Web3, str]:
         if w3 is None:
             continue
         try:
-            if w3.is_connected():
-                return w3, source_name
+            if not w3.is_connected():
+                continue
         except Exception as exc:
             last_err = exc
+            continue
+        if cid in (1, 11155111):
+            # The endpoint must really serve the requested network. A Sepolia URL pasted into
+            # RPC_URL_MAINNET (or a Sepolia RPC_URL used as the Mainnet fallback) would otherwise
+            # verify free test-network transactions as real Mainnet payments.
+            served = _endpoint_chain_id(source_name, w3)
+            if served != cid:
+                last_err = RuntimeError(f"{source_name} serves chain {served}, not {cid}")
+                _log_wrong_network(source_name, served, cid)
+                continue
+        return w3, source_name
 
     detail = f" ({last_err})" if last_err else ""
     raise EthereumRpcUnavailableError(
@@ -94,46 +108,36 @@ def get_w3_with_source(target_chain_id: int = 1) -> Tuple[Web3, str]:
     )
 
 
+_endpoint_chain_cache: Dict[str, int] = {}
+_wrong_network_logged: set = set()
+
+
+def _endpoint_chain_id(source_name: str, w3: Web3) -> Optional[int]:
+    """The chain id the endpoint reports (eth_chainId), remembered per endpoint. None if unknown."""
+    key = f"{source_name}|{getattr(getattr(w3, 'provider', None), 'endpoint_uri', '')}"
+    if key in _endpoint_chain_cache:
+        return _endpoint_chain_cache[key]
+    try:
+        served = int(w3.eth.chain_id)
+    except Exception:
+        return None  # not cached: asked again next time
+    _endpoint_chain_cache[key] = served
+    return served
+
+
+def _log_wrong_network(source_name: str, served: Optional[int], wanted: int) -> None:
+    """Logs once per endpoint: the setting name only, never the URL (it contains the API key)."""
+    marker = (source_name, served, wanted)
+    if marker in _wrong_network_logged:
+        return
+    _wrong_network_logged.add(marker)
+    logger.error("[CONFIG] Ethereum RPC %s answers for chain %s, but chain %s was needed: it is not "
+                 "used for these payments. Check the RPC_URL_* settings.", source_name, served, wanted)
+
+
 def get_w3(target_chain_id: int = 1) -> Web3:
     w3, _ = get_w3_with_source(target_chain_id)
     return w3
-
-
-def verify_onchain_eth_balance(wallet_address: str, chain_id: int = 1) -> Dict[str, Any]:
-    """
-    Queries the authoritative Ethereum RPC node for `wallet_address` on `chain_id`.
-    Returns checksummed address, `balance_wei`, `balance_eth`, `block_number`, and `rpc_source`.
-    """
-    if not Web3.is_address(wallet_address):
-        raise ValueError("Invalid Ethereum wallet address")
-
-    checksum_addr = Web3.to_checksum_address(wallet_address)
-    cid = int(chain_id or 1)
-    w3, rpc_source = get_w3_with_source(cid)
-
-    try:
-        block_number = int(w3.eth.block_number)
-        balance_wei = int(w3.eth.get_balance(checksum_addr, block_identifier=block_number))
-    except Exception as exc:
-        # Fallback to 'latest' tag if archival/specific block_identifier is restricted on free tier
-        try:
-            block_number = int(w3.eth.block_number)
-            balance_wei = int(w3.eth.get_balance(checksum_addr))
-        except Exception as inner_exc:
-            raise EthereumRpcUnavailableError(
-                f"Failed to query on-chain balance on chain {cid}: {inner_exc}"
-            ) from exc
-
-    balance_eth = str(Web3.from_wei(balance_wei, "ether"))
-    return {
-        "wallet_address": checksum_addr,
-        "chain_id": cid,
-        "balance_wei": str(balance_wei),
-        "balance_wei_int": balance_wei,
-        "balance_eth": balance_eth,
-        "block_number": block_number,
-        "rpc_source": rpc_source,
-    }
 
 
 def get_rpc_health_status() -> Dict[str, Any]:

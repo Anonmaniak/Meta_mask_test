@@ -50,13 +50,13 @@ class _PresenceBase(unittest.TestCase):
 
     def setUp(self):
         self._settings_before = platform_db.get_platform_settings()
-        platform_db.update_platform_settings({"platform_entry_fee_usd": 0}, "test")  # everyone counts as paid
+        platform_db.update_platform_settings({"membership_monthly_fee_eth": "0"}, "test")  # everyone counts as paid
         auth_cache.invalidate_all()
         self.client.cookies.clear()
 
     def tearDown(self):
         platform_db.update_platform_settings(
-            {"platform_entry_fee_usd": self._settings_before.get("platform_entry_fee_usd", 0)}, "test")
+            {"membership_monthly_fee_eth": self._settings_before.get("membership_monthly_fee_eth") or "0"}, "test")
         auth_cache.invalidate_all()
 
     # ------------------------------------------------------------------ helpers
@@ -155,12 +155,12 @@ class PresenceSecurityTests(_PresenceBase):
     def test_unpaid_and_suspended_members_are_rejected(self):
         unpaid = self._member()
         platform_db.update_platform_settings(
-            {"platform_entry_fee_usd": 10, "use_live_eth_price": False, "eth_usd_price": 2500.0}, "test")
+            {"membership_monthly_fee_eth": "0.004"}, "test")
         auth_cache.invalidate_all()
         for url, frame_type in ((PRESENCE, "member_online"), (PUBLIC, "auth")):
             with self.client.websocket_connect(url) as ws:
                 self.assertEqual(self._closed_with(ws, {"type": frame_type, "token": unpaid["token"]}), 4402)
-        platform_db.update_platform_settings({"platform_entry_fee_usd": 0}, "test")
+        platform_db.update_platform_settings({"membership_monthly_fee_eth": "0"}, "test")
         auth_cache.invalidate_all()
 
         suspended = self._member()
@@ -283,11 +283,11 @@ class PresenceSecurityTests(_PresenceBase):
         cases = (
             ("revoked", lambda m: e2ee_db.revoke_session_token(m["token"]), 4401),
             ("membership lapsed", lambda m: platform_db.update_platform_settings(
-                {"platform_entry_fee_usd": 10, "use_live_eth_price": False, "eth_usd_price": 2500.0}, "test"), 4402),
+                {"membership_monthly_fee_eth": "0.004"}, "test"), 4402),
         )
         for label, end_it, code in cases:
             for url, frame in ((PRESENCE, "member_online"), (PUBLIC, "auth")):
-                platform_db.update_platform_settings({"platform_entry_fee_usd": 0}, "test")
+                platform_db.update_platform_settings({"membership_monthly_fee_eth": "0"}, "test")
                 m = self._member()
                 with patch.object(platform_routes, "_WS_RECHECK_SECS", 0.0):
                     with self.client.websocket_connect(url) as ws:
@@ -478,12 +478,12 @@ class PresenceMultiSocketTests(_PresenceBase):
 
         def lapse(m):
             platform_db.update_platform_settings(
-                {"platform_entry_fee_usd": 10, "use_live_eth_price": False, "eth_usd_price": 2500.0}, "test")
+                {"membership_monthly_fee_eth": "0.004"}, "test")
 
         later = e2ee_db.now_utc() + timedelta(hours=2)
         for label, end_access, code in (("revoked", revoke, 4401), ("suspended", suspend, 4401),
                                         ("membership ended", lapse, 4402), ("expired", None, 4401)):
-            platform_db.update_platform_settings({"platform_entry_fee_usd": 0}, "test")
+            platform_db.update_platform_settings({"membership_monthly_fee_eth": "0"}, "test")
             auth_cache.invalidate_all()
             m = self._member()
             with patch.object(platform_routes, "_WS_RECHECK_SECS", 0.0), ExitStack() as stack:

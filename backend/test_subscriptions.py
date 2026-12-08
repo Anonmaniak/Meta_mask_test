@@ -38,24 +38,16 @@ class TestSubscriptions(_Base):
         platform_db.auth_cache.invalidate_all()
 
     def test_plans_monthly_and_yearly(self):
-        self._enable_paywall(usd=10, rate=2500.0)
-        platform_db.update_platform_settings({"platform_yearly_fee_usd": 0}, actor_user_id="t")
+        self._enable_paywall("0.004")
         p = self.client.get("/api/platform/pricing").json()
-        self.assertEqual(p["plans"]["monthly"]["usd"], 10.0)
         self.assertEqual(p["plans"]["monthly"]["eth"], "0.004")
-        self.assertEqual(p["plans"]["yearly"]["usd"], 120.0)      # automatic: 12 x monthly
-        self.assertEqual(p["plans"]["yearly"]["eth"], "0.048")
-        self.assertTrue(p["yearly_is_auto"])
+        self.assertEqual(p["plans"]["yearly"]["eth"], "0.048")  # always exactly 12 x monthly
         self.assertEqual((p["plans"]["monthly"]["days"], p["plans"]["yearly"]["days"]), (30, 365))
-        platform_db.update_platform_settings({"platform_yearly_fee_usd": 100}, actor_user_id="t")
-        p = self.client.get("/api/platform/pricing").json()
-        self.assertEqual(p["plans"]["yearly"]["usd"], 100.0)      # admin-set yearly discount
-        self.assertFalse(p["yearly_is_auto"])
-        platform_db.update_platform_settings({"platform_yearly_fee_usd": 0}, actor_user_id="t")
+        # There is no separate yearly price any more: the old setting is ignored
+        self.assertEqual(self.client.put("/api/platform/admin/pricing", json={"platform_yearly_fee_usd": 100}).status_code, 422)
 
     def test_monthly_then_yearly_extend_access_and_expiry_blocks(self):
-        self._enable_paywall(usd=10, rate=2500.0)
-        platform_db.update_platform_settings({"platform_yearly_fee_usd": 0}, actor_user_id="t")
+        self._enable_paywall("0.004")
         acc = Account.create()
         d = self._siwe_login(acc)
         uid = d["user"]["user_id"]
@@ -84,8 +76,7 @@ class TestSubscriptions(_Base):
         self.assertIsNotNone(st["platform_paid_until"])
 
     def test_yearly_needs_the_yearly_amount(self):
-        self._enable_paywall(usd=10, rate=2500.0)
-        platform_db.update_platform_settings({"platform_yearly_fee_usd": 0}, actor_user_id="t")
+        self._enable_paywall("0.004")
         acc = Account.create()
         d = self._siwe_login(acc)
         h = {"Authorization": f"Bearer {d['session_token']}"}
@@ -96,7 +87,7 @@ class TestSubscriptions(_Base):
         self.assertEqual(self.client.get("/api/platform/public-chat/messages", headers=h).status_code, 402)
 
     def test_expired_subscription_is_locked_out_until_renewed(self):
-        self._enable_paywall(usd=10, rate=2500.0)
+        self._enable_paywall("0.004")
         acc = Account.create()
         d = self._siwe_login(acc)
         uid = d["user"]["user_id"]
@@ -114,7 +105,7 @@ class TestSubscriptions(_Base):
         self.assertIn((platform_db._to_dt(sub["paid_until"]) - platform_db._now()).days, (29, 30))
 
     def test_same_payment_is_never_credited_twice(self):
-        self._enable_paywall(usd=10, rate=2500.0)
+        self._enable_paywall("0.004")
         acc = Account.create()
         d = self._siwe_login(acc)
         uid = d["user"]["user_id"]
@@ -127,7 +118,7 @@ class TestSubscriptions(_Base):
         self.assertEqual(platform_db.get_subscription(uid, "platform", "platform")["paid_until"], until1)
 
     def test_bad_billing_period_rejected(self):
-        self._enable_paywall(usd=10, rate=2500.0)
+        self._enable_paywall("0.004")
         acc = Account.create()
         d = self._siwe_login(acc)
         h = {"Authorization": f"Bearer {d['session_token']}"}
@@ -136,7 +127,7 @@ class TestSubscriptions(_Base):
 
     def test_admin_retry_cannot_credit_an_underpayment(self):
         """Regression: the admin retry button used to credit ANY amount (even 1 wei)."""
-        self._enable_paywall(usd=10, rate=2500.0)
+        self._enable_paywall("0.004")
         _, admin_data, admin_h, _ = self._make_admin()
         acc = Account.create()
         d = self._siwe_login(acc)

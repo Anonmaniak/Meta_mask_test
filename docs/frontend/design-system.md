@@ -2,7 +2,7 @@
 
 ## 1. Design Philosophy: Cyber-Monolithic Chat Console
 
-The visual architecture of **Zyphra.in** pairs high-contrast monochromatic dark/light surfaces with clear cryptographic trust and wallet-level indicators:
+The visual architecture of **Zyphra.in** pairs high-contrast monochromatic dark/light surfaces with clear cryptographic trust and wallet indicators:
 - **Minimalist Brand Monolith**: Clean `[Z] zyphra.in` header mark with zero clutter or subtitle noise.
 - **Dual Theme Support (`dark` / `light`)**: Controlled via `[data-theme="dark"]` and `[data-theme="light"]` CSS custom properties in `frontend/src/index.css`.
 - **Clear Security Mode Distinction Inside the Unified Chat Console**:

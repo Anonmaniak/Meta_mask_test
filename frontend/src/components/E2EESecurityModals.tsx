@@ -26,7 +26,7 @@ import {
   setGroupMemberRole,
   type GroupJoinRequestRecord,
 } from '../services/platformApi.ts';
-import { formatAddress, formatEth } from '../services/web3.ts';
+import { formatAddress } from '../services/web3.ts';
 
 const modalBackdropStyle: React.CSSProperties = {
   position: 'fixed',
@@ -86,8 +86,6 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteText, setDeleteText] = useState('');
   const [tab, setTab] = useState<'members' | 'policy' | 'invites'>('members');
-  // Paid status is shown read-only here (only the platform admin sets prices, in /Admin456).
-  const [paidInfo, setPaidInfo] = useState<{ isPaid: boolean; monthlyUsd: number } | null>(null);
   const [memberInput, setMemberInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -96,7 +94,6 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
   // Access Policy form state
   const [desc, setDesc] = useState('');
   const [visibility, setVisibility] = useState<'public' | 'invite_only'>('invite_only');
-  const [minEth, setMinEth] = useState('0');
   const [requireInvite, setRequireInvite] = useState(true);
 
   // Join requests (invite links were removed: admins add people, who Accept or Reject)
@@ -117,13 +114,8 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
     setInfoMsg(null);
     fetchGroupPolicy(group.group_id)
       .then((res) => {
-        setPaidInfo({
-          isPaid: Boolean((res.policy as any).is_paid),
-          monthlyUsd: Number((res.policy as any).entry_fee_usd || 0),
-        });
         setDesc(res.policy.description || '');
         setVisibility(res.policy.visibility || 'invite_only');
-        setMinEth(res.policy.min_eth_balance_eth || '0');
         setRequireInvite(Boolean(res.policy.require_invitation));
       })
       .catch(() => { });
@@ -156,7 +148,6 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
       await updateGroupPolicy(group.group_id, {
         description: desc,
         visibility,
-        min_eth_balance_eth: minEth || '0',
         require_invitation: requireInvite,
       });
       setInfoMsg('Group settings saved.');
@@ -436,11 +427,7 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
                 }}
               >
                 <div style={{ fontWeight: 600, fontSize: '0.92rem' }}>Delete this group</div>
-                {paidInfo?.isPaid ? (
-                  <div style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
-                    Paid groups can only be deleted by the platform admin, because members paid for access.
-                  </div>
-                ) : !deleteOpen ? (
+                {!deleteOpen ? (
                   <>
                     <div style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
                       Removes the group for everyone: all members, messages and files. This cannot be undone.
@@ -532,13 +519,9 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
 
         {tab === 'policy' && (
           <form onSubmit={handleSavePolicy} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            {paidInfo && (
-              <div style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
-                {paidInfo.isPaid
-                  ? `Paid group${paidInfo.monthlyUsd > 0 ? ` ($${paidInfo.monthlyUsd.toFixed(2)}/month)` : ''}. Saving here keeps it paid; only the platform admin changes prices.`
-                  : 'Free group.'}
-              </div>
-            )}
+            <div style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
+              Every member of Zyphra can be in a group: there is no extra price or wallet-balance requirement.
+            </div>
             <div>
               <label style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>Group description</label>
               <input
@@ -560,7 +543,7 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
               />
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '10px' }}>
               <div>
                 <label style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>Visibility</label>
                 <select
@@ -581,28 +564,6 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
                   <option value="invite_only">Private (admins add people)</option>
                   <option value="public">Anyone can find it</option>
                 </select>
-              </div>
-
-              <div>
-                <label style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>Minimum wallet balance (ETH)</label>
-                <input
-                  type="text"
-                  value={minEth}
-                  disabled={!isGroupAdmin}
-                  onChange={(e) => setMinEth(e.target.value)}
-                  placeholder="0"
-                  style={{
-                    width: '100%',
-                    marginTop: '4px',
-                    background: 'var(--bg-input)',
-                    border: '1px solid var(--border-strong)',
-                    borderRadius: '8px',
-                    padding: '8px 10px',
-                    color: 'var(--text-main)',
-                    fontSize: '0.9rem',
-                    fontFamily: 'ui-monospace, monospace',
-                  }}
-                />
               </div>
             </div>
 
@@ -657,10 +618,7 @@ export const MlsGroupSecurityModal: React.FC<MlsGroupSecurityModalProps> = ({
                     }}
                   >
                     <div>
-                      <strong>{req.username ? `@${req.username}` : 'New member'}</strong>{' '}
-                      <span style={{ color: 'var(--text-secondary)' }}>
-                        • {formatEth(req.qualifying_balance_wei || '0', 4)} ETH
-                      </span>
+                      <strong>{req.username ? `@${req.username}` : 'New member'}</strong>
                     </div>
                     <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                       <button
@@ -1026,7 +984,7 @@ export const AccountDevicesVaultModal: React.FC<AccountDevicesVaultModalProps> =
                     style={{ padding: '4px 8px', fontSize: '0.9rem' }}
                     disabled={busy}
                     onClick={async () => {
-                      if (!confirm('Sign out this device? It will no longer receive your private messages.')) return;
+                      if (!confirm('Sign out this device? That browser is signed out and will no longer receive your private messages. Signing in there again needs your wallet.')) return;
                       setBusy(true);
                       try {
                         await onRevokeDevice(d.device_id);

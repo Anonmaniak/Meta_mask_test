@@ -3,10 +3,10 @@ Unified Relational Platform Database Layer (Neon PostgreSQL + SQLite Fallback).
 
 Implements all non-payment chatting platform entities anchored to permanent `user_id`:
 - Extended user profiles, username history & reservation quarantine, wallet change history
-- Configurable Wallet-Based Levels (starting at Level 7), RPC balance snapshots & level history
+- Membership: one admin-set monthly ETH price (yearly = 12 x), on-chain verified payments, subscriptions
 - Open Public Chat (readable feed, configurable guest policy, edit/delete, retention)
 - Username search directory, user blocks, DM read receipts, abuse reports & moderation actions
-- Group access policies (min_level, min_eth_balance_wei, visibility), invite links, join requests & leave-group
+- Group access policies (visibility, invitation), invite links, join requests & leave-group
 - Role-based Admin roles (`superadmin`, `moderator`), platform settings & immutable audit logs
 """
 
@@ -16,7 +16,6 @@ import json
 import secrets
 import sqlite3
 import logging
-import threading
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from typing import Optional, List, Dict, Any, Tuple, Union
@@ -29,16 +28,6 @@ import auth_cache
 
 logger = logging.getLogger(__name__)
 _platform_tables_initialized = False
-
-_user_qualification_locks: Dict[str, threading.Lock] = {}
-_locks_meta_lock = threading.Lock()
-
-
-def _get_user_qualification_lock(user_id: str) -> threading.Lock:
-    with _locks_meta_lock:
-        if user_id not in _user_qualification_locks:
-            _user_qualification_locks[user_id] = threading.Lock()
-        return _user_qualification_locks[user_id]
 
 DEFAULT_PLATFORM_SETTINGS: Dict[str, Any] = {
     "public_chat_max_length": 1000,
@@ -56,15 +45,8 @@ DEFAULT_PLATFORM_SETTINGS: Dict[str, Any] = {
     "authorized_payment_destination": None,
     # Kept only so old databases/clients do not break; no longer used (the active network above decides).
     "allowed_payment_chain_ids": [1, 11155111],
-    # Membership price in USD, converted to ETH at the live rate. 0 = free until the admin sets a price.
-    "platform_entry_fee_usd": "0",   # MONTHLY membership price in USD
-    # YEARLY membership price in USD. "0" = automatic (12 x the monthly price). Members choose monthly or yearly.
-    "platform_yearly_fee_usd": "0",
-    "use_live_eth_price": True,
-    # Fixed ETH/USD rate: used when live pricing is off or every live source is unreachable.
-    "eth_usd_price": float(os.getenv("ETH_USD_PRICE", "2500.0")),
-    # Legacy (ETH-denominated) fee. Kept for old databases; no longer used for pricing.
-    "platform_entry_fee_eth": os.getenv("PLATFORM_ENTRY_FEE_ETH", "0.01"),
+    # The membership price is NOT a default: it is MEMBERSHIP_PRICE_KEY below, set only by the admin
+    # (or by migration 016 when upgrading a database whose old USD price was 0, i.e. free).
     # Banner at the top of the app for everyone ("Maintenance Sunday 10 pm"). Empty text = no banner.
     # announcement_id changes whenever the text changes, so members who closed the old one see the new one.
     "announcement_text": "",
@@ -79,15 +61,69 @@ DEFAULT_PLATFORM_SETTINGS: Dict[str, Any] = {
     "payment_settings_previous": None,
 }
 
+# ---- Membership price: ONE authoritative setting ----
+# The MONTHLY membership price in ETH, as a decimal string ("0.05"), set by the admin. A yearly
+# membership costs exactly 12 x this amount. Three states:
+#   missing / null -> not configured: nobody can pay yet, membership is NOT free (fail closed);
+#   "0"            -> membership is free for everyone;
+#   > 0            -> members pay this amount (or 12 x for a year), verified on-chain.
+MEMBERSHIP_PRICE_KEY = "membership_monthly_fee_eth"
+YEARLY_MONTHS = 12
+MAX_MONTHLY_FEE_WEI = 1000 * 10**18  # sanity bound for an admin typo: 1,000 ETH a month
+
+# Settings that can be written: the defaults above plus the membership price (deliberately no default).
+WRITABLE_SETTING_KEYS = frozenset(DEFAULT_PLATFORM_SETTINGS) | {MEMBERSHIP_PRICE_KEY}
+
 # Payment settings whose change pauses new payments for a short while.
 PAYMENT_SETTING_KEYS = (
-    "platform_entry_fee_usd",
-    "platform_yearly_fee_usd",
+    MEMBERSHIP_PRICE_KEY,
     "authorized_payment_destination",
     "default_balance_chain_id",
-    "eth_usd_price",
-    "use_live_eth_price",
 )
+
+
+def parse_eth_amount_to_wei(raw: Any) -> int:
+    """Exact ETH -> wei for an admin-entered amount (no floats). Raises ValueError when invalid."""
+    from decimal import Decimal, InvalidOperation
+
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        raise ValueError("amount is empty")
+    try:
+        amount = Decimal(text)
+    except InvalidOperation:
+        raise ValueError("amount must be a number")
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("amount must be zero or more")
+    wei = amount * Decimal(10**18)
+    if wei != wei.to_integral_value():
+        raise ValueError("amount has more than 18 decimal places")
+    wei_int = int(wei)
+    if wei_int > MAX_MONTHLY_FEE_WEI:
+        raise ValueError("amount is above 1000 ETH")
+    return wei_int
+
+
+def format_wei_as_eth(wei: int) -> str:
+    """'50000000000000000' -> '0.05' (exact, no trailing zeros)."""
+    if not wei:
+        return "0"
+    s = format(Decimal(int(wei)) / Decimal(10**18), "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def membership_monthly_fee_wei(settings: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """The configured monthly price in wei; None when the admin has not set a price (fail closed)."""
+    raw = (settings if settings is not None else get_platform_settings()).get(MEMBERSHIP_PRICE_KEY)
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return parse_eth_amount_to_wei(raw)
+    except ValueError:
+        logger.error("Stored membership price %r is invalid: payments stay closed until the admin fixes it", raw)
+        return None
 
 
 def _payment_update_lock_minutes() -> float:
@@ -191,12 +227,6 @@ def ensure_platform_tables() -> None:
             "bio TEXT",
             "avatar_url TEXT",
             "username_changed_at TEXT",
-            "current_level INTEGER NOT NULL DEFAULT 7",
-            "highest_level INTEGER NOT NULL DEFAULT 7",
-            "qualifying_balance_wei TEXT NOT NULL DEFAULT '0'",
-            "qualifying_chain_id INTEGER NOT NULL DEFAULT 1",
-            "last_balance_verified_at TEXT",
-            "level_grace_expires_at TEXT",
             "account_status TEXT NOT NULL DEFAULT 'active'",
             "suspended_until TEXT",
             "suspension_reason TEXT",
@@ -207,7 +237,6 @@ def ensure_platform_tables() -> None:
         ):
             _sqlite_add_col_safe(cur, "chat_users", col_def)
 
-        _sqlite_add_col_safe(cur, "level_definitions", "min_payment_wei TEXT NOT NULL DEFAULT '0'")
         _sqlite_add_col_safe(cur, "group_access_policies", "is_paid INTEGER NOT NULL DEFAULT 0")
         _sqlite_add_col_safe(cur, "group_access_policies", "entry_fee_eth TEXT NOT NULL DEFAULT '0'")
         _sqlite_add_col_safe(cur, "group_access_policies", "entry_fee_usd TEXT NOT NULL DEFAULT '0'")
@@ -236,50 +265,12 @@ def ensure_platform_tables() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_wallet_hist_user ON wallet_change_history(user_id, created_at DESC);
 
-            CREATE TABLE IF NOT EXISTS level_definitions (
-                level INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                min_balance_wei TEXT NOT NULL DEFAULT '0',
-                min_payment_wei TEXT NOT NULL DEFAULT '0',
-                max_balance_wei TEXT,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                privileges_json TEXT NOT NULL DEFAULT '{}',
-                policy_version INTEGER NOT NULL DEFAULT 1,
-                effective_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS wallet_balance_snapshots (
-                snapshot_id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                wallet_address TEXT NOT NULL,
-                chain_id INTEGER NOT NULL,
-                balance_wei TEXT NOT NULL,
-                block_number INTEGER NOT NULL,
-                rpc_source TEXT NOT NULL DEFAULT 'verified_rpc',
-                verified_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_bal_snap_user ON wallet_balance_snapshots(user_id, verified_at DESC);
-
-            CREATE TABLE IF NOT EXISTS level_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id TEXT NOT NULL,
-                previous_level INTEGER NOT NULL,
-                new_level INTEGER NOT NULL,
-                qualifying_balance_wei TEXT NOT NULL,
-                block_number INTEGER,
-                reason TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-
             CREATE TABLE IF NOT EXISTS public_chat_messages (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT NOT NULL UNIQUE,
                 author_user_id TEXT,
                 guest_id TEXT,
                 display_name TEXT NOT NULL,
-                author_level INTEGER NOT NULL DEFAULT 7,
                 is_guest INTEGER NOT NULL DEFAULT 0,
                 content TEXT NOT NULL,
                 edited_at TEXT,
@@ -294,8 +285,6 @@ def ensure_platform_tables() -> None:
                 description TEXT NOT NULL DEFAULT '',
                 avatar_url TEXT,
                 visibility TEXT NOT NULL DEFAULT 'invite_only',
-                min_level INTEGER NOT NULL DEFAULT 7,
-                min_eth_balance_wei TEXT NOT NULL DEFAULT '0',
                 require_invitation INTEGER NOT NULL DEFAULT 1,
                 is_paid INTEGER NOT NULL DEFAULT 0,
                 entry_fee_eth TEXT NOT NULL DEFAULT '0',
@@ -496,6 +485,22 @@ def seed_default_settings() -> None:
                 """,
                 (k, json.dumps(v), ts),
             )
+        # Local SQLite runs no SQL migrations: same carry-over as migration 016 (free stays free; an old
+        # USD price leaves the ETH price unset, i.e. payments closed until the admin sets it).
+        cur.execute("SELECT setting_value_json FROM platform_settings WHERE setting_key = ?", (MEMBERSHIP_PRICE_KEY,))
+        if cur.fetchone() is None:
+            cur.execute("SELECT setting_value_json FROM platform_settings WHERE setting_key = 'platform_entry_fee_usd'")
+            old_usd = cur.fetchone()
+            try:
+                was_free = old_usd is None or float(_jload(old_usd[0], "0") or 0) == 0
+            except (TypeError, ValueError):
+                was_free = False
+            if was_free:
+                cur.execute(
+                    "INSERT INTO platform_settings (setting_key, setting_value_json, updated_by, updated_at) "
+                    "VALUES (?, ?, 'system', ?)",
+                    (MEMBERSHIP_PRICE_KEY, json.dumps("0"), ts),
+                )
         chat_db._sqlite_conn.commit()
 
 
@@ -690,12 +695,11 @@ def list_audit_logs(
 def get_platform_settings() -> Dict[str, Any]:
     """Platform settings change rarely; cached for a few seconds (cleared on every settings write)."""
     cached = auth_cache.get("settings", "all")
-    if cached is not None:
-        return cached
-    gen = auth_cache.generation()
-    merged = _get_platform_settings_uncached()
-    auth_cache.put("settings", "all", merged, gen)
-    return merged
+    if cached is None:
+        gen = auth_cache.generation()
+        cached = _get_platform_settings_uncached()
+        auth_cache.put("settings", "all", cached, gen)
+    return _apply_payment_network_policy(cached)
 
 
 def _pg_setting_value(val: Any) -> Any:
@@ -761,15 +765,64 @@ def get_authorized_payment_destination() -> Optional[str]:
 
 
 SUPPORTED_PAYMENT_CHAIN_IDS = (1, 11155111)
+MAINNET_CHAIN_ID = 1
+SEPOLIA_CHAIN_ID = 11155111
+
+
+def testnet_payments_allowed() -> bool:
+    """May a Sepolia (free test ETH) payment grant membership on this server?
+
+    Development: yes. Production (Render, or ENVIRONMENT=production): NO, unless the server is a
+    staging server that says so with ALLOW_TESTNET_PAYMENTS=true. A production server therefore only
+    ever accepts Ethereum Mainnet, whatever the Active-network setting in the database says."""
+    import origin_policy  # same production rule as CORS / WebSockets (RENDER or ENVIRONMENT)
+
+    if not origin_policy.is_production_env():
+        return True
+    return os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes")
+
+
+def permitted_payment_chain_ids() -> Tuple[int, ...]:
+    """Networks this server may take payments on at all (the admin chooses one of them)."""
+    return SUPPORTED_PAYMENT_CHAIN_IDS if testnet_payments_allowed() else (MAINNET_CHAIN_ID,)
+
+
+def _apply_payment_network_policy(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The settings as they take effect: on a Mainnet-only production server a stored Sepolia
+    choice (or the Sepolia default of a fresh database) reads as Mainnet everywhere: pricing,
+    admin console and payment verification. The stored row itself is not changed."""
+    try:
+        cid = int(settings.get("default_balance_chain_id") or SEPOLIA_CHAIN_ID)
+    except (ValueError, TypeError):
+        cid = SEPOLIA_CHAIN_ID
+    permitted = permitted_payment_chain_ids()
+    if cid in permitted:
+        return settings
+    effective = dict(settings)
+    effective["default_balance_chain_id"] = MAINNET_CHAIN_ID if MAINNET_CHAIN_ID in permitted else permitted[0]
+    return effective
+
+
+def stored_active_chain_id_differs() -> bool:
+    """True when the database asks for a network this server will not use (production + Sepolia)."""
+    try:
+        stored = int(_get_platform_settings_uncached().get("default_balance_chain_id") or SEPOLIA_CHAIN_ID)
+    except (ValueError, TypeError):
+        return True
+    return stored not in permitted_payment_chain_ids()
 
 
 def get_active_chain_id() -> int:
-    """The network the admin selected in /Admin456 ("Active Ethereum Network")."""
+    """The network payments are taken on: the admin's choice in /Admin456 ("Active Ethereum
+    Network"), limited to the networks this server permits (production: Mainnet only)."""
     try:
-        cid = int(get_platform_settings().get("default_balance_chain_id") or 11155111)
+        cid = int(get_platform_settings().get("default_balance_chain_id") or SEPOLIA_CHAIN_ID)
     except (ValueError, TypeError):
-        cid = 11155111
-    return cid if cid in SUPPORTED_PAYMENT_CHAIN_IDS else 11155111
+        cid = SEPOLIA_CHAIN_ID
+    permitted = permitted_payment_chain_ids()
+    if cid in permitted:
+        return cid
+    return MAINNET_CHAIN_ID if MAINNET_CHAIN_ID in permitted else permitted[0]
 
 
 def get_allowed_payment_chain_ids() -> List[int]:
@@ -897,169 +950,37 @@ def _extend_subscription_cur(cur: Any, pg: bool, user_id: str, scope_type: str, 
     return new_until
 
 
-def _effective_yearly_usd(monthly_usd: float, yearly_cfg: Any) -> float:
-    """Yearly price: what the admin set, or automatically 12 x monthly when left at 0."""
-    if monthly_usd <= 0:
-        return 0.0
-    try:
-        y = float(yearly_cfg or 0)
-    except (TypeError, ValueError):
-        y = 0.0
-    return round(y, 2) if y > 0 else round(monthly_usd * 12, 2)
-
-
-def _plan_quote(usd: float, days: int) -> Dict[str, Any]:
-    q = usd_to_eth_quote(usd)
-    return {"usd": q["usd"], "eth": q["eth"], "wei": q["wei"], "days": days}
-
-
-def usd_to_eth_quote(fee_usd: Any) -> Dict[str, Any]:
-    """Converts a USD amount to ETH at the current rate (live, with the admin's fixed fallback).
-    The ETH amount is rounded UP to 6 decimals so a quote can never be below the USD price."""
-    from decimal import Decimal, ROUND_CEILING
-    import price_oracle
-
-    settings = get_platform_settings()
-    try:
-        usd = Decimal(str(fee_usd if fee_usd not in (None, "") else "0").strip())
-        if usd < 0:
-            usd = Decimal(0)
-    except Exception:
-        usd = Decimal(0)
-
-    rate, rate_source = price_oracle.get_eth_usd_rate(
-        settings.get("eth_usd_price") or 2500.0,
-        use_live=bool(settings.get("use_live_eth_price", True)),
-    )
-    rate_dec = Decimal(str(rate))
-    if usd == 0:
-        wei = 0
-    else:
-        eth_rounded = (usd / rate_dec).quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
-        wei = int(eth_rounded * Decimal(10**18))
-
-    eth_str = format(Decimal(wei) / Decimal(10**18), "f") if wei else "0"
-    if "." in eth_str:
-        eth_str = eth_str.rstrip("0").rstrip(".") or "0"
-    return {
-        "usd": float(usd),
-        "eth": eth_str,
-        "wei": str(wei),
-        "eth_usd_price": float(rate_dec),
-        "rate_source": rate_source,
-    }
-
-
-def get_group_pricing(group_id: str) -> Dict[str, Any]:
-    """Authoritative price of a paid group: a MONTHLY and a YEARLY plan.
-
-    The admin sets the monthly price in USD (`entry_fee_usd`) and optionally a yearly price
-    (`entry_fee_yearly_usd`; 0 = automatic, 12 x monthly). Both are converted to ETH at the live rate.
-    `entry_fee_*` keys describe the monthly plan (kept for older clients); `plans` has both.
-    Groups created before USD pricing keep their fixed ETH fee as the monthly price."""
-    pol = get_group_access_policy(group_id)
-    is_paid = bool(pol.get("is_paid"))
-    try:
-        fee_usd = float(pol.get("entry_fee_usd") or 0)
-    except Exception:
-        fee_usd = 0.0
-
-    if is_paid and fee_usd > 0:
-        yearly_usd = _effective_yearly_usd(fee_usd, pol.get("entry_fee_yearly_usd"))
-        monthly = _plan_quote(fee_usd, PERIOD_DAYS["monthly"])
-        yearly = _plan_quote(yearly_usd, PERIOD_DAYS["yearly"])
-        q = usd_to_eth_quote(fee_usd)
-        return {"is_paid": True, "entry_fee_usd": monthly["usd"], "entry_fee_eth": monthly["eth"],
-                "entry_fee_wei": monthly["wei"], "entry_fee_yearly_usd": yearly["usd"],
-                "plans": {"monthly": monthly, "yearly": yearly},
-                "eth_usd_price": q["eth_usd_price"], "rate_source": q["rate_source"], "pricing_mode": "usd"}
-
-    # Legacy fixed-ETH group (or free group)
-    fee_wei = str(pol.get("entry_fee_wei") or "0") if is_paid else "0"
-    fee_eth = str(pol.get("entry_fee_eth") or "0") if is_paid else "0"
-    q = usd_to_eth_quote(0)
-    try:
-        usd_equiv = round(float(fee_eth) * q["eth_usd_price"], 2) if is_paid else 0.0
-    except Exception:
-        usd_equiv = 0.0
-    yearly_wei = str(int(fee_wei or 0) * 12)
-    yearly_eth = format(Decimal(yearly_wei) / Decimal(10**18), "f").rstrip("0").rstrip(".") if int(yearly_wei) else "0"
-    plans = {
-        "monthly": {"usd": usd_equiv, "eth": fee_eth, "wei": fee_wei, "days": PERIOD_DAYS["monthly"]},
-        "yearly": {"usd": round(usd_equiv * 12, 2), "eth": yearly_eth or "0", "wei": yearly_wei, "days": PERIOD_DAYS["yearly"]},
-    }
-    return {"is_paid": is_paid, "entry_fee_usd": usd_equiv, "entry_fee_eth": fee_eth,
-            "entry_fee_wei": fee_wei, "entry_fee_yearly_usd": plans["yearly"]["usd"], "plans": plans,
-            "eth_usd_price": q["eth_usd_price"], "rate_source": q["rate_source"], "pricing_mode": "fixed_eth"}
-
-
 def get_platform_pricing() -> Dict[str, Any]:
     """
-    Authoritative membership pricing.
+    Authoritative membership pricing: ONE admin-set monthly ETH amount (no USD, no exchange rate).
 
-    The admin sets `platform_entry_fee_usd`; the ETH amount is derived from the live
-    ETH/USD rate (falling back to the admin's fixed `eth_usd_price`). The ETH amount is
-    rounded UP to 6 decimals so a quote can never be a hair below the USD price, and
-    the wei value is exactly what the ETH string says.
+    - monthly plan: the configured amount, 30 days of access;
+    - yearly plan: exactly 12 x the monthly amount, 365 days of access.
 
-    Returns:
-    - platform_entry_fee_usd: float (what the admin configured)
-    - platform_entry_fee_eth / platform_entry_fee_wei: the amount to send now
-    - eth_usd_price: rate used, rate_source: 'live' | 'live_cached' | 'live_stale' | 'admin_fixed'
-    - authorized_payment_destination, allowed_payment_chain_ids, quoted_at
+    `price_configured` is False until the admin sets a price: payments are then refused (fail closed).
+    `membership_free` is True when the admin set the price to 0.
+    `platform_entry_fee_eth` / `platform_entry_fee_wei` repeat the monthly plan (older clients read them).
     """
-    from decimal import Decimal, ROUND_CEILING
-    import price_oracle
-
     settings = get_platform_settings()
     _upd = payments_updating_status(settings)
-    try:
-        fee_usd = Decimal(str(settings.get("platform_entry_fee_usd") or "0").strip())
-        if fee_usd < 0:
-            fee_usd = Decimal(0)
-    except Exception:
-        fee_usd = Decimal(0)
+    monthly_wei = membership_monthly_fee_wei(settings)
+    configured = monthly_wei is not None
+    m_wei = monthly_wei or 0
+    y_wei = m_wei * YEARLY_MONTHS
 
-    rate, rate_source = price_oracle.get_eth_usd_rate(
-        settings.get("eth_usd_price") or 2500.0,
-        use_live=bool(settings.get("use_live_eth_price", True)),
-    )
-    rate_dec = Decimal(str(rate))
-
-    if fee_usd == 0:
-        fee_wei_int = 0
-    else:
-        eth_exact = fee_usd / rate_dec
-        eth_rounded = eth_exact.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
-        fee_wei_int = int(eth_rounded * Decimal(10**18))
-
-    fee_eth_str = format(Decimal(fee_wei_int) / Decimal(10**18), "f") if fee_wei_int else "0"
-    if "." in fee_eth_str:
-        fee_eth_str = fee_eth_str.rstrip("0").rstrip(".") or "0"
-
-    monthly_usd = float(fee_usd)
-    yearly_cfg = settings.get("platform_yearly_fee_usd")
-    yearly_usd = _effective_yearly_usd(monthly_usd, yearly_cfg)
-    try:
-        yearly_is_auto = float(yearly_cfg or 0) <= 0
-    except (TypeError, ValueError):
-        yearly_is_auto = True
+    def _plan(wei: int, days: int) -> Dict[str, Any]:
+        return {"eth": format_wei_as_eth(wei), "wei": str(wei), "days": days}
 
     return {
-        # Monthly plan (these three keys are what older clients read)
-        "platform_entry_fee_usd": monthly_usd,
-        "platform_entry_fee_eth": fee_eth_str,
-        "platform_entry_fee_wei": str(fee_wei_int),
-        # Monthly + yearly plans: members pick one, access lasts 30 / 365 days from payment
-        "platform_monthly_fee_usd": monthly_usd,
-        "platform_yearly_fee_usd": yearly_usd,
-        "yearly_is_auto": yearly_is_auto,
+        "price_configured": configured,
+        "membership_free": configured and m_wei == 0,
+        "currency": "ETH",
+        "platform_entry_fee_eth": format_wei_as_eth(m_wei),
+        "platform_entry_fee_wei": str(m_wei),
         "plans": {
-            "monthly": _plan_quote(monthly_usd, PERIOD_DAYS["monthly"]),
-            "yearly": _plan_quote(yearly_usd, PERIOD_DAYS["yearly"]),
+            "monthly": _plan(m_wei, PERIOD_DAYS["monthly"]),
+            "yearly": _plan(y_wei, PERIOD_DAYS["yearly"]),
         },
-        "eth_usd_price": float(rate_dec),
-        "rate_source": rate_source,
         "quoted_at": _now_iso(),
         "authorized_payment_destination": get_authorized_payment_destination(),
         "allowed_payment_chain_ids": get_allowed_payment_chain_ids(),
@@ -1150,19 +1071,6 @@ def has_active_access_grant(user_id: str, scope_type: str, scope_id: str) -> boo
         return False
     g = get_access_grant(uid, scope_type, scope_id)
     return bool(g and g["active"])
-
-
-def active_group_grant_ids(user_id: str) -> set:
-    """Ids of every group the member currently has free access to (one query, for list screens)."""
-    uid = (user_id or "").strip()
-    if not uid:
-        return set()
-    rows, _ = _grant_run(
-        f"SELECT {_GRANT_COLS} FROM access_grants WHERE user_id = {{p}} AND scope_type = 'group' AND revoked_at IS NULL",
-        (uid,),
-        fetch="all",
-    )
-    return {g["scope_id"] for g in (_grant_dict(r) for r in rows) if g["active"]}
 
 
 def list_user_access_grants(user_id: str) -> List[Dict[str, Any]]:
@@ -1363,7 +1271,7 @@ def _access_end(sub: Optional[Dict[str, Any]], grant: Optional[Dict[str, Any]], 
 
 
 def list_renewal_reminders(user_id: str) -> List[Dict[str, Any]]:
-    """Membership / paid-group access ending within 7 days, within a day, or ended in the last 14 days.
+    """Membership access ending within 7 days, within a day, or ended in the last 14 days.
     Each item has a `key` that changes per stage, so the app notifies once per stage."""
     uid = (user_id or "").strip()
     if not uid:
@@ -1392,20 +1300,6 @@ def list_renewal_reminders(user_id: str) -> List[Dict[str, Any]]:
         if until and not forever:
             add("platform", "platform", "Membership", until, bool(grant and grant.get("expires_at") == until.isoformat()))
 
-    group_ids = {s["scope_id"] for s in list_user_subscriptions(uid) if s["scope_type"] == "group"}
-    group_ids |= {g["scope_id"] for g in admin_list_access_grants(scope_type="group", user_id=uid, include_inactive=True)}
-    for gid in sorted(group_ids):
-        grp = e2ee_db.get_mls_group(gid)
-        if not grp or not get_group_access_policy(gid).get("is_paid"):
-            continue
-        if is_admin or is_group_admin(gid, uid) or not e2ee_db.get_member_record(gid, uid):
-            continue
-        if not e2ee_db.is_active_group_member(gid, uid):
-            continue
-        grant = get_access_grant(uid, "group", gid)
-        until, forever = _access_end(get_subscription(uid, "group", gid), grant, now)
-        if until and not forever:
-            add("group", gid, grp.get("name") or "Group", until, bool(grant and grant.get("expires_at") == until.isoformat()))
 
     order = {"expired": 0, "1d": 1, "7d": 2}
     out.sort(key=lambda r: (order[r["stage"]], r["expires_at"]))
@@ -1434,8 +1328,9 @@ def has_user_paid_platform_entry(user_id: str, *, fresh: bool = False) -> bool:
 
 
 def _has_user_paid_platform_entry_uncached(user_id: str) -> bool:
-    """True for admins, when membership is free (monthly price $0), while a paid subscription is active,
-    or while an admin has given the member free access."""
+    """True for admins, when membership is free (the admin set the monthly ETH price to 0), while a paid
+    subscription is active, or while an admin has given the member free access. Membership is the only
+    access requirement: there are no levels, balance thresholds or paid tiers."""
     _ready()
     clean_uid = (user_id or "").strip()
     if not clean_uid:
@@ -1443,54 +1338,24 @@ def _has_user_paid_platform_entry_uncached(user_id: str) -> bool:
     role = get_admin_role(clean_uid)
     if role in ("superadmin", "moderator"):
         return True
-    try:
-        if float(get_platform_settings().get("platform_entry_fee_usd") or 0) <= 0:
-            return True  # admin set the monthly price to $0: membership is free for everyone
-    except Exception:
-        pass
+    if _membership_is_free():
+        return True  # admin set the monthly price to 0: membership is free for everyone
     if has_active_subscription(clean_uid, "platform", "platform"):
         return True
     return has_active_access_grant(clean_uid, "platform", "platform")  # free access from an admin
-
-
-def has_user_paid_group_entry(user_id: str, group_id: str) -> bool:
-    """True while the member's subscription to this group is active, an admin gave them free access,
-    or they are a platform/group admin. Positive results are cached briefly (30 s, cleared on
-    group payments, grants, role changes, and policy updates); negative results are never cached."""
-    clean_uid = (user_id or "").strip()
-    clean_gid = (group_id or "").strip()
-    if not clean_uid or not clean_gid:
-        return False
-    cache_key = f"{clean_uid}|{clean_gid}"
-    if auth_cache.get("paid_group", cache_key) is True:
-        return True
-    gen = auth_cache.generation()
-    _ready()
-    result = (
-        get_admin_role(clean_uid) in ("superadmin", "moderator")
-        or is_group_admin(clean_gid, clean_uid)
-        or has_active_subscription(clean_uid, "group", clean_gid)
-        or has_active_access_grant(clean_uid, "group", clean_gid)
-    )
-    if result:
-        auth_cache.put("paid_group", cache_key, True, gen)
-    return result
 
 
 def _setting_differs(
     key: str, new_val: Any, old_val: Any, old_settings: Dict[str, Any], updates: Dict[str, Any]
 ) -> bool:
     """Did the admin really change this payment setting? (Saving the form unchanged must not pause payments.)"""
-    if key == "eth_usd_price":
-        # The fixed rate only affects prices while live pricing is off.
-        live_after = bool(updates.get("use_live_eth_price", old_settings.get("use_live_eth_price", True)))
-        if live_after:
-            return False
-    if key in ("platform_entry_fee_usd", "platform_yearly_fee_usd", "eth_usd_price"):
-        try:
-            return round(float(new_val or 0), 6) != round(float(old_val or 0), 6)
-        except (TypeError, ValueError):
-            return True
+    if key == MEMBERSHIP_PRICE_KEY:
+        def _w(v: Any) -> Optional[int]:
+            try:
+                return None if v is None or str(v).strip() == "" else parse_eth_amount_to_wei(v)
+            except ValueError:
+                return None
+        return _w(new_val) != _w(old_val)
     if key == "authorized_payment_destination":
         return str(new_val or "").lower() != str(old_val or "").lower()
     if key == "default_balance_chain_id":
@@ -1498,7 +1363,7 @@ def _setting_differs(
             return int(new_val) != int(old_val)
         except (TypeError, ValueError):
             return True
-    return bool(new_val) != bool(old_val) if key == "use_live_eth_price" else new_val != old_val
+    return new_val != old_val
 
 
 def clear_payment_change_state(actor_user_id: str = "system") -> None:
@@ -1555,7 +1420,8 @@ def get_previous_payment_settings() -> Optional[Dict[str, Any]]:
     return prev
 
 
-@auth_cache.invalidates_auth_cache(namespaces=('settings', 'user', 'paid'))
+# 'ext_user' too: membership being free (price 0) and each profile's is_platform_paid follow the price.
+@auth_cache.invalidates_auth_cache(namespaces=('settings', 'user', 'paid', 'ext_user'))
 def update_platform_settings(
     updates: Dict[str, Any], actor_user_id: str, _internal: bool = False
 ) -> Dict[str, Any]:
@@ -1569,28 +1435,12 @@ def update_platform_settings(
     except Exception:
         old_pricing = None
 
-    # Normalize & validate platform_entry_fee_usd (the price the admin actually sets)
-    if "platform_entry_fee_usd" in updates:
-        raw_usd = updates["platform_entry_fee_usd"]
+    # The monthly membership price in ETH: stored as the exact decimal string of its wei value.
+    if MEMBERSHIP_PRICE_KEY in updates:
         try:
-            usd_flt = float(raw_usd)
-            if usd_flt < 0 or usd_flt > 100000:
-                raise ValueError("must be between 0 and 100000")
-            updates["platform_entry_fee_usd"] = str(round(usd_flt, 2))
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"Invalid platform entry fee (USD): {exc}")
-
-    if "platform_yearly_fee_usd" in updates:
-        try:
-            y_flt = float(updates["platform_yearly_fee_usd"] or 0)
-            if y_flt < 0 or y_flt > 1000000:
-                raise ValueError("must be between 0 and 1000000")
-            updates["platform_yearly_fee_usd"] = str(round(y_flt, 2))
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"Invalid yearly membership price (USD): {exc}")
-
-    if "use_live_eth_price" in updates:
-        updates["use_live_eth_price"] = bool(updates["use_live_eth_price"])
+            updates[MEMBERSHIP_PRICE_KEY] = format_wei_as_eth(parse_eth_amount_to_wei(updates[MEMBERSHIP_PRICE_KEY]))
+        except ValueError as exc:
+            raise ValueError(f"Invalid monthly membership price (ETH): {exc}")
 
     if "announcement_text" in updates:
         txt = " ".join(str(updates["announcement_text"] or "").translate(_CONTROL_CHARS).split())
@@ -1618,29 +1468,12 @@ def update_platform_settings(
             raise ValueError("Active network must be a chain id number")
         if chain_val not in SUPPORTED_PAYMENT_CHAIN_IDS:
             raise ValueError("Active network must be Ethereum Mainnet (1) or Sepolia (11155111)")
+        if chain_val not in permitted_payment_chain_ids():
+            raise ValueError(
+                "This production server takes payments on Ethereum Mainnet only. Sepolia is for a "
+                "staging server (set ALLOW_TESTNET_PAYMENTS=true there)."
+            )
         updates["default_balance_chain_id"] = chain_val
-
-    # Normalize & validate platform_entry_fee_eth if present
-    if "platform_entry_fee_eth" in updates:
-        raw_fee = updates["platform_entry_fee_eth"]
-        try:
-            fee_flt = float(raw_fee)
-            if fee_flt < 0:
-                raise ValueError("Platform entry fee cannot be negative")
-            updates["platform_entry_fee_eth"] = str(raw_fee).strip()
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"Invalid platform entry fee: {exc}")
-
-    # Normalize & validate eth_usd_price if present
-    if "eth_usd_price" in updates:
-        raw_price = updates["eth_usd_price"]
-        try:
-            price_flt = float(raw_price)
-            if price_flt <= 0:
-                raise ValueError("ETH USD price must be greater than 0")
-            updates["eth_usd_price"] = price_flt
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"Invalid ETH USD price: {exc}")
 
     # Normalize & validate authorized_payment_destination if present in updates
     if "authorized_payment_destination" in updates:
@@ -1703,7 +1536,7 @@ def update_platform_settings(
         try:
             with conn.cursor() as cur:
                 for k, v in updates.items():
-                    if k not in DEFAULT_PLATFORM_SETTINGS:
+                    if k not in WRITABLE_SETTING_KEYS:
                         continue
                     cur.execute(
                         """
@@ -1723,7 +1556,7 @@ def update_platform_settings(
         with chat_db._sqlite_lock:
             cur = chat_db._sqlite_conn.cursor()
             for k, v in updates.items():
-                if k not in DEFAULT_PLATFORM_SETTINGS:
+                if k not in WRITABLE_SETTING_KEYS:
                     continue
                 cur.execute(
                     """
@@ -1898,10 +1731,8 @@ def set_admin_role(user_id: str, role: Optional[str], actor_user_id: str) -> Non
 
 @auth_cache.read_cached("ext_user")
 def _membership_is_free() -> bool:
-    try:
-        return float(get_platform_settings().get("platform_entry_fee_usd") or 0) <= 0
-    except Exception:
-        return False
+    """True only when the admin explicitly set the monthly price to 0. An unset price is NOT free."""
+    return membership_monthly_fee_wei() == 0
 
 
 @auth_cache.read_cached("ext_user")
@@ -1909,8 +1740,6 @@ def get_extended_user_fields(user_id: str) -> Dict[str, Any]:
     _ready()
     cols = """
         display_name, bio, avatar_url, username_changed_at,
-        current_level, highest_level, qualifying_balance_wei, qualifying_chain_id,
-        last_balance_verified_at, level_grace_expires_at,
         account_status, suspended_until, suspension_reason,
         show_online_presence, send_read_receipts,
         is_platform_paid, platform_paid_at
@@ -1937,19 +1766,12 @@ def get_extended_user_fields(user_id: str) -> Dict[str, Any]:
         "display_name": row["display_name"],
         "bio": row["bio"],
         "username_changed_at": _iso(row["username_changed_at"]),
-        "current_level": int(row["current_level"] or 7),
-        "highest_level": int(row["highest_level"] or 7),
-        "qualifying_balance_wei": str(row["qualifying_balance_wei"] or "0"),
-        "qualifying_chain_id": int(row["qualifying_chain_id"] or 1),
-        "last_balance_verified_at": _iso(row["last_balance_verified_at"]),
-        "level_grace_expires_at": _iso(row["level_grace_expires_at"]),
         "account_status": row["account_status"] or "active",
         "suspended_until": _iso(row["suspended_until"]),
         "suspension_reason": row["suspension_reason"],
         "show_online_presence": bool(row["show_online_presence"]),
         "send_read_receipts": bool(row["send_read_receipts"]),
-        # Paid for real, OR membership is free right now (admin set the price to $0), OR an admin.
-        # True only while a subscription is active (or membership is free right now, or an admin).
+        # True while a subscription is active, membership is free (price 0), free access was given, or an admin.
         "is_platform_paid": has_user_paid_platform_entry(user_id),
         "platform_paid_at": _iso(row["platform_paid_at"]) if "platform_paid_at" in row.keys() else None,
         "admin_role": get_admin_role(user_id),
@@ -2342,186 +2164,6 @@ def update_user_profile(
 
 
 # ============================================================================
-# RPC WALLET BALANCE VERIFICATION & SNAPSHOTS
-# ============================================================================
-
-@auth_cache.invalidates_auth_cache
-def record_verified_balance_snapshot(
-    user_id: str,
-    wallet_address: str,
-    chain_id: int,
-    balance_wei_int: int,
-    block_number: int,
-    rpc_source: str = "ethereum_rpc",
-) -> Dict[str, Any]:
-    """Persists an RPC-verified balance snapshot and updates qualifying_balance_wei."""
-    _ready()
-    uid = (user_id or "").strip()
-    bal_wei = int(balance_wei_int or 0)
-    cid = int(chain_id or 1)
-    blk = int(block_number or 0)
-    src_label = (rpc_source or "ethereum_rpc").strip()
-    snapshot_id = "bal_" + secrets.token_hex(10)
-    now_ts = _now_iso()
-
-    if _is_pg():
-        conn = chat_db._pg_pool.getconn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO wallet_balance_snapshots (
-                        snapshot_id, user_id, wallet_address, chain_id,
-                        balance_wei, block_number, rpc_source, verified_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
-                    """,
-                    (snapshot_id, uid, wallet_address, cid, str(bal_wei), blk, src_label, now_ts),
-                )
-                cur.execute(
-                    """
-                    UPDATE chat_users
-                    SET qualifying_balance_wei = %s,
-                        qualifying_chain_id = %s,
-                        last_balance_verified_at = %s,
-                        updated_at = %s
-                    WHERE user_id = %s;
-                    """,
-                    (str(bal_wei), cid, now_ts, now_ts, uid),
-                )
-            conn.commit()
-        finally:
-            chat_db._pg_pool.putconn(conn)
-    else:
-        with chat_db._sqlite_lock:
-            cur = chat_db._sqlite_conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO wallet_balance_snapshots (
-                    snapshot_id, user_id, wallet_address, chain_id,
-                    balance_wei, block_number, rpc_source, verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (snapshot_id, uid, wallet_address, cid, str(bal_wei), blk, src_label, now_ts),
-            )
-            cur.execute(
-                """
-                UPDATE chat_users
-                SET qualifying_balance_wei = ?,
-                    qualifying_chain_id = ?,
-                    last_balance_verified_at = ?,
-                    updated_at = ?
-                WHERE user_id = ?
-                """,
-                (str(bal_wei), cid, now_ts, now_ts, uid),
-            )
-            chat_db._sqlite_conn.commit()
-
-    return {
-        "snapshot_id": snapshot_id,
-        "user_id": uid,
-        "wallet_address": wallet_address,
-        "chain_id": cid,
-        "balance_wei": str(bal_wei),
-        "balance_eth": str(Web3.from_wei(bal_wei, "ether")),
-        "block_number": blk,
-        "rpc_source": src_label,
-        "verified_at": now_ts,
-        "wallet_balance_wei": str(bal_wei),
-    }
-
-
-@auth_cache.invalidates_auth_cache
-def reset_user_balance_on_wallet_revoke(user_id: str) -> None:
-    """When a primary wallet is revoked or replaced, reset verified balance to 0."""
-    _ready()
-    ts = _now_iso()
-    if _is_pg():
-        conn = chat_db._pg_pool.getconn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE chat_users
-                    SET qualifying_balance_wei = '0',
-                        qualifying_chain_id = 1,
-                        updated_at = %s
-                    WHERE user_id = %s;
-                    """,
-                    (ts, user_id),
-                )
-            conn.commit()
-        finally:
-            chat_db._pg_pool.putconn(conn)
-    else:
-        with chat_db._sqlite_lock:
-            cur = chat_db._sqlite_conn.cursor()
-            cur.execute(
-                """
-                UPDATE chat_users
-                SET qualifying_balance_wei = '0',
-                    qualifying_chain_id = 1,
-                    updated_at = ?
-                WHERE user_id = ?
-                """,
-                (ts, user_id),
-            )
-            chat_db._sqlite_conn.commit()
-
-
-def list_user_balance_history(user_id: str) -> Dict[str, Any]:
-    _ready()
-    if _is_pg():
-        conn = chat_db._pg_pool.getconn()
-        try:
-            with conn.cursor(cursor_factory=chat_db.RealDictCursor) as cur:
-                cur.execute(
-                    """
-                    SELECT snapshot_id, wallet_address, chain_id, balance_wei, block_number, rpc_source, verified_at
-                    FROM wallet_balance_snapshots WHERE user_id = %s ORDER BY verified_at DESC LIMIT 25;
-                    """,
-                    (user_id,),
-                )
-                snaps = [
-                    {
-                        "snapshot_id": r["snapshot_id"],
-                        "wallet_address": r["wallet_address"],
-                        "chain_id": int(r["chain_id"]),
-                        "balance_wei": str(r["balance_wei"]),
-                        "block_number": int(r["block_number"]),
-                        "rpc_source": r["rpc_source"],
-                        "verified_at": _iso(r["verified_at"]),
-                    }
-                    for r in cur.fetchall()
-                ]
-                return {"snapshots": snaps}
-        finally:
-            chat_db._pg_pool.putconn(conn)
-
-    with chat_db._sqlite_lock:
-        cur = chat_db._sqlite_conn.cursor()
-        cur.execute(
-            """
-            SELECT snapshot_id, wallet_address, chain_id, balance_wei, block_number, rpc_source, verified_at
-            FROM wallet_balance_snapshots WHERE user_id = ? ORDER BY verified_at DESC LIMIT 25
-            """,
-            (user_id,),
-        )
-        snaps = [
-            {
-                "snapshot_id": r["snapshot_id"],
-                "wallet_address": r["wallet_address"],
-                "chain_id": int(r["chain_id"]),
-                "balance_wei": str(r["balance_wei"]),
-                "block_number": int(r["block_number"]),
-                "rpc_source": r["rpc_source"],
-                "verified_at": _iso(r["verified_at"]),
-            }
-            for r in cur.fetchall()
-        ]
-        return {"snapshots": snaps}
-
-
-# ============================================================================
 # AUTHORITATIVE SERVER-SIDE VERIFIED PAYMENT RECORDS
 # ============================================================================
 
@@ -2799,7 +2441,7 @@ def record_verified_payment(
 ) -> Dict[str, Any]:
     """
     Authoritatively updates a payment record to 'verified' inside an atomic database transaction.
-    Recalculates user level based on verified balance + verified payments.
+    Also extends the membership period in the same transaction.
     Idempotent: if already verified, returns existing record without double-counting.
     """
     _ready()
@@ -2992,7 +2634,7 @@ def record_failed_payment(
     recipient_address: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Marks a payment record as 'failed'. Failed payments do not count toward level qualification.
+    Marks a payment record as 'failed'. Failed payments never grant membership.
     If the payment was already verified, it is protected and remains verified.
     """
     _ready()
@@ -3075,7 +2717,7 @@ def record_pending_payment_retry(
 ) -> Dict[str, Any]:
     """
     Increments retry_count and stores a safe retryable pending state.
-    Does NOT count toward level qualification.
+    Does NOT grant membership.
     """
     _ready()
     existing = get_payment_record(payment_id)
@@ -3234,7 +2876,6 @@ def insert_public_chat_message(
     author_user_id: Optional[str],
     guest_id: Optional[str],
     display_name: str,
-    author_level: int = 7,
     is_guest: bool = False,
     reply_to_message_id: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -3260,16 +2901,16 @@ def insert_public_chat_message(
                     f"""
                     INSERT INTO public_chat_messages (
                         message_id, author_user_id, guest_id, display_name,
-                        author_level, is_guest, content, deleted, created_at, reply_to_message_id
+                        is_guest, content, deleted, created_at, reply_to_message_id
                     )
-                    SELECT %s, %s, %s, %s, %s, %s, %s, FALSE, %s, %s
+                    SELECT %s, %s, %s, %s, %s, %s, FALSE, %s, %s
                     WHERE NOT EXISTS (
                         SELECT 1 FROM public_chat_messages
                         WHERE {dup_col} = %s AND content = %s AND created_at >= %s AND deleted = FALSE
                     )
                     RETURNING seq;
                     """,
-                    (message_id, author_user_id, guest_id, display_name, author_level, is_guest, content, ts,
+                    (message_id, author_user_id, guest_id, display_name, is_guest, content, ts,
                      reply_to_message_id, dup_val, content, recent_cutoff),
                 )
                 row = cur.fetchone()
@@ -3289,15 +2930,15 @@ def insert_public_chat_message(
                 f"""
                 INSERT INTO public_chat_messages (
                     message_id, author_user_id, guest_id, display_name,
-                    author_level, is_guest, content, deleted, created_at, reply_to_message_id
+                    is_guest, content, deleted, created_at, reply_to_message_id
                 )
-                SELECT ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+                SELECT ?, ?, ?, ?, ?, ?, 0, ?, ?
                 WHERE NOT EXISTS (
                     SELECT 1 FROM public_chat_messages
                     WHERE {dup_col} = ? AND content = ? AND created_at >= ? AND deleted = 0
                 )
                 """,
-                (message_id, author_user_id, guest_id, display_name, author_level, 1 if is_guest else 0, content, ts,
+                (message_id, author_user_id, guest_id, display_name, 1 if is_guest else 0, content, ts,
                  reply_to_message_id, dup_val, content, recent_cutoff),
             )
             if cur.rowcount == 0:
@@ -3311,7 +2952,6 @@ def insert_public_chat_message(
         "message_id": message_id,
         "author_user_id": author_user_id,
         "display_name": display_name,
-        "author_level": author_level,
         "is_guest": is_guest,
         "content": content,
         "edited_at": None,
@@ -3340,7 +2980,7 @@ def list_public_chat_messages(
                 if before_seq is not None and before_seq > 0:
                     cur.execute(
                         """
-                        SELECT seq, message_id, author_user_id, display_name, author_level,
+                        SELECT seq, message_id, author_user_id, display_name,
                                is_guest, content, edited_at, deleted, created_at, reply_to_message_id
                         FROM public_chat_messages
                         WHERE deleted = FALSE AND created_at >= %s AND seq < %s
@@ -3351,7 +2991,7 @@ def list_public_chat_messages(
                 else:
                     cur.execute(
                         """
-                        SELECT seq, message_id, author_user_id, display_name, author_level,
+                        SELECT seq, message_id, author_user_id, display_name,
                                is_guest, content, edited_at, deleted, created_at, reply_to_message_id
                         FROM public_chat_messages
                         WHERE deleted = FALSE AND created_at >= %s
@@ -3368,7 +3008,7 @@ def list_public_chat_messages(
             if before_seq is not None and before_seq > 0:
                 cur.execute(
                     """
-                    SELECT seq, message_id, author_user_id, display_name, author_level,
+                    SELECT seq, message_id, author_user_id, display_name,
                            is_guest, content, edited_at, deleted, created_at, reply_to_message_id
                     FROM public_chat_messages
                     WHERE deleted = 0 AND created_at >= ? AND seq < ?
@@ -3379,7 +3019,7 @@ def list_public_chat_messages(
             else:
                 cur.execute(
                     """
-                    SELECT seq, message_id, author_user_id, display_name, author_level,
+                    SELECT seq, message_id, author_user_id, display_name,
                            is_guest, content, edited_at, deleted, created_at, reply_to_message_id
                     FROM public_chat_messages
                     WHERE deleted = 0 AND created_at >= ?
@@ -3398,7 +3038,6 @@ def list_public_chat_messages(
             "message_id": r["message_id"],
             "author_user_id": r["author_user_id"],
             "display_name": r["display_name"],
-            "author_level": int(r["author_level"] or 7),
             "is_guest": bool(r["is_guest"]),
             "content": r["content"],
             "edited_at": _iso(r["edited_at"]),
@@ -3637,7 +3276,7 @@ def search_users_directory(query: str, limit: int = 25, exclude_user_id: Optiona
             with conn.cursor(cursor_factory=chat_db.RealDictCursor) as cur:
                 cur.execute(
                     """
-                    SELECT user_id, username, display_name, bio, current_level,
+                    SELECT user_id, username, display_name, bio,
                            show_online_presence, account_status, created_at
                     FROM chat_users
                     WHERE account_status != 'suspended'
@@ -3646,7 +3285,7 @@ def search_users_directory(query: str, limit: int = 25, exclude_user_id: Optiona
                           OR LOWER(COALESCE(display_name, '')) LIKE %s
                           OR LOWER(user_id) LIKE %s
                       )
-                    ORDER BY current_level DESC, created_at DESC
+                    ORDER BY created_at DESC
                     LIMIT %s;
                     """,
                     (pattern, pattern, pattern, limit),
@@ -3659,7 +3298,7 @@ def search_users_directory(query: str, limit: int = 25, exclude_user_id: Optiona
             cur = chat_db._sqlite_conn.cursor()
             cur.execute(
                 """
-                SELECT user_id, username, display_name, bio, current_level,
+                SELECT user_id, username, display_name, bio,
                        show_online_presence, account_status, created_at
                 FROM chat_users
                 WHERE account_status != 'suspended'
@@ -3668,7 +3307,7 @@ def search_users_directory(query: str, limit: int = 25, exclude_user_id: Optiona
                       OR LOWER(COALESCE(display_name, '')) LIKE ?
                       OR LOWER(user_id) LIKE ?
                   )
-                ORDER BY current_level DESC, created_at DESC
+                ORDER BY created_at DESC
                 LIMIT ?
                 """,
                 (pattern, pattern, pattern, limit),
@@ -3684,7 +3323,6 @@ def search_users_directory(query: str, limit: int = 25, exclude_user_id: Optiona
             "username": r["username"],
             "display_name": r["display_name"],
             "bio": r["bio"],
-            "current_level": int(r["current_level"] or 7),
             "show_online_presence": bool(r["show_online_presence"]),
             "created_at": _iso(r["created_at"]),
         })
@@ -4069,36 +3707,20 @@ def get_group_access_policy(group_id: str) -> Dict[str, Any]:
 
 
 def _policy_from_row(group_id: str, row: Optional[Any]) -> Dict[str, Any]:
+    """A group's access rules: who can see it (visibility) and whether joining needs an invitation.
+    Membership is the only other requirement; there are no prices, levels or balance thresholds."""
     if not row:
         return {
             "group_id": group_id,
             "description": "",
             "visibility": "invite_only",
-            "min_eth_balance_wei": "0",
             "require_invitation": True,
-            "is_paid": False,
-            "entry_fee_eth": "0",
-            "entry_fee_usd": "0",
-            "entry_fee_yearly_usd": "0",
-            "entry_fee_wei": "0",
         }
-
-    # Groups are always free (group payments were removed). Old databases may still hold a price in
-    # these columns; it is ignored everywhere, so no group can ask for payment again.
-    is_paid = False
-    fee_eth = fee_wei = fee_usd_str = fee_yearly_str = "0"
-
     return {
         "group_id": row["group_id"],
         "description": row["description"] or "",
         "visibility": row["visibility"] or "invite_only",
-        "min_eth_balance_wei": str(row["min_eth_balance_wei"] or "0"),
         "require_invitation": bool(row["require_invitation"]),
-        "is_paid": is_paid,
-        "entry_fee_eth": fee_eth,
-        "entry_fee_usd": fee_usd_str,
-        "entry_fee_yearly_usd": fee_yearly_str,
-        "entry_fee_wei": fee_wei,
         "updated_at": _iso(row["updated_at"]),
     }
 
@@ -4126,80 +3748,19 @@ def get_group_access_policies_batch(group_ids: List[str]) -> Dict[str, Dict[str,
     return {gid: _policy_from_row(gid, rows.get(gid)) for gid in ids}
 
 
-@auth_cache.invalidates_auth_cache(namespaces=('group', 'group_policy', 'user_groups', 'paid_group'))
+@auth_cache.invalidates_auth_cache(namespaces=('group', 'group_policy', 'user_groups'))
 def upsert_group_access_policy(
     group_id: str,
     description: str,
     visibility: str,
-    min_eth_balance_wei: str = "0",
     require_invitation: bool = True,
     actor_user_id: str = "system",
-    is_paid: bool = False,
-    entry_fee_eth: str = "0",
-    entry_fee_usd: Optional[Any] = None,
-    entry_fee_yearly_usd: Optional[Any] = None,
 ) -> Dict[str, Any]:
+    """Creates or updates a group's access rules. Legacy columns still present in older databases
+    (price, level, minimum balance) are left alone and never read."""
     _ready()
-    # Groups are always free: whatever a caller passes, no price is stored.
-    is_paid, entry_fee_eth, entry_fee_usd, entry_fee_yearly_usd = False, "0", None, "0"
-    # Old columns that no longer mean anything (levels / group avatars were removed): kept so old databases
-    # keep working, always written with these constants.
-    min_level = 7
-    avatar_url = None
-    if int(min_eth_balance_wei) < 0:
-        raise ValueError("min_eth_balance_wei cannot be negative")
-
-    try:
-        fee_float = float(entry_fee_eth or "0")
-        if fee_float < 0:
-            raise ValueError("Group entry fee cannot be negative")
-        clean_entry_fee_eth = str(entry_fee_eth).strip()
-        clean_entry_fee_wei = str(Web3.to_wei(fee_float, "ether"))
-    except ValueError as v_err:
-        raise v_err
-    except Exception:
-        clean_entry_fee_eth = "0"
-        clean_entry_fee_wei = "0"
-
-    # USD price (the way admins set it). If given, it replaces the legacy fixed-ETH fee.
-    if entry_fee_usd is None:
-        clean_entry_fee_usd = None
-    else:
-        try:
-            usd_flt = float(entry_fee_usd)
-            if usd_flt < 0 or usd_flt > 100000:
-                raise ValueError("Group entry fee (USD) must be between 0 and 100000")
-        except (TypeError, ValueError) as v_err:
-            raise ValueError(str(v_err) if "Group entry" in str(v_err) else "Invalid group entry fee (USD)")
-        clean_entry_fee_usd = str(round(usd_flt, 2))
-        clean_entry_fee_eth, clean_entry_fee_wei = "0", "0"  # USD is now the source of truth
-    if is_paid and clean_entry_fee_usd is None and float(clean_entry_fee_eth or 0) <= 0:
-        raise ValueError("A paid group needs an entry fee greater than 0")
-    if is_paid and clean_entry_fee_usd is not None and float(clean_entry_fee_usd) <= 0:
-        raise ValueError("A paid group needs an entry fee greater than 0")
-    if not is_paid:
-        clean_entry_fee_usd, clean_entry_fee_eth, clean_entry_fee_wei = "0", "0", "0"
-    if clean_entry_fee_usd is None:
-        clean_entry_fee_usd = "0"
-
-    # Yearly price (USD). None = keep the current value; 0 = automatic (12 x monthly). Free groups have none.
-    if entry_fee_yearly_usd is None:
-        try:
-            clean_yearly_usd = str(get_group_access_policy(group_id).get("entry_fee_yearly_usd") or "0")
-        except Exception:
-            clean_yearly_usd = "0"
-    else:
-        try:
-            y_flt = float(entry_fee_yearly_usd or 0)
-            if y_flt < 0 or y_flt > 1000000:
-                raise ValueError("out of range")
-        except (TypeError, ValueError):
-            raise ValueError("Group yearly price (USD) must be between 0 and 1000000")
-        clean_yearly_usd = str(round(y_flt, 2))
-    if not is_paid:
-        clean_yearly_usd = "0"
-
     ts = _now_iso()
+    clean_desc = (description or "").strip()[:500]
     if _is_pg():
         conn = chat_db._pg_pool.getconn()
         try:
@@ -4207,43 +3768,16 @@ def upsert_group_access_policy(
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO group_access_policies (
-                        group_id, description, avatar_url, visibility,
-                        min_level, min_eth_balance_wei, require_invitation,
-                        is_paid, entry_fee_eth, entry_fee_wei, entry_fee_usd, entry_fee_yearly_usd,
-                        updated_by, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO group_access_policies (group_id, description, visibility, require_invitation, updated_by, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (group_id) DO UPDATE SET
                         description = EXCLUDED.description,
-                        avatar_url = EXCLUDED.avatar_url,
                         visibility = EXCLUDED.visibility,
-                        min_level = EXCLUDED.min_level,
-                        min_eth_balance_wei = EXCLUDED.min_eth_balance_wei,
                         require_invitation = EXCLUDED.require_invitation,
-                        is_paid = EXCLUDED.is_paid,
-                        entry_fee_eth = EXCLUDED.entry_fee_eth,
-                        entry_fee_wei = EXCLUDED.entry_fee_wei,
-                        entry_fee_usd = EXCLUDED.entry_fee_usd,
-                        entry_fee_yearly_usd = EXCLUDED.entry_fee_yearly_usd,
                         updated_by = EXCLUDED.updated_by,
                         updated_at = EXCLUDED.updated_at;
                     """,
-                    (
-                        group_id,
-                        description.strip()[:500],
-                        avatar_url,
-                        visibility,
-                        min_level,
-                        str(int(min_eth_balance_wei)),
-                        require_invitation,
-                        bool(is_paid),
-                        clean_entry_fee_eth,
-                        clean_entry_fee_wei,
-                        clean_entry_fee_usd,
-                        clean_yearly_usd,
-                        actor_user_id,
-                        ts,
-                    ),
+                    (group_id, clean_desc, visibility, bool(require_invitation), actor_user_id, ts),
                 )
         finally:
             try:
@@ -4256,43 +3790,16 @@ def upsert_group_access_policy(
             cur = chat_db._sqlite_conn.cursor()
             cur.execute(
                 """
-                INSERT INTO group_access_policies (
-                    group_id, description, avatar_url, visibility,
-                    min_level, min_eth_balance_wei, require_invitation,
-                    is_paid, entry_fee_eth, entry_fee_wei, entry_fee_usd, entry_fee_yearly_usd,
-                    updated_by, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO group_access_policies (group_id, description, visibility, require_invitation, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
                     description = excluded.description,
-                    avatar_url = excluded.avatar_url,
                     visibility = excluded.visibility,
-                    min_level = excluded.min_level,
-                    min_eth_balance_wei = excluded.min_eth_balance_wei,
                     require_invitation = excluded.require_invitation,
-                    is_paid = excluded.is_paid,
-                    entry_fee_eth = excluded.entry_fee_eth,
-                    entry_fee_wei = excluded.entry_fee_wei,
-                    entry_fee_usd = excluded.entry_fee_usd,
-                    entry_fee_yearly_usd = excluded.entry_fee_yearly_usd,
                     updated_by = excluded.updated_by,
                     updated_at = excluded.updated_at
                 """,
-                (
-                    group_id,
-                    description.strip()[:500],
-                    avatar_url,
-                    visibility,
-                    min_level,
-                    str(int(min_eth_balance_wei)),
-                    1 if require_invitation else 0,
-                    1 if is_paid else 0,
-                    clean_entry_fee_eth,
-                    clean_entry_fee_wei,
-                    clean_entry_fee_usd,
-                    clean_yearly_usd,
-                    actor_user_id,
-                    ts,
-                ),
+                (group_id, clean_desc, visibility, 1 if require_invitation else 0, actor_user_id, ts),
             )
             chat_db._sqlite_conn.commit()
 
@@ -4301,188 +3808,59 @@ def upsert_group_access_policy(
         "group_policy_updated",
         "group",
         group_id,
-        {
-            "visibility": visibility,
-            "min_eth_balance_wei": str(int(min_eth_balance_wei)),
-            "is_paid": bool(is_paid),
-            "entry_fee_eth": clean_entry_fee_eth,
-            "entry_fee_usd": clean_entry_fee_usd,
-            "entry_fee_yearly_usd": clean_yearly_usd,
-        },
+        {"visibility": visibility, "require_invitation": bool(require_invitation)},
     )
     return get_group_access_policy(group_id)
 
 
-# On-demand balance refresh for groups with a minimum ETH balance. The RPC is asked only when a
-# member actually fails that rule, and at most once per BALANCE_REFRESH_SECS per member (failed
-# attempts are throttled too), so sending messages never turns into an RPC call per message.
-BALANCE_REFRESH_SECS = int(os.getenv("BALANCE_REFRESH_SECS", "600"))
-_balance_attempts: Dict[str, float] = {}
-_balance_attempts_lock = threading.Lock()
-
-
-def refresh_verified_balance_if_stale(user_id: str) -> bool:
-    """Re-reads the member's primary-wallet balance from the RPC if the saved one is older than
-    BALANCE_REFRESH_SECS. Returns True when a fresh balance was saved. Never raises."""
-    import time as _time
-
-    now = _time.monotonic()
-    with _balance_attempts_lock:
-        if now - _balance_attempts.get(user_id, -1e9) < 60:
-            return False  # tried within the last minute (success or failure)
-        _balance_attempts[user_id] = now
-    try:
-        ext = get_extended_user_fields(user_id) or {}
-        last = ext.get("last_balance_verified_at")
-        if last:
-            try:
-                age = (datetime.now(timezone.utc) - datetime.fromisoformat(str(last).replace("Z", "+00:00"))).total_seconds()
-                if age < BALANCE_REFRESH_SECS:
-                    return False
-            except ValueError:
-                pass
-        user = e2ee_db.get_user_by_id(user_id) or {}
-        wallet = user.get("primary_wallet")
-        if not wallet:
-            return False
-        import eth_rpc  # local import: only needed on this rare path
-
-        chain_id = int(get_platform_settings().get("default_balance_chain_id") or 11155111)
-        res = eth_rpc.verify_onchain_eth_balance(wallet, chain_id=chain_id)
-        record_verified_balance_snapshot(
-            user_id=user_id,
-            wallet_address=res["wallet_address"],
-            chain_id=res["chain_id"],
-            balance_wei_int=res["balance_wei_int"],
-            block_number=res["block_number"],
-            rpc_source=res["rpc_source"],
-        )
-        return True
-    except Exception:
-        logger.warning("on-demand balance refresh failed for %s", user_id, exc_info=True)
-        return False
-
-
-def _min_balance_message(req_bal: int, user_bal: int) -> str:
-    return (
-        f"This group requires a wallet balance of at least {Web3.from_wei(req_bal, 'ether')} ETH "
-        f"(your verified balance: {Web3.from_wei(user_bal, 'ether')} ETH). Top up, then try again."
-    )
-
-
-def verify_user_meets_group_policy(
-    group_id: str, candidate_user_id: str, refresh_balance: bool = True
-) -> Tuple[bool, str]:
-    """
-    Server-side group access policy gate enforcing:
-    1. Active non-suspended account
-    2. Minimum verified ETH balance check (`policy.min_eth_balance_wei`)
-    3. Paid group status: If group is marked `is_paid`, candidate must have paid group entry fee
-    An admin's free-access grant for this group waives rules 2 and 3 (never rule 1).
-    """
+def verify_user_meets_group_policy(group_id: str, candidate_user_id: str) -> Tuple[bool, str]:
+    """Server-side gate for joining or staying in a group: the account must exist and not be suspended.
+    Groups have no price, level or balance requirement; platform membership is checked by the routes."""
     ext = get_extended_user_fields(candidate_user_id)
     if not ext:
         return False, "Candidate user account not found"
     if ext.get("account_status") == "suspended":
         return False, "Account is currently suspended"
-
-    pol = get_group_access_policy(group_id)
-    req_bal = int(pol.get("min_eth_balance_wei") or "0")
-    user_bal = int(ext.get("qualifying_balance_wei") or "0")
-
-    balance_ok = user_bal >= req_bal
-    if not balance_ok and refresh_balance and refresh_verified_balance_if_stale(candidate_user_id):
-        # The saved balance was old: one fresh on-chain read, then decide on the real number.
-        ext = get_extended_user_fields(candidate_user_id) or ext
-        user_bal = int(ext.get("qualifying_balance_wei") or "0")
-        balance_ok = user_bal >= req_bal
-    # Paid group: joining AND staying require an active subscription (monthly or yearly).
-    paid_ok = (not pol.get("is_paid")) or has_user_paid_group_entry(candidate_user_id, group_id)
-    if balance_ok and paid_ok:
-        return True, "ok"
-
-    # Something is missing. Free access from an admin for THIS group waives both the balance
-    # rule and the fee (the account must still be in good standing, checked above).
-    if has_active_access_grant(candidate_user_id, "group", group_id):
-        return True, "ok"
-
-    if not balance_ok:
-        return (
-            False,
-            _min_balance_message(req_bal, user_bal),
-        )
-    gp = get_group_pricing(group_id)
-    return False, (
-        f"Paid group: requires a subscription (${gp['plans']['monthly']['usd']:.2f}/month "
-        f"or ${gp['plans']['yearly']['usd']:.2f}/year)"
-    )
+    return True, "ok"
 
 
 def list_discoverable_groups(viewer_user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     _ready()
+    sql = """
+        SELECT g.group_id, g.name, g.creator_user_id, g.current_epoch,
+               p.description, p.visibility, p.require_invitation,
+               (SELECT COUNT(DISTINCT m.user_id) FROM chat_group_members m WHERE m.group_id = g.group_id AND m.status = 'active') AS member_count
+        FROM chat_groups g
+        JOIN group_access_policies p ON p.group_id = g.group_id
+        WHERE p.visibility = 'public'
+        ORDER BY g.created_bucket DESC
+        LIMIT 200
+    """
     if _is_pg():
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor(cursor_factory=chat_db.RealDictCursor) as cur:
-                cur.execute(
-                    """
-                    SELECT g.group_id, g.name, g.creator_user_id, g.current_epoch,
-                           p.description, p.visibility,
-                           p.min_eth_balance_wei, p.require_invitation,
-                           p.is_paid, p.entry_fee_eth, p.entry_fee_wei, p.entry_fee_yearly_usd, p.entry_fee_usd,
-                           (SELECT COUNT(DISTINCT m.user_id) FROM chat_group_members m WHERE m.group_id = g.group_id AND m.status = 'active') AS member_count
-                    FROM chat_groups g
-                    JOIN group_access_policies p ON p.group_id = g.group_id
-                    WHERE p.visibility = 'public'
-                    ORDER BY g.created_bucket DESC
-                    LIMIT 200;
-                    """
-                )
+                cur.execute(sql + ";")
                 rows = cur.fetchall()
         finally:
             chat_db._pg_pool.putconn(conn)
     else:
         with chat_db._sqlite_lock:
             cur = chat_db._sqlite_conn.cursor()
-            cur.execute(
-                """
-                SELECT g.group_id, g.name, g.creator_user_id, g.current_epoch,
-                       p.description, p.visibility,
-                       p.min_eth_balance_wei, p.require_invitation,
-                       p.is_paid, p.entry_fee_eth, p.entry_fee_wei, p.entry_fee_yearly_usd, p.entry_fee_usd,
-                       (SELECT COUNT(DISTINCT m.user_id) FROM chat_group_members m WHERE m.group_id = g.group_id AND m.status = 'active') AS member_count
-                FROM chat_groups g
-                JOIN group_access_policies p ON p.group_id = g.group_id
-                WHERE p.visibility = 'public'
-                ORDER BY g.created_bucket DESC
-                LIMIT 200
-                """
-            )
+            cur.execute(sql)
             rows = cur.fetchall()
 
-    # Viewer facts are loaded ONCE (this used to cost ~5 database queries per group, so the page
-    # got slower with every public group). The eligibility rules below mirror
-    # verify_user_meets_group_policy exactly.
+    # Viewer facts are loaded ONCE; the eligibility rule mirrors verify_user_meets_group_policy.
     viewer_ext: Dict[str, Any] = {}
     member_gids: set = set()
-    granted_gids: set = set()  # groups the admin gave this viewer free access to
     if viewer_user_id:
         viewer_ext = get_extended_user_fields(viewer_user_id)
         member_gids = {g["group_id"] for g in e2ee_db.list_groups_for_user(viewer_user_id)}
-        granted_gids = active_group_grant_ids(viewer_user_id)
 
     out = []
     for r in rows:
         gid = r["group_id"]
-        is_member = gid in member_gids
         cnt = int(r["member_count"] or 0)
-        is_paid = bool(r["is_paid"] if "is_paid" in r.keys() else False)
-        fee_eth = str(r["entry_fee_eth"] if "entry_fee_eth" in r.keys() else "0")
-        fee_wei = str(r["entry_fee_wei"] if "entry_fee_wei" in r.keys() else "0")
-        has_paid = (
-            (gid in granted_gids or has_user_paid_group_entry(viewer_user_id, gid)) if (viewer_user_id and is_paid) else True
-        )
-
         if not viewer_user_id:
             eligible, reason = False, "Sign in with MetaMask to check eligibility"
         elif not viewer_ext:
@@ -4490,41 +3868,16 @@ def list_discoverable_groups(viewer_user_id: Optional[str] = None) -> List[Dict[
         elif viewer_ext.get("account_status") == "suspended":
             eligible, reason = False, "Account is currently suspended"
         else:
-            req_bal = int(r["min_eth_balance_wei"] or "0")
-            user_bal = int(viewer_ext.get("qualifying_balance_wei") or "0")
-            if gid in granted_gids:
-                eligible, reason = True, "ok"  # admin gave this member free access to this group
-            elif user_bal < req_bal:
-                eligible, reason = (
-                    False,
-                    _min_balance_message(req_bal, user_bal),
-                )
-            elif is_paid and not has_paid:
-                gp = get_group_pricing(gid)
-                eligible, reason = (
-                    False,
-                    f"Paid group: requires a subscription (${gp['plans']['monthly']['usd']:.2f}/month "
-                    f"or ${gp['plans']['yearly']['usd']:.2f}/year)",
-                )
-            else:
-                eligible, reason = True, "ok"
-
+            eligible, reason = True, "ok"
         out.append({
             "group_id": gid,
             "name": r["name"],
             "description": r["description"] or "",
             "visibility": r["visibility"],
-            "min_eth_balance_wei": str(r["min_eth_balance_wei"] or "0"),
             "require_invitation": bool(r["require_invitation"]),
-            "is_paid": is_paid,
-            "entry_fee_eth": fee_eth,
-            "entry_fee_wei": fee_wei,
-            "has_paid": has_paid,
-            "entry_fee_usd": str(r["entry_fee_usd"] if "entry_fee_usd" in r.keys() else "0"),
-            "entry_fee_yearly_usd": str(r["entry_fee_yearly_usd"] if "entry_fee_yearly_usd" in r.keys() else "0"),
             "member_count": cnt,
             "active_member_count": cnt,
-            "is_member": is_member,
+            "is_member": gid in member_gids,
             "eligible": eligible,
             "eligibility_reason": reason,
         })
@@ -4649,15 +4002,6 @@ def revoke_group_invite_link(group_id: str, invite_code: str) -> None:
             chat_db._sqlite_conn.commit()
 
 
-class GroupPaymentRequired(PermissionError):
-    """A paid group the member has no active subscription for (the app opens its payment window)."""
-
-    def __init__(self, message: str, group_id: str, group_name: str):
-        super().__init__(message)
-        self.group_id = group_id
-        self.group_name = group_name
-
-
 def create_group_join_request(
     user_id: str,
     group_id: Optional[str] = None,
@@ -4711,8 +4055,6 @@ def create_group_join_request(
 
     ok, reason = verify_user_meets_group_policy(group_id, user_id)
     if not ok:
-        if pol.get("is_paid") and not has_user_paid_group_entry(user_id, group_id):
-            raise GroupPaymentRequired(reason, group_id, grp.get("name") or "Group")
         raise PermissionError(reason)
 
     req_id = f"greq_{secrets.token_hex(10)}"
@@ -4786,7 +4128,7 @@ def list_pending_group_join_requests(group_id: str) -> List[Dict[str, Any]]:
                 cur.execute(
                     """
                     SELECT r.request_id, r.user_id, r.invite_code, r.created_at,
-                           u.username, u.current_level, u.qualifying_balance_wei
+                           u.username
                     FROM group_join_requests r
                     JOIN chat_users u ON u.user_id = r.user_id
                     WHERE r.group_id = %s AND r.status = 'pending'
@@ -4799,8 +4141,6 @@ def list_pending_group_join_requests(group_id: str) -> List[Dict[str, Any]]:
                         "request_id": r["request_id"],
                         "user_id": r["user_id"],
                         "username": r["username"],
-                        "current_level": int(r["current_level"] or 7),
-                        "qualifying_balance_wei": str(r["qualifying_balance_wei"] or "0"),
                         "invite_code": r["invite_code"],
                         "created_at": _iso(r["created_at"]),
                     }
@@ -4814,7 +4154,7 @@ def list_pending_group_join_requests(group_id: str) -> List[Dict[str, Any]]:
         cur.execute(
             """
             SELECT r.request_id, r.user_id, r.invite_code, r.created_at,
-                   u.username, u.current_level, u.qualifying_balance_wei
+                   u.username
             FROM group_join_requests r
             JOIN chat_users u ON u.user_id = r.user_id
             WHERE r.group_id = ? AND r.status = 'pending'
@@ -4827,8 +4167,6 @@ def list_pending_group_join_requests(group_id: str) -> List[Dict[str, Any]]:
                 "request_id": r["request_id"],
                 "user_id": r["user_id"],
                 "username": r["username"],
-                "current_level": int(r["current_level"] or 7),
-                "qualifying_balance_wei": str(r["qualifying_balance_wei"] or "0"),
                 "invite_code": r["invite_code"],
                 "created_at": _iso(r["created_at"]),
             }
@@ -5039,8 +4377,7 @@ def admin_list_users(query: str = "", limit: int = 50) -> List[Dict[str, Any]]:
                     """
                     SELECT u.user_id,
                            u.username,
-                           u.qualifying_balance_wei,
-                           u.account_status,
+                                                      u.account_status,
                            u.suspended_until,
                            u.suspension_reason,
                            ar.role AS admin_role,
@@ -5078,8 +4415,7 @@ def admin_list_users(query: str = "", limit: int = 50) -> List[Dict[str, Any]]:
                 """
                 SELECT u.user_id,
                        u.username,
-                       u.qualifying_balance_wei,
-                       u.account_status,
+                                              u.account_status,
                        u.suspended_until,
                        u.suspension_reason,
                        ar.role AS admin_role,
@@ -5114,7 +4450,6 @@ def admin_list_users(query: str = "", limit: int = 50) -> List[Dict[str, Any]]:
             "user_id": r["user_id"],
             "username": r["username"],
             "primary_wallet": r["primary_wallet"],
-            "qualifying_balance_wei": str(r["qualifying_balance_wei"] or "0"),
             "account_status": r["account_status"] or "active",
             "suspended_until": _iso(r["suspended_until"]),
             "suspension_reason": r["suspension_reason"],
@@ -5314,10 +4649,7 @@ def admin_get_overview_stats() -> Dict[str, Any]:
     except Exception:
         retention_days = 90
     retention_cutoff = (_now() - timedelta(days=retention_days)).isoformat()
-    try:
-        membership_free = float(settings.get("platform_entry_fee_usd") or 0) <= 0
-    except Exception:
-        membership_free = False
+    membership_free = membership_monthly_fee_wei(settings) == 0
 
     live_groups_sql = (
         "SELECT COUNT(*) FROM chat_groups g WHERE EXISTS ("

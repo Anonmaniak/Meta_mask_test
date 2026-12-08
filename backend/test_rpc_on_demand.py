@@ -43,14 +43,6 @@ for _name in ("setUpClass", "tearDownClass", "setUp", "_enable_paywall", "_tx_re
 del _Base
 
 
-def _rpc_balance(wei):
-    def fake(wallet, chain_id=1):
-        return {"wallet_address": Web3.to_checksum_address(wallet), "chain_id": chain_id, "balance_wei": str(wei),
-                "balance_wei_int": wei, "balance_eth": str(Web3.from_wei(wei, "ether")),
-                "block_number": 123, "rpc_source": "test_rpc"}
-    return fake
-
-
 class TestRpcOnDemand(_Fixtures):
     __test__ = True
 
@@ -58,7 +50,6 @@ class TestRpcOnDemand(_Fixtures):
         super().setUp()
         e2ee_routes._rate_buckets.clear()
         platform_db.auth_cache.invalidate_all()
-        platform_db._balance_attempts.clear()
 
     def _member(self):
         data = self._siwe_login(Account.create())
@@ -70,45 +61,28 @@ class TestRpcOnDemand(_Fixtures):
         self.assertEqual(self.client.post("/api/e2ee/devices/register", json=bundle, headers=h).status_code, 200)
         return {"uid": uid, "h": h, "dev": dev}
 
-    def _min_balance_group(self):
+    def _group_with_old_balance_rule(self):
+        """A group created by an older app that still sends a minimum balance (ignored now)."""
         _, _, admin_h, admin_dev = self._make_admin()
         self.client.cookies.clear()
         r = self._create_group(admin_h, admin_dev, visibility="public", min_eth_balance_wei=str(ONE_ETH))
         self.assertEqual(r.status_code, 200, r.text)
         return {"h": admin_h, "dev": admin_dev}, r.json()["group"]["group_id"]
 
-    def test_join_reads_balance_fresh_when_saved_one_is_too_low(self):
-        _, gid = self._min_balance_group()
-        m = self._member()  # never verified: saved balance 0
-        with patch("eth_rpc.verify_onchain_eth_balance", side_effect=_rpc_balance(2 * ONE_ETH)) as rpc:
+    def _no_rpc(self, why):
+        return patch("eth_rpc.get_w3_with_source", side_effect=AssertionError(why))
+
+    def test_joining_a_group_never_reads_a_wallet_balance(self):
+        _, gid = self._group_with_old_balance_rule()
+        m = self._member()  # zero balance, never verified
+        with self._no_rpc("RPC called on join"):
             r = self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"])
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(rpc.call_count, 1)
-        self.assertEqual(int(platform_db.get_extended_user_fields(m["uid"])["qualifying_balance_wei"]), 2 * ONE_ETH)
-
-    def test_too_little_balance_is_refused_with_a_clear_message_and_rpc_not_hammered(self):
-        _, gid = self._min_balance_group()
-        m = self._member()
-        with patch("eth_rpc.verify_onchain_eth_balance", side_effect=_rpc_balance(ONE_ETH // 10)) as rpc:
-            first = self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"])
-            again = self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"])
-        self.assertNotEqual(first.status_code, 200)
-        self.assertIn("at least 1 ETH", first.text)
-        self.assertNotEqual(again.status_code, 200)
-        self.assertEqual(rpc.call_count, 1)  # the retry used the fresh saved balance, no second RPC call
-
-    def test_rpc_outage_fails_closed_without_crashing(self):
-        _, gid = self._min_balance_group()
-        m = self._member()
-        with patch("eth_rpc.verify_onchain_eth_balance", side_effect=eth_rpc.EthereumRpcUnavailableError("down")):
-            r = self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"])
-        self.assertNotEqual(r.status_code, 200)
-        self.assertLess(r.status_code, 500, r.text)
 
     def test_sending_group_messages_never_calls_the_rpc(self):
-        admin, gid = self._min_balance_group()
+        admin, gid = self._group_with_old_balance_rule()
         m = self._member()
-        with patch("eth_rpc.verify_onchain_eth_balance", side_effect=_rpc_balance(2 * ONE_ETH)):
+        with self._no_rpc("RPC called on join"):
             self.assertEqual(self.client.post(f"/api/platform/groups/{gid}/join-request", headers=m["h"]).status_code, 200)
         epoch = e2ee_db.get_mls_group(gid)["current_epoch"]
         r = self.client.post(f"/api/e2ee/groups/{gid}/commits", headers=admin["h"], json={
@@ -118,19 +92,16 @@ class TestRpcOnDemand(_Fixtures):
             "welcomes": [{"target_user_id": m["uid"], "target_device_id": m["dev"],
                           "mls_welcome_b64": _b64(secrets.token_bytes(120))}]})
         self.assertEqual(r.status_code, 200, r.text)
-        platform_db._balance_attempts.clear()
-        with patch("eth_rpc.verify_onchain_eth_balance", side_effect=AssertionError("RPC called while sending")) as rpc:
+        with self._no_rpc("RPC called while sending"):
             for _ in range(5):
                 epoch = e2ee_db.get_mls_group(gid)["current_epoch"]
                 s = self.client.post(f"/api/e2ee/groups/{gid}/messages", headers=m["h"], json={
                     "message_id": "msg_" + secrets.token_hex(8), "epoch": epoch, "sender_device_id": m["dev"],
                     "mls_ciphertext_b64": _b64(secrets.token_bytes(40))})
                 self.assertEqual(s.status_code, 200, s.text)
-        self.assertEqual(rpc.call_count, 0)
 
     def test_login_does_not_call_the_rpc(self):
-        with patch("eth_rpc.verify_onchain_eth_balance", side_effect=AssertionError("RPC at login")), \
-             patch("eth_rpc.get_w3_with_source", side_effect=AssertionError("RPC at login")):
+        with self._no_rpc("RPC at login"):
             self._member()
 
 

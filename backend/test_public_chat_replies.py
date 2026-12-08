@@ -65,7 +65,7 @@ class TestPublicChatReplies(unittest.TestCase):
         self.client.cookies.clear()
         e2ee_routes._rate_buckets.clear()
         platform_db.update_platform_settings(
-            {"platform_entry_fee_usd": 0, "use_live_eth_price": False, "eth_usd_price": 2500.0},
+            {"membership_monthly_fee_eth": "0"},
             actor_user_id="test_setup",
         )
 

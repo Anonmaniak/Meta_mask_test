@@ -191,7 +191,7 @@ class TestAdmissionControl(unittest.TestCase):
         return v["session_token"]
 
     def test_server_full_refuses_new_connections_with_4503(self):
-        platform_db.update_platform_settings({"platform_entry_fee_usd": 0}, "test")
+        platform_db.update_platform_settings({"membership_monthly_fee_eth": "0"}, "test")
         t1, t2 = self._login(), self._login()
         with patch.object(capacity, "max_online_users", return_value=1):
             with self.client.websocket_connect("/ws/public-chat") as first:

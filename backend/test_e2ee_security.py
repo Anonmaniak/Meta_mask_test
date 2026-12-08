@@ -771,25 +771,7 @@ class TestE2EESecurityArchitecture(unittest.TestCase):
         self.assertEqual(w2_login["user"]["user_id"], permanent_uid)
         alice_tok = w2_login["session_token"]
 
-        # 4. Wallet-based balance snapshot updates preserve keys & historical ciphertexts
-        import platform_db
-        up_snap = platform_db.record_verified_balance_snapshot(
-            user_id=permanent_uid,
-            wallet_address=w2_addr,
-            chain_id=1,
-            balance_wei_int=2 * 10**18,
-            block_number=19000001,
-        )
-        self.assertEqual(up_snap["balance_wei"], str(2 * 10**18))
-        down_snap = platform_db.record_verified_balance_snapshot(
-            user_id=permanent_uid,
-            wallet_address=w2_addr,
-            chain_id=1,
-            balance_wei_int=0,
-            block_number=19000005,
-        )
-        self.assertEqual(down_snap["balance_wei"], "0")
-
+        # 4. After the wallet change, keys and historical ciphertexts are preserved
         dm_hist = self.client.get(
             f"/api/e2ee/dm/messages?peer_user_id={bob_uid}&device_id={dev1_id}",
             headers=self._auth_headers(alice_tok),

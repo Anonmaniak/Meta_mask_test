@@ -1,5 +1,6 @@
 import { Loader2, Wallet, Lock, KeyRound, Coins } from 'lucide-react';
 import './WelcomeGate.css';
+import { LegalLinks } from './LegalPage';
 
 interface WelcomeGateProps {
   /** Click handler for the main button (scan MetaMask -> verify wallet -> pay or enter). */
@@ -82,10 +83,11 @@ export default function WelcomeGate({
             <li>
               <Coins size={18} aria-hidden="true" />
               <span>
-                <strong>Simple membership.</strong> Pay monthly or yearly in ETH. Some private groups have their own subscription.
+                <strong>Simple membership.</strong> One ETH payment, monthly or yearly, opens everything: chats, groups and the members' room.
               </span>
             </li>
           </ul>
+          <LegalLinks className="wg__legal" />
         </div>
 
         <div className="wg__object" aria-hidden="true">

@@ -19,8 +19,9 @@ import base64
 import hashlib
 import secrets
 import asyncio
+import logging
 from datetime import datetime, timezone, timedelta
-from typing import Annotated, Optional, List, Dict, Any, Set
+from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
 
 from pydantic import BaseModel, Field, StrictInt, StrictStr, StringConstraints, field_validator
 from fastapi import (
@@ -48,6 +49,8 @@ import platform_db
 import chat_features_db
 import capacity
 import read_markers_db
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/e2ee", tags=["e2ee"])
 ws_router = APIRouter(tags=["e2ee-ws"])
@@ -158,6 +161,38 @@ class E2EERealtimeHub:
         self._public_member_wallets: Dict[WebSocket, str] = {}
         # Maps /ws/member-presence sockets (system-wide connected MetaMask members) -> canonical member identity
         self._member_presence_sockets: Dict[WebSocket, str] = {}
+        # Every authenticated live socket (all three channels) -> (user_id, the session token it signed in
+        # with). Lets a sign-out / device sign-out close that login's open sockets at once.
+        self._socket_sessions: Dict[WebSocket, Tuple[str, str]] = {}
+
+    def track_session(self, ws: WebSocket, user_id: str, token: Optional[str]) -> None:
+        if user_id and token:
+            self._socket_sessions[ws] = (user_id, token)
+
+    def untrack_session(self, ws: WebSocket) -> None:
+        self._socket_sessions.pop(ws, None)
+
+    async def close_ended_sessions(self, user_id: str) -> int:
+        """Closes (code 4401) every open live socket of `user_id` whose login has ended (signed out,
+        device signed out, expired). Returns how many were closed. Session checks run in a worker
+        thread (database)."""
+        closed = 0
+        for ws, (uid, token) in list(self._socket_sessions.items()):
+            if uid != user_id:
+                continue
+            try:
+                sess = await asyncio.to_thread(e2ee_db.get_session_by_token, token)
+            except Exception:
+                continue  # database hiccup: the periodic re-check will try again
+            if sess and sess.get("user_id") == uid:
+                continue
+            self._socket_sessions.pop(ws, None)
+            try:
+                await ws.close(code=4401)
+            except Exception:
+                pass
+            closed += 1
+        return closed
 
     def _resolve_wallet_identity(self, wallet_or_ident: str, allow_db: bool = True) -> str:
         raw = (wallet_or_ident or "").strip()
@@ -473,6 +508,11 @@ def schedule_public_ws_broadcast(event: Dict[str, Any]) -> None:
     _dispatch(lambda: realtime_hub.broadcast_public_event(event))
 
 
+def schedule_close_ended_sessions(user_id: str) -> None:
+    """After a sign-out or device sign-out: close that login's open live sockets right away."""
+    _dispatch(lambda: realtime_hub.close_ended_sessions(user_id))
+
+
 # ============================================================================
 # Cryptographic Format & Signature Verification Helpers
 # ============================================================================
@@ -784,19 +824,16 @@ class MlsKeyPackageClaimRequest(StrictModel):
 
 
 class GroupCreateRequest(StrictModel):
-    model_config = {"extra": "ignore"}  # older app versions may still send the removed avatar_url / min_level / history_sharing_mode
+    # Older app versions may still send removed fields (avatar_url, min_level, history_sharing_mode,
+    # a minimum ETH balance, a group price): accepted and ignored. Groups are free and unrestricted.
+    model_config = {"extra": "ignore"}
     name: str = Field(..., min_length=1, max_length=80)
     mls_group_id_b64: str = Field(..., min_length=8, max_length=128)
     creator_device_id: str = Field(..., min_length=12, max_length=52)
     ciphersuite: str = Field(MLS_CIPHERSUITE_ID)
     description: str = Field("", max_length=500)
     visibility: str = Field("invite_only", pattern=r"^(public|invite_only)$")
-    min_eth_balance_wei: str = Field("0", pattern=r"^[0-9]{1,36}$")
     require_invitation: bool = True
-    # Platform admin only: create the group as a paid group (price in USD, paid in ETH)
-    is_paid: bool = False
-    entry_fee_usd: Optional[float] = Field(None, ge=0, le=100000)
-    entry_fee_yearly_usd: Optional[float] = Field(None, ge=0, le=1000000)  # 0 / empty = 12 x monthly
 
 
 class AddedGroupMemberModel(StrictModel):
@@ -1077,6 +1114,7 @@ def logout_e2ee_session(
     ctx: Dict[str, Any] = Depends(require_authenticated_session),
 ):
     e2ee_db.revoke_session_token(ctx["raw_token"])
+    schedule_close_ended_sessions(ctx["user"]["user_id"])  # this login's open live sockets close too
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return {"success": True, "status": "logged_out"}
 
@@ -1224,8 +1262,6 @@ def link_or_replace_wallet(
         performed_by=user_id,
         revoke_previous_sessions=payload.revoke_previous_wallets,
     )
-    if payload.revoke_previous_wallets:
-        platform_db.reset_user_balance_on_wallet_revoke(user_id)
     platform_db.bootstrap_admin_if_configured(user_id, payload.new_wallet_address)
     updated_user = e2ee_db.get_user_by_id(user_id) or updated_user
 
@@ -1398,6 +1434,12 @@ def register_e2ee_device(
         )
         _schedule_ws_notify([user_id], {"type": "identity_event", "event": evt})
 
+    # Tie this login to the device it registered: signing the device out later ends this login too.
+    try:
+        e2ee_db.bind_session_to_device(ctx["session"]["session_id"], user_id, payload.device_id)
+    except Exception:
+        logger.warning("Could not bind session to device %s", payload.device_id, exc_info=True)
+
     counts = e2ee_db.count_available_prekeys(payload.device_id)
     return {
         "success": True,
@@ -1496,6 +1538,11 @@ def revoke_user_device(
         revoked_doc = e2ee_db.revoke_device(user_id=user_id, device_id=device_id)
     except PermissionError as pe:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
+    # Signing a device out must sign that BROWSER out: end its login, so it cannot quietly register a
+    # new device with the same login. It needs a fresh wallet signature to come back.
+    ended = e2ee_db.revoke_sessions_for_device(user_id, device_id, keep_session_id=ctx["session"]["session_id"])
+    if ended:
+        schedule_close_ended_sessions(user_id)  # and its open live sockets stop receiving events now
 
     evt = e2ee_db.record_identity_event(
         user_id=user_id,
@@ -1506,7 +1553,7 @@ def revoke_user_device(
     )
     _schedule_ws_notify([user_id], {"type": "identity_event", "event": evt})
 
-    return {"success": True, "device": revoked_doc, "event": evt}
+    return {"success": True, "device": revoked_doc, "event": evt, "sessions_ended": ended}
 
 
 @router.post("/prekeys/claim")
@@ -1925,7 +1972,6 @@ def create_encrypted_group_endpoint(
         group_id=grp["group_id"],
         description=payload.description,
         visibility=payload.visibility,
-        min_eth_balance_wei=payload.min_eth_balance_wei,
         require_invitation=payload.require_invitation,
         actor_user_id=user_id,
     )
@@ -1990,17 +2036,6 @@ def accept_group_invitation(group_id: str, ctx: Dict[str, Any] = Depends(require
         )
     meets, reason = platform_db.verify_user_meets_group_policy(group_id, user_id)
     if not meets:
-        pol = grp.get("policy") or {}
-        if pol.get("is_paid") and not platform_db.has_user_paid_group_entry(user_id, group_id):
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail={
-                    "code": "group_payment_required",
-                    "message": reason,
-                    "group_id": group_id,
-                    "group_name": grp["name"],
-                },
-            )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
 
     if not e2ee_db.respond_to_group_invitation(group_id, user_id, accept=True):
@@ -2237,25 +2272,8 @@ def send_group_mls_message(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your account is currently muted by moderation",
         )
-    # Sending uses the saved balance (checked fresh when the member joined): never an RPC call per message.
-    meets, reason = platform_db.verify_user_meets_group_policy(group_id, user_id, refresh_balance=False)
+    meets, reason = platform_db.verify_user_meets_group_policy(group_id, user_id)
     if not meets:
-        # Paid group whose subscription ran out: 402 with the group's id and name, exactly like
-        # reading and Accept, so the app opens the renew window instead of showing a bare error.
-        # (This used to be a 403, so sending after a lapse never offered renewal.)
-        if platform_db.get_group_access_policy(group_id).get("is_paid") and not platform_db.has_user_paid_group_entry(
-            user_id, group_id
-        ):
-            grp_info = e2ee_db.get_mls_group(group_id) or {}
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail={
-                    "code": "group_payment_required",
-                    "message": reason,
-                    "group_id": group_id,
-                    "group_name": grp_info.get("name") or "Group",
-                },
-            )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Group access policy requirement not met: {reason}",
@@ -2356,13 +2374,6 @@ def get_group_mls_messages(
     ctx: Dict[str, Any] = Depends(require_paid_member),
 ):
     chat_features_db.purge_expired_if_due()
-    # Paid group: reading needs an active subscription too (402 lets the app show "renew").
-    _pol = platform_db.get_group_access_policy(group_id)
-    if _pol.get("is_paid") and not platform_db.has_user_paid_group_entry(ctx["user"]["user_id"], group_id):
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="This group's subscription has expired. Renew it to keep chatting.",
-        )
     try:
         msgs = e2ee_db.list_group_ciphertexts(
             group_id=group_id,
@@ -2738,6 +2749,31 @@ def revoke_encrypted_attachment_endpoint(
 # 6. AUTHENTICATED REAL-TIME WEBSOCKET (`/ws/e2ee`)
 # ============================================================================
 
+_E2EE_WS_RECHECK_SECS = 60.0  # how often an open /ws/e2ee socket re-checks that its login still exists
+
+
+async def _watch_e2ee_session(websocket: WebSocket, user_id: str, token: Optional[str]) -> None:
+    """Safety net next to close_ended_sessions: every minute, close the socket (4401) if its login has
+    ended in any way (expired, signed out, device signed out, ended by an admin). The other two live
+    sockets already re-check like this."""
+    try:
+        while True:
+            await asyncio.sleep(_E2EE_WS_RECHECK_SECS)
+            try:
+                sess = await asyncio.to_thread(e2ee_db.get_session_by_token, token or "")
+            except Exception:
+                continue  # database hiccup: try again next time
+            if not sess or sess.get("user_id") != user_id:
+                realtime_hub.untrack_session(websocket)
+                try:
+                    await websocket.close(code=4401)
+                except Exception:
+                    pass
+                return
+    except asyncio.CancelledError:
+        pass
+
+
 @ws_router.websocket("/ws/e2ee")
 async def e2ee_realtime_websocket(websocket: WebSocket):
     """
@@ -2747,6 +2783,7 @@ async def e2ee_realtime_websocket(websocket: WebSocket):
     """
     await websocket.accept()
     user_id: Optional[str] = None
+    watch: Optional["asyncio.Future[Any]"] = None
     if realtime_hub.at_capacity("e2ee"):
         await websocket.close(code=4503)  # server full: the app retries later with a long delay
         return
@@ -2758,24 +2795,30 @@ async def e2ee_realtime_websocket(websocket: WebSocket):
         if not initial_tok and auth_header.lower().startswith("bearer "):
             initial_tok = auth_header[7:].strip()
 
+        session_token: Optional[str] = None
         if initial_tok:
             # DB lookup runs in a worker thread so it can never freeze the live-update loop
             sess = await asyncio.to_thread(e2ee_db.get_session_by_token, initial_tok)
             if sess:
                 user_id = sess["user_id"]
+                session_token = initial_tok
 
         if not user_id:
             raw_msg = await asyncio.wait_for(websocket.receive_json(), timeout=10.0)
             if not isinstance(raw_msg, dict) or raw_msg.get("type") != "auth":
                 await websocket.close(code=4401)
                 return
-            sess = await asyncio.to_thread(e2ee_db.get_session_by_token, str(raw_msg.get("token") or ""))
+            frame_tok = str(raw_msg.get("token") or "")[:512]
+            sess = await asyncio.to_thread(e2ee_db.get_session_by_token, frame_tok)
             if not sess:
                 await websocket.close(code=4401)
                 return
             user_id = sess["user_id"]
+            session_token = frame_tok
 
         realtime_hub.register(user_id, websocket)
+        realtime_hub.track_session(websocket, user_id, session_token)
+        watch = asyncio.ensure_future(_watch_e2ee_session(websocket, user_id, session_token))
         await websocket.send_json({"type": "authenticated", "user_id": user_id})
         await realtime_hub.broadcast_public_presence()
 
@@ -2786,6 +2829,9 @@ async def e2ee_realtime_websocket(websocket: WebSocket):
     except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
         pass
     finally:
+        if watch is not None:
+            watch.cancel()
+        realtime_hub.untrack_session(websocket)
         if user_id:
             realtime_hub.unregister(user_id, websocket)
             await realtime_hub.broadcast_public_presence()

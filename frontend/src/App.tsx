@@ -41,6 +41,8 @@ import { PlatformAdmissionModal } from './components/PlatformAdmissionModal';
 import { UsernamePromptModal } from './components/UsernamePromptModal';
 import { AppResumeSkeleton } from './components/Skeleton';
 import WelcomeGate from './components/WelcomeGate';
+import LegalPage from './components/LegalPage';
+import { legalKindForPath } from './legal/legalContent';
 
 export const MainApp: React.FC = () => {
   const isInitialSettings =
@@ -1026,7 +1028,7 @@ export const MainApp: React.FC = () => {
         </main>
       )}
 
-      {/* Platform Admission Paywall Modal (ETH fee converted to USD) */}
+      {/* Membership payment window (fixed ETH price, verified on-chain by the server) */}
       <PlatformAdmissionModal
         isOpen={isAdmissionModalOpen || isRenewingMembership}
         renewing={isRenewingMembership || Boolean(membershipInfo && !membershipInfo.active && membershipInfo.paidUntil)}
@@ -1079,12 +1081,15 @@ export const MainApp: React.FC = () => {
   );
 };
 
-/** Top-level router: /Admin456 is a fully separate page (login-gated); everything else is the chat app. */
+/** Top-level router: /Admin456 is a fully separate page (login-gated); /terms, /privacy and /refunds are
+ * public policy pages (no sign-in); everything else is the chat app. */
 export const App: React.FC = () => {
-  const isAdminRoute =
-    typeof window !== 'undefined' &&
-    window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/admin456';
-  return isAdminRoute ? <AdminPortal /> : <MainApp />;
+  const path = typeof window !== 'undefined' ? window.location.pathname : '/';
+  const isAdminRoute = path.replace(/\/+$/, '').toLowerCase() === '/admin456';
+  if (isAdminRoute) return <AdminPortal />;
+  const legal = legalKindForPath(path);
+  if (legal) return <LegalPage kind={legal} />;
+  return <MainApp />;
 };
 
 export default App;

@@ -63,6 +63,14 @@ def collect_warnings() -> List[str]:
 
     if os.getenv("ENABLE_API_DOCS", "").strip().lower() in ("1", "true", "yes") and os.getenv("RENDER"):
         warnings.append("ENABLE_API_DOCS is on: /docs and /openapi.json publicly list every endpoint. Remove it on Render.")
+
+    import origin_policy
+
+    if origin_policy.is_production_env() and os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes"):
+        warnings.append(
+            "ALLOW_TESTNET_PAYMENTS is on: Sepolia (free test ETH) payments can grant membership on this server. "
+            "Use it ONLY on a staging server with its own database; remove it on production."
+        )
     return warnings
 
 
@@ -80,6 +88,11 @@ def payment_config_notes() -> List[str]:
             )
         if platform_db.get_active_chain_id() == 11155111:
             notes.append("Active network is Sepolia (testnet). Switch to Ethereum Mainnet in /Admin456 when you go live.")
+        elif platform_db.stored_active_chain_id_differs():
+            notes.append(
+                "The saved Active network is Sepolia, but this production server takes payments on Ethereum "
+                "Mainnet only, so Mainnet is used. Select Ethereum Mainnet in /Admin456 to make the setting match."
+            )
     except Exception as exc:  # never block startup
         notes.append(f"Could not read payment settings: {exc}")
     return notes

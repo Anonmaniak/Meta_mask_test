@@ -10,6 +10,7 @@ import { isMetaMaskInstalled } from '../services/web3';
 import { X, ShieldCheck, Loader2, AlertCircle, CheckCircle2, Wallet } from 'lucide-react';
 import { PricingModalSkeleton } from './Skeleton';
 import { PasteTxHash } from './PasteTxHash';
+import { LEGAL_PATHS } from '../legal/legalContent';
 
 interface PlatformAdmissionModalProps {
   isOpen: boolean;
@@ -31,10 +32,12 @@ const CHAIN_NAMES: Record<number, string> = {
 
 const POLL_EVERY_MS = 7000; // under the server's limit of 10 checks a minute per member
 const POLL_FOR_MS = 5 * 60 * 1000;
-const QUOTE_REFRESH_MS = 30000;
+/** The price only changes when the admin changes it; a periodic re-read keeps the window current. */
+const QUOTE_REFRESH_MS = 60000;
 /** While the admin is changing payment settings, re-check often so the button comes back quickly. */
 const UPDATING_REFRESH_MS = 10000;
 const UPDATING_MESSAGE = 'Payments are being updated. Please try again in a few minutes.';
+const NOT_PRICED_MESSAGE = 'Membership payments are not open yet: the price has not been set. Please check back soon.';
 
 type Phase = 'quote' | 'wallet' | 'confirming' | 'success';
 
@@ -61,9 +64,6 @@ function writePending(addr: string, value: PendingTx | null) {
 
 const shortHash = (h: string) => `${h.slice(0, 10)}...${h.slice(-8)}`;
 
-function formatUsd(n: number): string {
-  return n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
 
 export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
   isOpen,
@@ -233,9 +233,12 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
     }
     busyRef.current = true;
     try {
-      // Always pay against a fresh quote (the ETH price moves)
+      // Always pay the current price (the admin may have changed it since the window opened)
       const fresh = (await loadPricing()) || pricing;
-      if (!fresh || !fresh.authorized_payment_destination) {
+      if (!fresh || !fresh.price_configured) {
+        throw new Error(NOT_PRICED_MESSAGE);
+      }
+      if (!fresh.authorized_payment_destination) {
         throw new Error('The payment address is not configured yet. Please contact the administrator.');
       }
       if (fresh.payments_updating) {
@@ -305,20 +308,9 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
   };
 
   const plan = pricing?.plans?.[period];
-  const feeUsd = plan ? formatUsd(plan.usd) : pricing ? formatUsd(pricing.platform_entry_fee_usd) : null;
   const feeEth = plan?.eth ?? pricing?.platform_entry_fee_eth ?? '';
-  const monthlyUsd = pricing?.plans?.monthly.usd ?? 0;
-  const yearlyUsd = pricing?.plans?.yearly.usd ?? 0;
-  const yearlySavingPct = monthlyUsd > 0 && yearlyUsd < monthlyUsd * 12
-    ? Math.round((1 - yearlyUsd / (monthlyUsd * 12)) * 100)
-    : 0;
+  const notPriced = Boolean(pricing && !pricing.price_configured);
   const working = phase === 'wallet' || phase === 'confirming';
-  const sourceNote =
-    pricing?.rate_source === 'admin_fixed'
-      ? 'Fixed rate'
-      : pricing?.rate_source === 'live_stale'
-        ? 'Last known market rate'
-        : 'Live market rate';
 
   return (
     <div
@@ -421,7 +413,7 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                 </div>
               )}
 
-              {pricing && (
+              {pricing && !notPriced && (
                 <div
                   style={{
                     border: '1px solid var(--border-subtle)',
@@ -433,7 +425,7 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                   <div role="radiogroup" aria-label="Billing period" className="plan-grid" style={{ marginBottom: 18 }}>
                     {(['monthly', 'yearly'] as BillingPeriod[]).map((p) => {
                       const selected = period === p;
-                      const amount = p === 'monthly' ? monthlyUsd : yearlyUsd;
+                      const amount = pricing.plans?.[p]?.eth ?? '0';
                       return (
                         <button
                           key={p}
@@ -444,15 +436,10 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                           className="plan-card"
                           onClick={() => setPeriod(p)}
                         >
-                          <span className="plan-card__name">
-                            {p === 'monthly' ? 'Monthly' : 'Yearly'}
-                            {p === 'yearly' && yearlySavingPct > 0 && (
-                              <span className="plan-card__save">Save {yearlySavingPct}%</span>
-                            )}
-                          </span>
+                          <span className="plan-card__name">{p === 'monthly' ? 'Monthly' : 'Yearly (12 months)'}</span>
                           <span className="plan-card__price">
-                            ${formatUsd(amount)}
-                            <small> / {p === 'monthly' ? 'month' : 'year'}</small>
+                            {amount} ETH
+                            <small>{p === 'monthly' ? 'per month (30 days)' : 'per year (365 days)'}</small>
                           </span>
                         </button>
                       );
@@ -462,15 +449,12 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                     You pay now ({period === 'monthly' ? '30 days' : '365 days'} of access)
                   </div>
                   <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginTop: 4, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '2.7rem', fontWeight: 500, fontFamily: 'var(--font-display)', letterSpacing: '-0.02em', lineHeight: 1 }}>
-                      ${feeUsd}
-                    </span>
-                    <span style={{ fontSize: '1.15rem', color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-                      = {feeEth} ETH
+                    <span style={{ fontSize: '2.7rem', fontWeight: 500, fontFamily: 'var(--font-display)', letterSpacing: '-0.02em', lineHeight: 1, fontVariantNumeric: 'tabular-nums' }}>
+                      {feeEth} ETH
                     </span>
                   </div>
                   <div style={{ marginTop: 10, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
-                    1 ETH = ${formatUsd(pricing.eth_usd_price)} · {sourceNote}. The price refreshes automatically.
+                    A fixed price in ETH. The yearly plan is exactly 12 monthly payments.
                   </div>
                 </div>
               )}
@@ -545,12 +529,32 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                 </div>
               )}
 
+              {notPriced && phase === 'quote' && (
+                <div
+                  role="status"
+                  style={{
+                    display: 'flex',
+                    gap: 10,
+                    alignItems: 'flex-start',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 14,
+                    padding: '0.8rem 1rem',
+                    fontSize: '0.92rem',
+                    lineHeight: 1.45,
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>{NOT_PRICED_MESSAGE}</span>
+                </div>
+              )}
+
               {phase !== 'confirming' && (
                 <button
                   type="button"
                   className="btn-solid"
                   onClick={handlePay}
-                  disabled={working || !pricing || updating}
+                  disabled={working || !pricing || updating || notPriced}
                   style={{ justifyContent: 'center', padding: '1rem 1.2rem', fontSize: '1.02rem', gap: 10 }}
                 >
                   {updating && phase === 'quote' ? (
@@ -563,7 +567,7 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                     </>
                   ) : (
                     <>
-                      <Wallet size={16} /> Pay {pricing ? `$${feeUsd} (${feeEth} ETH)` : ''}
+                      <Wallet size={16} /> {notPriced ? 'Payments not open yet' : `Pay ${pricing ? `${feeEth} ETH` : ''}`}
                     </>
                   )}
                 </button>
@@ -595,6 +599,12 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
               <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)', lineHeight: 1.55 }}>
                 Your membership is tied to your wallet, so you can connect from any device. It lasts 30 days (monthly) or
                 365 days (yearly) and you can renew any time: the time you have left is kept.
+              </p>
+              <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+                Blockchain payments are final. Before paying, please read the{' '}
+                <a href={LEGAL_PATHS.terms} target="_blank" rel="noopener noreferrer">Terms of Service</a>,{' '}
+                <a href={LEGAL_PATHS.refunds} target="_blank" rel="noopener noreferrer">Refund Policy</a> and{' '}
+                <a href={LEGAL_PATHS.privacy} target="_blank" rel="noopener noreferrer">Privacy Policy</a>.
               </p>
             </>
           )}

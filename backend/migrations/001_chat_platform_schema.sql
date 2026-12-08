@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- 1. Core Permanent User Identity (immutable user_id, starts at Level 7)
+-- 1. Core Permanent User Identity (immutable user_id)
 CREATE TABLE IF NOT EXISTS chat_users (
     user_id VARCHAR(64) PRIMARY KEY,
     username VARCHAR(64) UNIQUE,
@@ -17,12 +17,6 @@ CREATE TABLE IF NOT EXISTS chat_users (
     bio VARCHAR(280),
     avatar_url VARCHAR(512),
     username_changed_at TIMESTAMP WITH TIME ZONE,
-    current_level INT NOT NULL DEFAULT 7,
-    highest_level INT NOT NULL DEFAULT 7,
-    qualifying_balance_wei VARCHAR(78) NOT NULL DEFAULT '0',
-    qualifying_chain_id INT NOT NULL DEFAULT 1,
-    last_balance_verified_at TIMESTAMP WITH TIME ZONE,
-    level_grace_expires_at TIMESTAMP WITH TIME ZONE,
     account_status VARCHAR(24) NOT NULL DEFAULT 'active',
     suspended_until TIMESTAMP WITH TIME ZONE,
     suspension_reason VARCHAR(280),
@@ -38,12 +32,6 @@ ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS display_name VARCHAR(80);
 ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS bio VARCHAR(280);
 ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(512);
 ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS username_changed_at TIMESTAMP WITH TIME ZONE;
-ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS current_level INT NOT NULL DEFAULT 7;
-ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS highest_level INT NOT NULL DEFAULT 7;
-ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS qualifying_balance_wei VARCHAR(78) NOT NULL DEFAULT '0';
-ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS qualifying_chain_id INT NOT NULL DEFAULT 1;
-ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS last_balance_verified_at TIMESTAMP WITH TIME ZONE;
-ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS level_grace_expires_at TIMESTAMP WITH TIME ZONE;
 ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS account_status VARCHAR(24) NOT NULL DEFAULT 'active';
 ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS suspended_until TIMESTAMP WITH TIME ZONE;
 ALTER TABLE chat_users ADD COLUMN IF NOT EXISTS suspension_reason VARCHAR(280);
@@ -112,43 +100,9 @@ CREATE TABLE IF NOT EXISTS chat_auth_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON chat_auth_sessions(user_id);
 
--- 5. Configurable Wallet-Based Levels (Starting at Level 7) & RPC Snapshots
-CREATE TABLE IF NOT EXISTS level_definitions (
-    level INT PRIMARY KEY,
-    name VARCHAR(80) NOT NULL,
-    description VARCHAR(280) NOT NULL DEFAULT '',
-    min_balance_wei VARCHAR(78) NOT NULL DEFAULT '0',
-    max_balance_wei VARCHAR(78),
-    enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    privileges_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-    policy_version INT NOT NULL DEFAULT 1,
-    effective_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS wallet_balance_snapshots (
-    snapshot_id VARCHAR(64) PRIMARY KEY,
-    user_id VARCHAR(64) NOT NULL REFERENCES chat_users(user_id),
-    wallet_address VARCHAR(42) NOT NULL,
-    chain_id INT NOT NULL,
-    balance_wei VARCHAR(78) NOT NULL,
-    block_number BIGINT NOT NULL,
-    rpc_source VARCHAR(64) NOT NULL DEFAULT 'verified_rpc',
-    verified_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS idx_bal_snap_user ON wallet_balance_snapshots(user_id, verified_at DESC);
-
-CREATE TABLE IF NOT EXISTS level_history (
-    id BIGSERIAL PRIMARY KEY,
-    user_id VARCHAR(64) NOT NULL REFERENCES chat_users(user_id),
-    previous_level INT NOT NULL,
-    new_level INT NOT NULL,
-    qualifying_balance_wei VARCHAR(78) NOT NULL,
-    block_number BIGINT,
-    reason VARCHAR(120) NOT NULL,
-    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS idx_lvl_hist_user ON level_history(user_id, created_at DESC);
+-- 5. (removed: wallet-based levels and balance snapshots)
+-- (Levels, wallet-balance snapshots and level history were removed. Databases created before that
+--  still hold those tables and columns until migrations/deferred/017_drop_legacy_levels.sql is run.)
 
 -- 6. Open Public Chat Room (Readable Feed + Configurable Guest Policy)
 CREATE TABLE IF NOT EXISTS public_chat_messages (
@@ -157,7 +111,6 @@ CREATE TABLE IF NOT EXISTS public_chat_messages (
     author_user_id VARCHAR(64) REFERENCES chat_users(user_id),
     guest_id VARCHAR(48),
     display_name VARCHAR(80) NOT NULL,
-    author_level INT NOT NULL DEFAULT 7,
     is_guest BOOLEAN NOT NULL DEFAULT FALSE,
     content TEXT NOT NULL,
     edited_at TIMESTAMP WITH TIME ZONE,
@@ -173,8 +126,6 @@ CREATE TABLE IF NOT EXISTS group_access_policies (
     description VARCHAR(500) NOT NULL DEFAULT '',
     avatar_url VARCHAR(512),
     visibility VARCHAR(24) NOT NULL DEFAULT 'invite_only',
-    min_level INT NOT NULL DEFAULT 7,
-    min_eth_balance_wei VARCHAR(78) NOT NULL DEFAULT '0',
     require_invitation BOOLEAN NOT NULL DEFAULT TRUE,
     updated_by VARCHAR(64),
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP

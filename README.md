@@ -1,6 +1,6 @@
 # Zyphra.in — Ethereum Wallet-Linked Real-Time Chat Platform
 
-**Zyphra.in** is a full-stack, real-time messaging platform linking **Ethereum wallets (MetaMask via EIP-4361 SIWE)** to **permanent internal user identities (`usr_<uuid>`)**, **an Admin-controlled Ethereum platform admission paywall with USD conversion**, **verified on-chain payments**, **Open Public Chat**, **Olm v2 Double Ratchet Private Chat**, and **IETF RFC 9420 MLS Encrypted Group Chat**.
+**Zyphra.in** is a full-stack, real-time messaging platform linking **Ethereum wallets (MetaMask via EIP-4361 SIWE)** to **permanent internal user identities (`usr_<uuid>`)**, **one admin-set ETH membership price (monthly, or 12 x yearly)**, **verified on-chain payments**, **Open Public Chat**, **Olm v2 Double Ratchet Private Chat**, and **IETF RFC 9420 MLS Encrypted Group Chat**.
 
 > **Scope & Security Notice**: Zyphra.in is a pure **chat platform** backed by **Neon PostgreSQL** with client-side End-to-End Encryption (E2EE) for private and group conversations. The platform incorporates a **server-side verified on-chain payment record system** (`payment_records`) where transactions are validated on-chain against an Admin-controlled authorized treasury destination. Zero custodial private keys or payment secrets are stored on the server. Private 1-to-1 chats and group conversations use client-side E2EE, whereas Open Public Chat is intentionally public, non-confidential, and moderated.
 
@@ -19,16 +19,16 @@
    - **Auto-Signup & Refresh Persistence**: If an unauthenticated or newly connected wallet is detected on page load or refresh, the system automatically executes the SIWE sign-up/in challenge. Active sessions are silently validated, and expired tokens are cleanly purged to prevent 401 unhandled errors.
    - Single-use, domain-bound, time-limited SIWE challenges verified via `eth-account` (`EIP-191`) without ever requesting a seed phrase or private key.
    - `HttpOnly` (`zyphra_session`) + Bearer session tokens stored at rest solely as `SHA-256` hashes.
-3. **Platform Admission Paywall (USD-Denominated with Live ETH/USD Conversion)**
-   - **USD-Anchored Pricing**: Administrators configure the platform admission fee in US Dollars (`platform_entry_fee_usd`, default `$0` (free) until set in `/Admin456`; no environment variable).
-   - **Live ETH/USD Price Oracle (`price_oracle.py`)**: Quotes convert the USD fee into ETH at the live spot rate (Coinbase, with Kraken as fallback, cached briefly and falling back to `eth_usd_price` if live sources are unreachable). On-chain verification (`POST /api/platform/payments/verify`) applies `PAYMENT_PRICE_TOLERANCE_PCT` (default `5%`) for price movement between quote and confirmation.
+3. **Membership: One ETH Price, Verified On-Chain**
+   - **One Authoritative Price**: The admin sets ONE monthly membership price in ETH in `/Admin456` (`membership_monthly_fee_eth`). A yearly membership costs exactly 12 x that amount. No USD, no exchange rate, no price oracle. `0` = membership is free for everyone; no price set = payments closed and nobody gets in free (the state right after upgrading from the old USD price, until the admin enters the ETH price).
+   - **Server-Verified Payments**: `POST /api/platform/payments/verify` checks the transaction on-chain: success status, recipient = treasury address, sender = the member's wallet, active network, confirmations, and an amount of at least the plan's price (no tolerance). A transaction hash belongs to the first account that submits it; re-submitting it never credits time twice. Membership is never granted from the browser's word.
    - **Welcome Gate, First-Visit Splash & Admission Paywall**: First-time visitors see the `1 in 10,000` dot-field `WelcomeSplash` once per browser, followed by `WelcomeGate` (`Welcome to Zyphra.in — For 1% of 1%`) with zero page overflow until MetaMask is connected and platform admission is verified via `PlatformAdmissionModal.tsx`.
 4. **Free Groups, Payment Settings Grace Period & Tx-Hash Recovery**
-   - **Groups Are Always Free**: Group payments and `PaidGroupAdmissionModal` have been removed—membership is the only paid tier (`monthly` 30-day or `yearly` 365-day). Legacy `group_entry` records are preserved in payment history, and groups still enforce optional `min_eth_balance_wei` policies and `invite_only` vs `public` visibility.
+   - **Groups Are Always Free, With No Extra Requirements**: There are no group prices, levels or minimum wallet balances. A paid member can join any group they are invited to or that is public. Groups keep `invite_only` vs `public` visibility. Old `group_entry` payments stay in payment history and unlock nothing.
    - **Payment Settings Grace Period & Confirmations**: Changing the price, treasury destination, or network pauses new quotes for `PAYMENT_UPDATE_LOCK_MINUTES` (default `5` min) while accepting in-flight payments sent under the prior settings for `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` (default `30` min; Sepolia is never accepted once Mainnet is active). Mainnet payments wait for `PAYMENT_MAINNET_CONFIRMATIONS` (default `3`), while Sepolia confirms in `1`.
    - **MetaMask "Speed up" Recovery (`PasteTxHash.tsx`)**: Members whose transaction was replaced or left pending can paste the new `0x...` hash on the Membership page or in `PlatformAdmissionModal` (`billing_period="auto"` automatically grants yearly when the amount covers a year).
 5. **Clean Membership Status & Streamlined Topbar (`Header.tsx`)**
-   - Legacy `Level 7+` UI, routes, and qualification logic have been completely removed across the backend and frontend in favor of clean **Paid Member** / **Member** status.
+   - Levels (`Level 7+`), wallet-balance checks and balance snapshots are removed from the backend, API and UI: membership is the only access requirement. Their old database columns stay unused until the deferred migration `migrations/deferred/017_drop_legacy_levels.sql` is applied in a later release.
    - For signed-in members, a clickable Paid Amount pill (`.topbar-paid-badge`) directly to the left of the circular theme toggle displays their total verified ETH paid (`Paid: <amount> ETH`) and navigates to Membership/Payments; the circular theme toggle button sits next to `Settings` (and next to `Connect MetaMask` when disconnected), and the Account Pill dropdown displays only the clickable profile header (`View & Edit Profile →`) and `Disconnect Wallet`.
    - Active Ethereum Network switching (`Ethereum Mainnet (1)` / `Sepolia Testnet (11155111)`) is exclusively controlled by administrators inside `/Admin456`.
 6. **Server-Side Verified Payment Record System**
@@ -59,16 +59,16 @@
    - Dedicated **Contact Admin** tab (`/support`, `SupportView.tsx` + `SupportConversation.tsx`) with unread reply badge in the top navigation bar, allowing signed-in users (paid or unpaid) to open up to 5 concurrent support threads (`support_threads`, `support_messages`) and receive live `support_reply` notifications.
    - Admins manage and reply to threads in the **Support Inbox** tab (`AdminSupportInbox.tsx`) of `/Admin456`.
 10. **Member-Gated Settings & Profile**
-    - **Settings (`/settings`)**: Visible and accessible strictly to MetaMask-connected members from the top-right **Settings** button. Covers **Wallet & Membership** (RPC balance verify, verified payment totals & platform admission status), **Privacy & Security** (read receipts, presence visibility, enclave device vault shortcut), and **Blocked Accounts** (with one-click unblocking).
+    - **Settings (`/settings`)**: Visible and accessible strictly to MetaMask-connected members from the top-right **Settings** button. Covers **Wallet & Membership** (verified payment totals & membership status), **Privacy & Security** (read receipts, presence visibility, enclave device vault shortcut), and **Blocked Accounts** (with one-click unblocking).
     - **Profile**: Accessed by clicking the profile header (`View & Edit Profile →`) in the Account Pill dropdown. Provides permanent identity review (`usr_...`), `@username` editor with real-time availability check, bio, and chronological audit trails for username and wallet changes.
 11. **Login-Gated Admin Console (`/Admin456`) & Live Polling Dashboard**
     - Standalone **`/Admin456`** page (unlinked from the public UI) protected by server-side `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` verification (`admin_auth.py`: constant-time comparison, global brute-force slowdown (no IP is ever read, and no lockout), 256-bit hashed sessions with idle/absolute expiry).
     - **RBAC Console** (`Overview`, `Users & Wallets`, `Groups & Policies`, `Payments` with search by `@username`/wallet/tx hash + Retry, `Free access` for membership, `Moderation & Reports`, `Support Inbox`, `Platform Settings`, `Activity log`) with **automatic 5-second background polling** (no manual Refresh button needed) and instant single-query user filtering (`admin_list_users`).
-    - Role-based administrators (`superadmin`, `moderator`) configure **Active Ethereum Network** (`Ethereum Mainnet (1)` vs `Sepolia Testnet (11155111)` selecting `RPC_URL_MAINNET` / `RPC_URL_SEPOLIA`), **`Username change Hrs`**, monthly + yearly USD membership pricing (`platform_entry_fee_usd`, `platform_yearly_fee_usd`), live/fixed ETH valuation (`use_live_eth_price`, `eth_usd_price`), authorized treasury destination, **Support Inbox**, public chat moderation, user mutes/suspensions, group access policies, abuse reports, and `audit_logs`.
-    - **Reorganized Platform Settings UI**: Structured into 3 clear cards with uniform 42px controls and `align-items: start`: (1) **Usernames & Identity** (cooldown hours & quarantine days), (2) **Members' Room** (max length, edit window, and retention days with live WebSocket sync to connected clients), and (3) **Membership, Pricing & Payments** (network toggle, treasury destination, USD pricing, and live ETH oracle toggles).
+    - Role-based administrators (`superadmin`, `moderator`) configure **Active Ethereum Network** (`Ethereum Mainnet (1)` vs `Sepolia Testnet (11155111)` selecting `RPC_URL_MAINNET` / `RPC_URL_SEPOLIA`), **`Username change Hrs`**, the monthly membership price in ETH (`membership_monthly_fee_eth`; yearly = 12 x), and the authorized payment destination (treasury wallet).
+    - **Reorganized Platform Settings UI**: Structured into 3 clear cards with uniform 42px controls and `align-items: start`: (1) **Usernames & Identity** (cooldown hours & quarantine days), (2) **Members' Room** (max length, edit window, and retention days with live WebSocket sync to connected clients), and (3) **Membership, Pricing & Payments** (network toggle, treasury destination, monthly ETH price).
 12. **Cold-Start, Smart Polling & On-Demand RPC Resilience**
     - Frontend `warmUpBackend()` (`GET /api/health?deep=1`) wakes Neon/Render on page load while skipping hidden-tab health polls; `resilientFetch.ts` automatically retries idempotent `GET`/`HEAD`/`OPTIONS` requests with backoff (`onWake` reconnects WebSockets immediately on online/tab focus); `e2eeRealtime.ts` tracks live `/ws/e2ee` authentication so `Chat.tsx` polls every `30 s` as a safety net while connected and drops to `4.5 s` only when disconnected.
-    - `GET /api/health` calls `eth_rpc.peek_rpc_health_status()` with zero RPC network calls (probing runs at startup and on the admin dashboard), while group min-balance checks refresh stale on-chain balances on demand only on join/discovery (`BALANCE_REFRESH_SECS=600`) and never on message sends.
+    - `GET /api/health` calls `eth_rpc.peek_rpc_health_status()` with zero RPC network calls (probing runs at startup and on the admin dashboard). The Ethereum RPC is used only to verify membership payments: never on sign-in, joining a group or sending messages.
     - Client device provisioning (`deviceProvisioning.ts`) is single-flight per user, and local key vault wipes (`deviceRevocation.ts`) trigger strictly on server-confirmed device revocation (preserving keys and message history across temporary suspensions or permission `403`s).
 
 ---
@@ -80,18 +80,17 @@ MetaMask_chatonly/
 ├── backend/                     # Python FastAPI + WebSockets + Neon PostgreSQL backend
 │   ├── app.py                   # ASGI entrypoint, backend/.env loader, RequestBodyLimitMiddleware (1/4/8 MiB), security headers, CORS, 503 DB recovery, zero-RPC /api/health & router mounting
 │   ├── admin_auth.py            # /Admin456 login verifier, global login slowdown (no IPs) & session guard
-│   ├── eth_rpc.py               # Server-side Ethereum Mainnet/Sepolia RPC balance/tx verifier & cached health probe
-│   ├── price_oracle.py          # Live ETH/USD spot oracle (Coinbase/Kraken) with admin fixed fallback
+│   ├── eth_rpc.py               # Server-side Ethereum Mainnet/Sepolia RPC payment (tx receipt) verifier & cached health probe
 │   ├── chat_features_db.py      # Atomic pins (advisory/RLock + monotonic timestamps), timers, mute/archive, announcement mode & single-emoji validator
 │   ├── read_markers_db.py       # DM & group unread counters and read baselines
 │   ├── public_attachments_db.py # Members' room non-encrypted attachment storage & retention purge
 │   ├── e2ee_db.py               # Permanent identity, SIWE sessions, Olm prekeys, MLS group store, idempotent sends, DM device checks, commit-ordered seq locks & DM indexes
 │   ├── e2ee_routes.py           # /api/e2ee/* REST endpoints + /ws/e2ee hub (strict payload/device validation, active-member pref guard, DM upload block/participant check)
-│   ├── platform_db.py           # Admission paywall, on-demand balance refresh, access grants, Open Chat, RBAC & audit DB
+│   ├── platform_db.py           # Membership price & subscriptions, access grants, Open Chat, RBAC & audit DB
 │   ├── platform_routes.py       # /api/platform/* REST endpoints + authenticated paid-member /ws/public-chat & /ws/member-presence
 │   ├── support_db.py            # "Talk to admin" support threads & messages persistence
 │   ├── chat_db.py               # Database connection pool (PostgreSQL / SQLite fallback)
-│   ├── migrations/              # Versioned PostgreSQL SQL migrations (001 through 015)
+│   ├── migrations/              # Versioned PostgreSQL SQL migrations (001 through 016; deferred/ is never auto-applied)
 │   ├── run_migrations.py        # Idempotent PostgreSQL migration runner, CACHE 1 seq guard & default settings seeder
 │   └── test_*.py                # 455 automated backend unit, security & PostgreSQL cursor integration tests (+1 live Neon test)
 ├── frontend/                    # React 19 + TypeScript + Tailwind CSS v4 + Vite 8 SPA
@@ -147,4 +146,3 @@ npm --prefix frontend run build
 - [Backend Service Guide](backend/README.md)
 - [Frontend Application Guide](frontend/README.md)
 - [Production Deployment Guide (Render + Vercel + Neon)](backend/DEPLOYMENT.md)
-

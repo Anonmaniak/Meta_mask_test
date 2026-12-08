@@ -3,11 +3,10 @@
  *
  * Covers:
  * - Open Public Chat (readable feed, cursor pagination, edit/delete, real-time `/ws/public-chat`)
- * - Username Search Directory, Extended Profile, Identity/Wallet/Level History, User Blocks,
+ * - Username Search Directory, Extended Profile, Identity/Wallet History, User Blocks,
  *   DM Read Receipts & Abuse Reporting
- * - Wallet-Based Levels (starting at Level 7) & Server-Side Ethereum RPC Balance Verification
- * - Group Access Policies (`min_eth_balance_eth`, `visibility`, paid/free), Invite Links,
- *   Public Group Discovery, Policy-Gated Join Requests & Leave Group
+ * - Membership: one admin-set monthly ETH price (a year = 12 x), payments verified on-chain by the server
+ * - Group Access Policies (`visibility`, invitation), Public Group Discovery, Join Requests & Leave Group
  * - RBAC Admin Console (`superadmin` / `moderator` / break-glass `X-Admin-Token`) & Audit Logs
  */
 
@@ -34,7 +33,6 @@ export interface PublicChatMessageRecord {
   author_user_id: string | null;
   guest_id: string | null;
   display_name: string;
-  author_level: number;
   is_guest: boolean;
   content: string;
   edited_at: string | null;
@@ -95,24 +93,9 @@ export interface DirectoryUserRecord {
   username: string | null;
   display_name: string | null;
   bio: string | null;
-  current_level: number;
-  highest_level: number;
   primary_wallet: string | null;
   online: boolean;
   created_at: string;
-}
-
-export interface BalanceSnapshotRecord {
-  snapshot_id: string;
-  user_id: string;
-  wallet_address: string;
-  chain_id: number;
-  balance_wei: string;
-  balance_eth?: string;
-  block_number: number;
-  rpc_source: string;
-  qualified_level: number;
-  verified_at: string;
 }
 
 export interface PaymentRecord {
@@ -146,40 +129,16 @@ export interface DiscoverableGroupRecord {
   ciphersuite: string;
   description: string;
   visibility: 'public' | 'invite_only';
-  min_eth_balance_wei: string;
-  min_eth_balance_eth: string;
   require_invitation: boolean;
-  is_paid?: boolean;
-  entry_fee_eth?: string;
-  entry_fee_wei?: string;
-  /** Price set by the admin, in US dollars (the ETH amount is converted at payment time). */
-  /** Monthly price in USD. */
-  entry_fee_usd?: number | string;
-  /** Yearly price in USD ('0' = automatic, 12 x monthly). */
-  entry_fee_yearly_usd?: number | string;
-  eth_usd_price?: number;
-  has_paid?: boolean;
+  eligible?: boolean;
+  eligibility_reason?: string;
   active_member_count: number;
   is_member: boolean;
   created_at: string;
 }
 
-/** "$20.00/month · $240.00/year" for a paid group (yearly is 12 x monthly unless the admin set one). */
-export function formatGroupFee(g: {
-  entry_fee_usd?: number | string;
-  entry_fee_yearly_usd?: number | string;
-  entry_fee_eth?: string;
-}): string {
-  const monthly = Number(g.entry_fee_usd || 0);
-  if (monthly <= 0) return `${g.entry_fee_eth || '0'} ETH / month`;
-  const yearlyCfg = Number(g.entry_fee_yearly_usd || 0);
-  const yearly = yearlyCfg > 0 ? yearlyCfg : monthly * 12;
-  return `$${monthly.toFixed(2)}/month · $${yearly.toFixed(2)}/year`;
-}
-
-/** One billing plan: what to pay (USD + ETH) and how many days of access it buys. */
+/** One billing plan: what to pay in ETH and how many days of access it buys. */
 export interface BillingPlan {
-  usd: number;
   eth: string;
   wei: string;
   days: number;
@@ -192,19 +151,17 @@ export interface BillingPlans {
   yearly: BillingPlan;
 }
 
+/** Membership price: ONE monthly amount in ETH set by the admin; a year costs exactly 12 x. */
 export interface PlatformPricing {
+  /** False until the admin has set a price: payments are closed (membership is NOT free). */
+  price_configured: boolean;
+  /** The admin set the price to 0: membership is free for everyone. */
+  membership_free: boolean;
+  currency: 'ETH';
+  /** The monthly plan again (older code reads these). */
   platform_entry_fee_eth: string;
   platform_entry_fee_wei: string;
-  eth_usd_price: number;
-  /** Monthly price (kept under the old name). */
-  platform_entry_fee_usd: number;
-  platform_monthly_fee_usd: number;
-  platform_yearly_fee_usd: number;
-  /** True when the admin left the yearly price empty (it is then 12 x monthly). */
-  yearly_is_auto: boolean;
   plans: BillingPlans;
-  /** 'live' | 'live_cached' | 'live_stale' | 'admin_fixed' */
-  rate_source?: string;
   quoted_at?: string;
   authorized_payment_destination: string | null;
   allowed_payment_chain_ids: number[];
@@ -234,8 +191,10 @@ export interface PlatformMembershipStatus {
   /** When the current membership period ends (null = never paid). */
   platform_paid_until: string | null;
   platform_period: BillingPeriod | null;
-  /** The admin set the monthly price to $0: nothing to pay. */
+  /** The admin set the monthly price to 0: nothing to pay. */
   membership_is_free: boolean;
+  /** The member's most recent payment and where it stands (null = never submitted one). */
+  latest_payment?: LatestPaymentSummary | null;
   total_verified_wei?: string;
   total_verified_eth?: string;
   group_subscriptions: GroupSubscriptionRecord[];
@@ -244,6 +203,21 @@ export interface PlatformMembershipStatus {
   /** Groups an admin gave this member free access to. Absent on older servers. */
   group_free_access?: Array<FreeAccessPeriod & { group_id: string; group_name: string }>;
   pricing: PlatformPricing;
+}
+
+export interface LatestPaymentSummary {
+  payment_id: string;
+  status: 'pending' | 'verified' | 'failed' | string;
+  purpose: string;
+  transaction_reference: string;
+  chain_id: number | null;
+  amount_eth: string | null;
+  billing_period: BillingPeriod | null;
+  /** The minimum this payment had to be (ETH), when known. */
+  required_eth: string | null;
+  error_message: string | null;
+  created_at: string | null;
+  verified_at: string | null;
 }
 
 /** How long a free-access grant lasts: until a date, or with no end date. */
@@ -284,30 +258,11 @@ export function daysLeft(iso?: string | null): number {
   return ms > 0 ? Math.ceil(ms / 86400000) : 0;
 }
 
-export interface GroupPricing {
-  group_id: string;
-  name: string;
-  is_paid: boolean;
-  entry_fee_eth: string;
-  entry_fee_wei: string;
-  /** Monthly price in USD. */
-  entry_fee_usd: number;
-  entry_fee_yearly_usd?: number;
-  plans: BillingPlans;
-  eth_usd_price: number;
-  rate_source?: string;
-  has_paid: boolean;
-  authorized_payment_destination: string | null;
-  allowed_payment_chain_ids: number[];
-}
-
 export interface GroupJoinRequestRecord {
   request_id: string;
   group_id: string;
   user_id: string;
   username: string | null;
-  current_level: number;
-  qualifying_balance_wei: string;
   invite_code: string | null;
   status: string;
   created_at: string;
@@ -331,20 +286,7 @@ function buildPlatformHeaders(adminToken?: string | null): Record<string, string
   return headers;
 }
 
-/** Tells the app that a request was refused because a subscription is missing or expired. */
-/** A join attempt refused because the group is paid and the member has no subscription yet. */
-export interface GroupPaymentRequiredDetail {
-  code: 'group_payment_required';
-  message: string;
-  group_id: string;
-  group_name: string;
-}
-
-export function isGroupPaymentRequired(err: unknown): err is Error & { status: 402; detail: GroupPaymentRequiredDetail } {
-  const e = err as any;
-  return Boolean(e && e.status === 402 && e.detail && e.detail.code === 'group_payment_required' && e.detail.group_id);
-}
-
+/** Tells the app that a request was refused because membership is missing or expired. */
 export function announcePaymentRequired(message: string): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('zyphra:payment-required', { detail: { message } }));
@@ -396,10 +338,8 @@ async function platformFetch<T>(
         window.dispatchEvent(new CustomEvent('zyphra:session-expired', { detail: { message: msg } }));
       }
     }
-    // 402 = membership / group subscription expired: let the app send the member to Payments to renew.
-    // Exception: joining a paid group they have never paid for. The caller opens that group's payment
-    // window instead (see isGroupPaymentRequired), so do not navigate away.
-    if (res.status === 402 && !adminToken && !isGroupPaymentRequired(err)) announcePaymentRequired(msg);
+    // 402 = membership missing or expired: let the app send the member to Payments to renew.
+    if (res.status === 402 && !adminToken) announcePaymentRequired(msg);
     throw err;
   }
   return json as T;
@@ -888,16 +828,6 @@ export async function fetchMyIdentityHistory(): Promise<{
     new_wallet_address: string;
     created_at: string;
   }>;
-  balance_snapshots: BalanceSnapshotRecord[];
-  level_history: Array<{
-    history_id: string;
-    previous_level: number;
-    new_level: number;
-    reason: string;
-    balance_wei: string;
-    chain_id: number;
-    created_at: string;
-  }>;
 }> {
   return platformFetch('/profile/history');
 }
@@ -958,19 +888,8 @@ export async function submitAbuseReport(payload: {
 }
 
 // ============================================================================
-// 3. WALLET-BASED LEVELS (LEVEL 7+) & SERVER-SIDE ETH BALANCE VERIFICATION
+// 3. MEMBERSHIP PAYMENTS (verified on-chain by the server)
 // ============================================================================
-
-export async function verifyMyWalletBalance(chainId?: number): Promise<{
-  success: boolean;
-  snapshot: BalanceSnapshotRecord;
-  user: E2EEAccountProfile;
-}> {
-  return platformFetch('/wallet/verify-balance', {
-    method: 'POST',
-    body: JSON.stringify(chainId ? { chain_id: chainId } : {}),
-  });
-}
 
 export async function submitPaymentForVerification(
   transactionReference: string,
@@ -1010,10 +929,6 @@ export async function fetchMembershipStatus(): Promise<PlatformMembershipStatus>
   return platformFetch('/membership/status');
 }
 
-export async function fetchGroupPricing(groupId: string): Promise<GroupPricing> {
-  return platformFetch(`/groups/${encodeURIComponent(groupId)}/pricing`);
-}
-
 export async function fetchMyPaymentHistory(limit = 50): Promise<{
   user_id: string;
   total_verified_wei: string;
@@ -1044,14 +959,7 @@ export async function updateGroupPolicy(
   payload: {
     description: string;
     visibility: 'public' | 'invite_only';
-    min_eth_balance_eth?: string;
     require_invitation: boolean;
-    is_paid?: boolean;
-    /** Platform superadmin only. MONTHLY price in US dollars. */
-    entry_fee_usd?: number;
-    /** Platform superadmin only. YEARLY price in US dollars (0 = automatic, 12 x monthly). */
-    entry_fee_yearly_usd?: number;
-    entry_fee_eth?: string;
   },
   adminToken?: string | null
 ): Promise<{ success: boolean; policy: E2EEGroupAccessPolicy }> {
@@ -1208,23 +1116,6 @@ export async function moderateAdminUser(
     {
       method: 'POST',
       body: JSON.stringify(payload),
-    },
-    adminToken
-  );
-}
-
-
-
-export async function triggerAdminUserBalanceVerify(
-  targetUserId: string,
-  chainId?: number,
-  adminToken?: string | null
-): Promise<{ success: boolean; snapshot: BalanceSnapshotRecord; user: any }> {
-  return platformFetch(
-    `/admin/users/${encodeURIComponent(targetUserId)}/verify-balance`,
-    {
-      method: 'POST',
-      body: JSON.stringify(chainId ? { chain_id: chainId } : {}),
     },
     adminToken
   );

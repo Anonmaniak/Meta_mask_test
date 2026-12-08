@@ -95,6 +95,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import chat_db
+import origin_policy
 import platform_db
 import eth_rpc
 from eth_rpc import get_w3  # re-exported for convenience
@@ -102,22 +103,11 @@ from eth_rpc import get_w3  # re-exported for convenience
 # =============================================================
 # ENVIRONMENT VARIABLES & CORS CONFIGURATION
 # =============================================================
-_raw_origins = os.getenv("FRONTEND_URL", "https://zyphra.in")
+_raw_origins = os.getenv("FRONTEND_URL", origin_policy.DEFAULT_FRONTEND_URL)
 FRONTEND_URL = _raw_origins.split(",")[0].strip().rstrip("/")
-_ALLOWED_ORIGINS = (
-    [u.strip().rstrip("/") for u in _raw_origins.split(",") if u.strip()]
-    + [
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://localhost:5500",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:5500",
-        "http://localhost:8080",
-        "http://localhost:10000",
-    ]
-)
-# Allow local dev/preview servers regardless of which ephemeral port Vite selects (e.g. 5174, 5175).
-_LOCAL_DEV_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
+# Browser origins allowed to call the API and open live sockets (origin_policy.py): exactly the
+# FRONTEND_URL origins in production; plus localhost / 127.0.0.1 / [::1] at any port in development.
+origin_policy.configure()
 
 SELF_URL = (os.getenv("KEEP_ALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 KEEP_ALIVE_INTERVAL = max(60, int(os.getenv("KEEP_ALIVE_INTERVAL_SECS", "600") or "600"))
@@ -140,7 +130,7 @@ def _parse_bool_env(name: str) -> Optional[bool]:
 
 
 def _is_render_or_prod() -> bool:
-    return bool(_parse_bool_env("RENDER")) or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+    return origin_policy.is_production_env()  # RENDER=1/true/yes or ENVIRONMENT=production
 
 
 def _keep_alive_enabled() -> bool:
@@ -344,18 +334,24 @@ def _scrub_sensitive_text(text: Any) -> str:
     return _SENSITIVE_LOG_PATTERNS.sub("[REDACTED]", raw)
 
 
+_CSP_BASE = (
+    "default-src 'self'; "
+    "script-src 'self' 'wasm-unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data: blob: https:; "
+    "connect-src 'self' https: wss:{local}; "
+    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+)
+# Local http/ws connections are only allowed in development.
+_CSP_PRODUCTION = _CSP_BASE.format(local="")
+_CSP_DEVELOPMENT = _CSP_BASE.format(local=" http://localhost:* ws://localhost:* http://127.0.0.1:* ws://127.0.0.1:*")
+
+
 def _apply_security_headers(request: Request, response: Any) -> None:
     response.headers.setdefault(
         "Content-Security-Policy",
-        (
-            "default-src 'self'; "
-            "script-src 'self' 'wasm-unsafe-eval'; "
-            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-            "font-src 'self' https://fonts.gstatic.com; "
-            "img-src 'self' data: blob: https:; "
-            "connect-src 'self' https: wss: http://localhost:* ws://localhost:* http://127.0.0.1:* ws://127.0.0.1:*; "
-            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
-        ),
+        _CSP_PRODUCTION if origin_policy.current().production else _CSP_DEVELOPMENT,
     )
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
@@ -560,15 +556,28 @@ class RequestBodyLimitMiddleware:
 
 app.add_middleware(RequestBodyLimitMiddleware)
 
-# Register CORSMiddleware last so it is outermost and applies CORS headers to 413/500 responses too.
+
+class PolicyCORSMiddleware(CORSMiddleware):
+    """CORS with the allowlist of origin_policy.py (exact scheme + host + port; no localhost in
+    production). No allow_origins list and no regex: every decision goes through the policy."""
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        return origin_policy.current().allows(origin)
+
+
+# Register CORSMiddleware after the body limit so it wraps it and applies CORS headers to 413/500 responses too.
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_ALLOWED_ORIGINS,
-    allow_origin_regex=_LOCAL_DEV_ORIGIN_REGEX,
+    PolicyCORSMiddleware,
+    allow_origins=(),
+    allow_origin_regex=None,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Admin-Token", "X-Wallet-Address", "X-Session-Id"],
 )
+
+# WebSocket handshakes from origins outside the policy are closed here, before any WebSocket route
+# accepts, authenticates, counts or registers them (CORS does not apply to WebSockets).
+app.add_middleware(origin_policy.WebSocketOriginGuard)
 
 
 @app.exception_handler(StarletteHTTPException)

@@ -1,3 +1,5 @@
+> **Historical file list (superseded).** This lists files from an early stage. The current code is the Git repository; see `CHANGES.md` (section 18) for this release. `price_oracle.py` and the USD price, `PaidGroupAdmissionModal.tsx` and `PAYMENT_PRICE_TOLERANCE_PCT` no longer exist: membership is one ETH price set in `/Admin456`.
+
 # Zyphra: all stages (welcome + reliability, paid membership, paid groups, talk to admin)
 
 Copy each file into your project at the path shown. Everything else stays as it is.

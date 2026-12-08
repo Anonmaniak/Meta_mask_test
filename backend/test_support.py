@@ -107,7 +107,7 @@ class TestSupport(unittest.TestCase):
         self.assertEqual(self.client.get("/api/platform/support/threads").status_code, 401)
 
     def test_03_unpaid_member_can_still_contact_admin(self):
-        platform_db.update_platform_settings({"platform_entry_fee_usd": 10, "use_live_eth_price": False}, "test")
+        platform_db.update_platform_settings({"membership_monthly_fee_eth": "0.004"}, "test")
         try:
             uid, h = self._login()
             self.assertEqual(self.client.get("/api/platform/public-chat/messages", headers=h).status_code, 402)
@@ -115,7 +115,7 @@ class TestSupport(unittest.TestCase):
                                  json={"subject": "Cannot pay", "message": "MetaMask shows an error"})
             self.assertEqual(r.status_code, 200, r.text)
         finally:
-            platform_db.update_platform_settings({"platform_entry_fee_usd": 0}, "test")
+            platform_db.update_platform_settings({"membership_monthly_fee_eth": "0"}, "test")
 
     def test_04_user_reply_reopens_closed_conversation(self):
         _, uh = self._login()

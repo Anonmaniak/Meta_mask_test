@@ -8,7 +8,7 @@ Covers Master Development Prompt Sections 3–16:
 3. Configurable Wallet-Based Levels (7+) via server-side Ethereum RPC snapshots + grace-period downgrades.
 4. Open Public Chat (guest & verified modes, edit/delete, malicious URI guard, duplicate guard, WS, moderation).
 5. Username search, privacy toggles, server-enforced user blocking, optional read receipts, and abuse reports.
-6. Group access policies (`min_eth_balance_wei`, public/invite-only, paid/free), discovery, join requests, and leave-group (invite links answer 410).
+6. Group access policies (public/invite-only only; old minimum-balance and paid fields are ignored), discovery, join requests, and leave-group (invite links answer 410).
 7. RBAC Admin (`superadmin` vs `moderator`), account mute/suspend/restore, and immutable audit logs.
 """
 
@@ -263,39 +263,18 @@ class TestChatPlatformFeatures(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 3. Server-Side RPC Balance Snapshots (Levels removed)
     # -------------------------------------------------------------------------
-    def test_03_levels_rpc_balance_verification_and_grace_downgrade(self):
-        admin_w = Account.create()
+    def test_03_levels_and_wallet_balance_checks_are_removed(self):
         user_w = Account.create()
-
-        with patch.dict(os.environ, {"ADMIN_WALLET_ADDRESSES": admin_w.address}):
-            admin_auth = self._siwe_login(admin_w)
-        self.assertEqual(admin_auth["user"]["admin_role"], "superadmin")
-
-        user_auth = self._siwe_login(user_w)
-        user_tok = user_auth["session_token"]
-
-        # Legacy level endpoints are removed (404)
+        user_tok = self._siwe_login(user_w)["session_token"]
+        # Levels and wallet-balance verification no longer exist: membership is the only requirement
         self.assertEqual(self.client.get("/api/platform/levels").status_code, 404)
-
-        # Mock Ethereum RPC returning 2.5 ETH at block 20500100
-        with patch("eth_rpc.verify_onchain_eth_balance") as mock_rpc:
-            mock_rpc.return_value = {
-                "wallet_address": Web3.to_checksum_address(user_w.address),
-                "chain_id": 11155111,
-                "balance_wei": str(int(2.5 * 10**18)),
-                "balance_wei_int": int(2.5 * 10**18),
-                "balance_eth": "2.5",
-                "block_number": 20500100,
-                "rpc_source": "sepolia_rpc",
-            }
-            v_res = self.client.post(
-                "/api/platform/wallet/verify-balance",
-                headers=self._auth_headers(user_tok),
-                json={"chain_id": 11155111},
-            )
-            self.assertEqual(v_res.status_code, 200, v_res.text)
-            self.assertEqual(v_res.json()["user"]["qualifying_balance_wei"], str(int(2.5 * 10**18)))
-            self.assertEqual(v_res.json()["snapshot"]["block_number"], 20500100)
+        with patch("eth_rpc.verify_onchain_payment_transaction", side_effect=AssertionError("no RPC")):
+            r = self.client.post("/api/platform/wallet/verify-balance", headers=self._auth_headers(user_tok),
+                                 json={"chain_id": 11155111})
+        self.assertEqual(r.status_code, 404)
+        me = self.client.get("/api/e2ee/me", headers=self._auth_headers(user_tok)).json()["user"]
+        self.assertNotIn("current_level", me)
+        self.assertNotIn("qualifying_balance_wei", me)
 
     # -------------------------------------------------------------------------
     # 4. Open Public Chat, Malicious URI Guard, Edit/Delete, WS & Moderation
@@ -488,16 +467,7 @@ class TestChatPlatformFeatures(unittest.TestCase):
         self.client.post("/api/e2ee/devices/register", json=bc, headers=self._auth_headers(c_tok))
         self.client.post("/api/e2ee/devices/register", json=bu, headers=self._auth_headers(u_tok))
 
-        # Verify creator holds 1.0 ETH so creator meets own group policy when posting
-        platform_db.record_verified_balance_snapshot(
-            user_id=c_uid,
-            wallet_address=creator["user"]["primary_wallet"],
-            chain_id=1,
-            balance_wei_int=10**18,
-            block_number=19500000,
-        )
-
-        # Create public 0.5 ETH-gated MLS group
+        # Create a public group. An older app may still send a minimum ETH balance: it is ignored.
         g_res = self.client.post(
             "/api/e2ee/groups",
             headers=self._auth_headers(c_tok),
@@ -505,7 +475,7 @@ class TestChatPlatformFeatures(unittest.TestCase):
                 "name": "Alpha Room",
                 "mls_group_id_b64": _b64(secrets.token_bytes(16)),
                 "creator_device_id": c_dev,
-                "description": "Verified 0.5+ ETH holders only",
+                "description": "Members only",
                 "visibility": "public",
                 "min_eth_balance_wei": str(int(0.5 * 10**18)),
                 "require_invitation": False,
@@ -524,43 +494,13 @@ class TestChatPlatformFeatures(unittest.TestCase):
             410,
         )
 
-        # Level 7 candidate is rejected on discovery eligibility, join request, AND MLS add commit!
+        # A member with no verified wallet balance at all is eligible: no level, no balance threshold.
         disc = self.client.get(
             "/api/platform/groups/discover", headers=self._auth_headers(u_tok)
         ).json()["groups"]
         found = [g for g in disc if g["group_id"] == gid][0]
-        self.assertFalse(found["eligible"])
+        self.assertTrue(found["eligible"])
 
-        self.assertEqual(
-            self.client.post(
-                f"/api/platform/groups/{gid}/join-request",
-                headers=self._auth_headers(u_tok),
-            ).status_code,
-            403,
-        )
-        self.assertEqual(
-            self.client.post(
-                f"/api/e2ee/groups/{gid}/commits",
-                headers=self._auth_headers(c_tok),
-                json={
-                    "committer_device_id": c_dev,
-                    "expected_epoch": 0,
-                    "commit_type": "add",
-                    "mls_commit_b64": _b64(secrets.token_bytes(96)),
-                    "added_members": [{"user_id": u_uid, "device_id": u_dev, "leaf_index": 1}],
-                },
-            ).status_code,
-            403,
-        )
-
-        # Candidate verifies 1.0 ETH -> reaches Level 8 -> join request & MLS add commit succeed!
-        platform_db.record_verified_balance_snapshot(
-            user_id=u_uid,
-            wallet_address=candidate["user"]["primary_wallet"],
-            chain_id=1,
-            balance_wei_int=10**18,
-            block_number=19500010,
-        )
         j_ok = self.client.post(
             f"/api/platform/groups/{gid}/join-request",
             headers=self._auth_headers(u_tok),
@@ -646,7 +586,7 @@ class TestChatPlatformFeatures(unittest.TestCase):
             self.client.put(
                 "/api/platform/admin/settings",
                 headers=self._auth_headers(m_tok),
-                json={"platform_entry_fee_usd": 25},
+                json={"membership_monthly_fee_eth": "0.25"},
             ).status_code,
             403,
         )

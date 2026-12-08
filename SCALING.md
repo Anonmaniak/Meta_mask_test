@@ -48,7 +48,7 @@ Before the fix, the cost of connecting grew with the square of the crowd, so the
 
 ## Two things that decide real-world speed
 
-1. **Where your database is.** Your Neon database is in `ap-southeast-1` (Singapore), but `render.yaml` says Render's `oregon`. If your live service really runs in Oregon, every database call crosses the Pacific (typically well over 100 ms each, not measured here). Saving one message takes about 6 database calls, so message saving would crawl at that distance. Put the Render service and Neon in the **same region** (for example, create the Render service in Singapore). This matters more for 2,000 users than the plan itself.
+1. **Where your database is.** Your Neon database is in `ap-southeast-1` (Singapore), and `render.yaml` now puts the Render service in `singapore` too. Check in the Render dashboard that the live service really runs in Singapore (a region set when a service was created is not changed by editing `render.yaml`). If it ran in another region, every database call would cross an ocean (well over 100 ms each, not measured here); saving one message takes about 6 database calls, so message saving would crawl. Keep the Render service and Neon in the **same region**. This matters more for 2,000 users than the plan itself.
 2. **Message-saving speed** is about: (database connections) divided by (6 calls x round-trip time). Same-region (about 5 ms): hundreds of messages per second. 150 ms away: only about 10 to 20 per second in total.
 
 ## Beyond 2,000 users
@@ -62,7 +62,6 @@ Paying for a bigger plan will not raise the limit past about 2,000 to 3,000. The
 | `MAX_ONLINE_USERS` | automatic | Fixed user limit. `0` turns the limit off (not recommended) |
 | `DB_POOL_MAX` | 10, or 20 on big plans | Database connections kept ready (Neon allows about 100) |
 | `CAP_USERS_PER_CPU` | 2000 | Users one full CPU core serves; lower it if the server feels slow |
-| `PAYMENT_PRICE_TOLERANCE_PCT` | 5 | Allowed ETH price movement while paying |
 
 ## Measured: 100 members polling vs smart polling (Nov 2026)
 
@@ -76,7 +75,6 @@ Previously, every signed-in member's app polled the server about 4 times every 4
 No request failed. The test machine had one core shared with the test client, and the database was local, so this is the Python app's own cost only: about 1 ms of CPU per request. Run it again after any big change: `cd backend && python loadtest_polling.py`.
 
 **What this does not include, and what decides real speed:**
-1. **Distance to the database.** Each request makes a few database calls. Assuming 3 calls per request and 10 database connections, the server can handle about 10 / (3 x round-trip time) requests per second: about 660 per second at 5 ms (same region), but only about 22 per second at 150 ms (Oregon to Singapore). 100 members need about 75 per second, so across the ocean requests would queue for seconds. This is an estimate from that assumption, not a measurement. Keep Render and Neon in the same region.
+1. **Distance to the database.** Each request makes a few database calls. Assuming 3 calls per request and 10 database connections, the server can handle about 10 / (3 x round-trip time) requests per second: about 660 per second at 5 ms (same region), but only about 22 per second at 150 ms (for example Oregon to Singapore). 100 members need about 75 per second, so across the ocean requests would queue for seconds. This is an estimate from that assumption, not a measurement. Keep Render and Neon in the same region.
 2. **Render plan CPU.** 100 members use about 8 to 9% of a full core on the test machine. The Free plan gives 0.1 of a CPU, so it would be at its limit, and it also sleeps after 15 minutes without traffic (the first person waits for it to wake up). Starter ($7, 0.5 CPU) or higher is the safe choice for 100 members.
 3. **One log line per request.** The server prints a line for every request; at 75 requests per second that is about 6.5 million lines a day. Check your Render log limits.
-

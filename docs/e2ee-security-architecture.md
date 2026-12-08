@@ -129,10 +129,10 @@ No custom encryption algorithms, homemade Diffie-Hellman handshakes, or static s
 
 ### 7.2 Metadata Remaining Visible to the Server
 Because E2EE encrypts content rather than providing mixnet/onion anonymous routing, the server necessarily observes:
-- Account `user_id`, chosen `@username` (plus audit `username_history`), linked authentication wallet address(es) (plus `wallet_change_history`), verified ETH balance snapshots, and platform admission payment state (`is_platform_paid`).
+- Account `user_id`, chosen `@username` (plus audit `username_history`), linked authentication wallet address(es) (plus `wallet_change_history`), verified membership payments and subscription state (`is_platform_paid`).
 - Device IDs (`dev_...`), user-chosen device labels, public identity keys, and unconsumed prekey/KeyPackage counts.
 - DM participant pair (`sender_user_id`, `recipient_user_id`, `conversation_id`), 1-minute coarse timestamp bucket, monotonic `seq`, ciphertext size, and opt-in read receipt state.
-- Encrypted group metadata (`group_id`, group display name, visibility/level/paid access policy, current `epoch`, active/removed `user_id` membership rows).
+- Encrypted group metadata (`group_id`, group display name, visibility / invitation policy, current `epoch`, active/removed `user_id` membership rows).
 - Transient TCP/TLS connection IP addresses in memory at the edge reverse proxy / ASGI socket while a request or WebSocket is active.
 
 ---
@@ -165,10 +165,10 @@ Because E2EE encrypts content rather than providing mixnet/onion anonymous routi
 
 ---
 
-## 10. Wallet Balances, Payment Qualifications & Membership Independence (Section J)
+## 10. Payments & Membership Independence (Section J)
 
-- Cryptographic identities, local device vaults, and stored ciphertexts are strictly decoupled from Ethereum wallet balances, platform admission paywalls, and group entry fees.
-- Wallet balance drops or platform admission status changes **never** delete, corrupt, or block decryption of a user's existing locally stored encrypted messages or local device keys.
-- Conversely, holding a high ETH balance, paying the platform admission fee, or meeting a group's minimum ETH balance requirement **never** grants API or cryptographic access to another user's DMs or to an encrypted group without an explicit MLS `Add` Commit + `Welcome` from an active group member.
+- Cryptographic identities, local device vaults, and stored ciphertexts are strictly decoupled from Ethereum wallet balances and membership payments.
+- Membership expiry or other payment status changes **never** delete, corrupt, or block decryption of a user's existing locally stored encrypted messages or local device keys.
+- Conversely, holding ETH or paying the membership fee **never** grants API or cryptographic access to another user's DMs or to an encrypted group without an explicit MLS `Add` Commit + `Welcome` from an active group member.
 
 ---

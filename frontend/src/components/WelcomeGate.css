@@ -397,3 +397,8 @@
     transition: none;
   }
 }
+
+/* Policy links under the selling points */
+.wg__legal {
+  margin-top: clamp(10px, 2dvh, 22px);
+}

@@ -89,7 +89,7 @@ class TestAdminStatsAndSessions(_Base):
 
     # ---- dashboard numbers ---------------------------------------------------------------------
     def test_paid_members_vs_registered_and_free_mode(self):
-        self._enable_paywall(usd=10, rate=2500.0)
+        self._enable_paywall("0.004")
         before = platform_db.admin_get_overview_stats()
         self.assertFalse(before["membership_free"])
         pay_acc, pay_uid, pay_h, _ = self._member()
@@ -103,7 +103,7 @@ class TestAdminStatsAndSessions(_Base):
         self.assertEqual(after["paid_members"] - before["paid_members"], 1)
         self._expire(pay_uid)
         self.assertEqual(platform_db.admin_get_overview_stats()["paid_members"] - before["paid_members"], 0)
-        platform_db.update_platform_settings({"platform_entry_fee_usd": 0}, actor_user_id="t")
+        platform_db.update_platform_settings({"membership_monthly_fee_eth": "0"}, actor_user_id="t")
         self.assertTrue(platform_db.admin_get_overview_stats()["membership_free"])
         self.assertIn("generated_at", after)
 
@@ -131,7 +131,7 @@ class TestAdminStatsAndSessions(_Base):
 
     # ---- groups: counted only while they exist and have members; deletable ---------------------
     def test_group_count_delete_and_permissions(self):
-        self._enable_paywall(usd=0, rate=2000.0)
+        self._enable_paywall("0")
         _, _, admin_h, admin_dev = self._make_admin()
         _, owner_uid, owner_h, owner_dev = self._member(register_device=True)
         _, _, other_h, _ = self._member(register_device=True)

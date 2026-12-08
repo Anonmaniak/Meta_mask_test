@@ -24,12 +24,6 @@ export interface E2EEAccountProfile {
   username: string | null;
   display_name?: string | null;
   bio?: string | null;
-  current_level?: number;
-  highest_level?: number;
-  qualifying_balance_wei?: string;
-  qualifying_chain_id?: number;
-  last_balance_verified_at?: string | null;
-  level_grace_expires_at?: string | null;
   account_status?: string;
   is_platform_paid?: boolean;
   platform_paid_until?: string | null;
@@ -70,16 +64,11 @@ export interface E2EEDmCiphertextRecord {
   expires_at?: string | null;
 }
 
+/** A group's access rules. Groups are free: no price, level or balance requirement. */
 export interface E2EEGroupAccessPolicy {
   description: string;
   visibility: 'public' | 'invite_only';
-  min_eth_balance_wei: string;
-  min_eth_balance_eth?: string;
   require_invitation: boolean;
-  is_paid?: boolean;
-  entry_fee_eth?: string;
-  entry_fee_usd?: string | number;
-  entry_fee_wei?: string;
 }
 
 export interface E2EEGroupRecord {
@@ -248,11 +237,8 @@ async function e2eeFetch<T>(
         window.dispatchEvent(new CustomEvent('zyphra:session-expired', { detail: { message: err.message } }));
       }
     }
-    // 402 = membership / subscription expired: the app re-checks and sends the member to Payments.
-    // A paid GROUP refusal (code 'group_payment_required' + group id) is handled by the caller, which
-    // opens that group's payment window instead, so do not also navigate away (same as platformFetch).
-    const isGroupPayment = Boolean(json.detail && json.detail.code === 'group_payment_required' && json.detail.group_id);
-    if (res.status === 402 && !isGroupPayment) {
+    // 402 = membership missing or expired: the app re-checks and sends the member to Payments.
+    if (res.status === 402) {
       window.dispatchEvent(new CustomEvent('zyphra:payment-required', { detail: { message: err.message } }));
     }
     throw err;
@@ -591,14 +577,7 @@ export async function createServerMlsGroup(payload: {
   ciphersuite: string;
   description?: string;
   visibility?: 'public' | 'invite_only';
-  min_eth_balance_wei?: string;
   require_invitation?: boolean;
-  /** Platform superadmin only: create the group as a paid group (price in USD). */
-  is_paid?: boolean;
-  /** MONTHLY price in USD. */
-  entry_fee_usd?: number;
-  /** YEARLY price in USD (0 / empty = automatic, 12 x monthly). */
-  entry_fee_yearly_usd?: number;
 }): Promise<{ success: boolean; group: E2EEGroupRecord }> {
   return e2eeFetch('/groups', {
     method: 'POST',
@@ -637,7 +616,6 @@ export interface GroupInvitationRecord {
   group_id: string;
   group_name: string;
   description: string;
-  is_paid: boolean;
   member_count: number;
   invited_by_user_id: string;
   invited_by_username: string | null;

@@ -1,0 +1,157 @@
+/* Policy pages (/terms, /privacy, /refunds) and the small policy links used across the app. */
+
+.legal-page {
+  height: 100dvh;
+  overflow-y: auto;
+  background: var(--bg-page);
+  color: var(--text-main);
+}
+
+.legal-page__top {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding: 14px clamp(16px, 5vw, 56px);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.legal-page__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-main);
+  font-weight: 700;
+  font-size: 1.05rem;
+  text-decoration: none;
+}
+
+.legal-page__seal {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  font-weight: 800;
+}
+
+.legal-page__main {
+  max-width: 72ch;
+  margin: 0 auto;
+  padding: clamp(24px, 5dvh, 56px) clamp(16px, 5vw, 32px) 64px;
+  line-height: 1.6;
+}
+
+.legal-page__draft {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin: 0 0 24px;
+  padding: 12px 14px;
+  border: 1px solid var(--warn);
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--text-main);
+  font-size: 0.92rem;
+}
+
+.legal-page__draft svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--warn);
+}
+
+.legal-page__title {
+  font-family: var(--font-display);
+  font-size: clamp(1.8rem, 4vw, 2.4rem);
+  line-height: 1.15;
+  margin: 0 0 8px;
+}
+
+.legal-page__summary {
+  color: var(--text-secondary);
+  margin: 0 0 28px;
+  font-size: 1.05rem;
+}
+
+.legal-page__section {
+  padding-top: 20px;
+  margin-top: 20px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.legal-page__section h2 {
+  font-size: 1.2rem;
+  margin: 0 0 10px;
+  color: var(--text-main);
+}
+
+.legal-page__section p,
+.legal-page__section li {
+  color: var(--text-secondary);
+  margin: 0 0 10px;
+}
+
+.legal-page__section ul {
+  padding-left: 1.25rem;
+  margin: 0;
+}
+
+.legal-placeholder {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-radius: 4px;
+  padding: 0 3px;
+  font-weight: 600;
+}
+
+.legal-page__back {
+  margin-top: 36px;
+}
+
+.legal-page a,
+.legal-links a {
+  color: var(--accent);
+}
+
+.legal-page a:focus-visible,
+.legal-links a:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* Small row of policy links (welcome screen, payment window, Membership page, Settings). */
+.legal-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 0.85rem;
+}
+
+.legal-links a {
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.legal-links a:hover {
+  color: var(--accent);
+}
+
+.legal-page__nav a {
+  color: var(--text-secondary);
+}
+
+.settings-legal {
+  margin: 28px 0 8px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-subtle);
+}

@@ -9,7 +9,31 @@ backend/test_chat_e2ee.py, backend/test_chat_keys.py,
 frontend/src/services/chatCrypto.ts, frontend/src/services/chatKeyService.ts,
 frontend/src/tests/browserCryptoRunner.ts, frontend/test-crypto.html,
 frontend/tests/chatCrypto.node.test.ts, frontend/tests/chatCryptoMulti.node.test.ts,
-frontend/tests/chatKeyService.node.test.ts, frontend/tests/failedSendHandling.node.test.ts, frontend/src/App.css
+frontend/tests/chatKeyService.node.test.ts, frontend/tests/failedSendHandling.node.test.ts, frontend/src/App.css,
+backend/price_oracle.py (removed in section 18)
+
+## 20. Final release: signed-out sockets, Mainnet-only production, legal page drafts (Dec 2026)
+- **Signing out ends live sockets too** (`e2ee_routes.py`, `platform_routes.py`): a device sign-out, a logout or an admin suspension now closes that login's open `/ws/e2ee`, `/ws/public-chat` and `/ws/member-presence` sockets at once (`4401`); before, a signed-out browser's open `/ws/e2ee` socket kept receiving the member's live event notifications. `/ws/e2ee` also re-checks its login every 60 s, like the other two.
+- **Mainnet-only production payments** (`platform_db.py`, `startup_checks.py`): a production-mode server (Render, or `ENVIRONMENT=production`) only takes Ethereum Mainnet payments; `/Admin456` refuses Sepolia there and a stored Sepolia choice reads as Mainnet. A staging server opts in with `ALLOW_TESTNET_PAYMENTS=true` (start-up warning).
+- **RPC network check** (`eth_rpc.py`): every RPC endpoint is asked for its chain id; one serving the wrong network (e.g. a Sepolia URL in `RPC_URL_MAINNET`) is never used to verify a payment.
+- **Migrations**: `017_drop_legacy_levels.sql` back in `migrations/deferred/` (an upload had it in the automatic folder); new `deferred/018_clear_legacy_group_prices.sql` (data only, marks old paid groups free). Groups an old database still marks as paid were already free in code; now tested.
+- **Hosting**: `render.yaml` plan `starter`, `numInstances: 1`, `healthCheckPath: /api/health`.
+- **Legal pages (drafts)**: `/terms`, `/privacy`, `/refunds` (`frontend/src/legal/legalContent.ts`, `components/LegalPage.tsx`), with owner placeholders, linked from the welcome screen, payment window, Membership page and Settings.
+- **Docs**: `backend/DEPLOYMENT.md` rewritten (staging vs production, deployment sequence, treasury check, backups, rollback); `LAUNCH_CHECKLIST.md`.
+- **Tests**: `backend/test_phase3_release.py` (45 on PostgreSQL), `frontend/tests/legalContent.node.test.ts` (6).
+
+## 19. WebSocket origin check and production-only CORS allowlist (Phase 2H, Dec 2026)
+- `backend/origin_policy.py`: one allowlist from `FRONTEND_URL` (exact scheme + host + port) for CORS and WebSocket handshakes; production refuses localhost, `null`, malformed and missing origins; development also allows local pages. `app.py` uses it (no more fixed localhost list / regex in production; production security header without localhost).
+- Tests: `backend/test_origin_security.py` (27).
+
+## 18. One ETH membership; levels, balance gates and paid groups removed (Dec 2026)
+- **One price, in ETH.** The admin sets one monthly price in ETH in `/Admin456` (`membership_monthly_fee_eth`, stored exactly as a decimal string). Yearly = 12 x monthly; 30 / 365 days. Unset = payments closed (not free); `0` = free for everyone. No USD, no live price oracle (`price_oracle.py` deleted), no price tolerance: the payment must be at least the exact plan amount in wei.
+- **Payment verification unchanged in strength, simpler in price.** `/api/platform/payments/verify` still checks recipient, sender wallet, active chain, confirmations, receipt status, amount and hash uniqueness (first submitter owns a hash; re-submitting answers from the record). If the price is unset it answers 503 and keeps the hash as the member's pending claim; admin Retry also refuses to price an unset price.
+- **Removed**: wallet levels and level history, balance snapshots and balance checks (`/wallet/verify-balance`, admin verify-balance), minimum-ETH groups, paid groups (`/groups/{id}/pricing`, group fees and grants), author levels in the members' room, level/balance columns in admin and directory lists. A paid member meets every group's requirements; groups keep visibility and invitation rules only.
+- **Membership status** returns `latest_payment`; the Payments page shows it.
+- **Device sign-out really signs out** (`e2ee_db.bind_session_to_device`, `revoke_sessions_for_device`): signing out a device in Settings now ends that browser's login (column `chat_auth_sessions.device_id`).
+- **Migrations**: `016` (adds `chat_auth_sessions.device_id`; sets the ETH price to `0` only if the old USD price was 0, otherwise leaves it unset). `001` and `004` no longer create level objects. `deferred/017_drop_legacy_levels.sql` drops the unused level / balance columns and tables in a later release (see `backend/DEPLOYMENT.md` section 8).
+- **Tests**: new `backend/test_membership_final.py` (17), `frontend/tests/ethAmount.node.test.ts` (3); payment, subscription and group tests rewritten. Verified: backend 564 OK on SQLite and on PostgreSQL 16, frontend 83/83, `tsc -b` 0 errors, oxlint 0 errors (26 warnings), production build OK.
 
 ## 17. Security audit fixes, on-demand RPC, smart polling & isolation (Nov 2026)
 - **Group policy superadmin check (`backend/platform_routes.py`)**: `update_group_policy_endpoint` now grants superadmin pricing privileges (`is_paid`, `entry_fee_usd`, `entry_fee_yearly_usd`) only when `_resolve_admin_actor` actually verifies `role == "superadmin"` or the caller's session account holds `superadmin`; stale or forged `X-Admin-Token` headers fall back to ordinary session rights instead of escalating privileges.
