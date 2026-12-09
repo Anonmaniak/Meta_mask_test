@@ -92,7 +92,7 @@ sequenceDiagram
    - Access to the chat workspace is granted strictly after verified on-chain payment confirmation: at least the exact plan price in wei (no tolerance), on the active network (Ethereum Mainnet only on a production server), to the treasury address, from one of the member's wallets.
 2. **Free Groups & Payment Settings Grace Period**:
    - All encrypted groups are free and have no level, price or minimum-balance requirement (removed fields an older app sends are ignored; legacy `group_entry` transactions can still be verified into `payment_records` for admin refund tracking and unlock nothing).
-   - Changing `PAYMENT_SETTING_KEYS` pauses new payments for `PAYMENT_UPDATE_LOCK_MINUTES` (default `5` min) while accepting in-flight payments under `payment_settings_previous` for `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` (default `30` min; Sepolia test ETH is never accepted once Mainnet is active).
+   - Changing `PAYMENT_SETTING_KEYS` pauses new payments for `PAYMENT_UPDATE_LOCK_MINUTES` (default `1` min) while accepting in-flight payments under `payment_settings_previous` for `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` (default `30` min; Sepolia test ETH is never accepted once Mainnet is active).
 3. **Authoritative On-Chain Payment Verification**:
    - `eth_rpc.py` queries Ethereum Mainnet (`1`) or Sepolia (`11155111`) via JSON-RPC (`eth_getTransactionReceipt` + `eth_getTransaction`).
    - **Verification Rules**:

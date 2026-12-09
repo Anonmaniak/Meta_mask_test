@@ -128,9 +128,9 @@ def membership_monthly_fee_wei(settings: Optional[Dict[str, Any]] = None) -> Opt
 
 def _payment_update_lock_minutes() -> float:
     try:
-        return max(0.0, float(os.getenv("PAYMENT_UPDATE_LOCK_MINUTES", "5")))
+        return max(0.0, float(os.getenv("PAYMENT_UPDATE_LOCK_MINUTES", "1")))
     except ValueError:
-        return 5.0
+        return 1.0
 
 
 def _previous_settings_grace_minutes() -> float:

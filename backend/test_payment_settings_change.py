@@ -47,12 +47,18 @@ class TestPaymentSettingsChange(_Base):
         self.assertFalse(self.client.get("/api/platform/pricing").json()["payments_updating"])
 
     def test_price_change_pauses_new_payments_and_pricing_says_so(self):
+        from datetime import datetime, timezone
         self._enable_paywall("0.004")
         platform_db.clear_payment_change_state()
+        before = datetime.now(timezone.utc)
         self._enable_paywall("0.008")
         body = self.client.get("/api/platform/pricing").json()
         self.assertTrue(body["payments_updating"])
         self.assertTrue(body["payments_updating_until"])
+        until = datetime.fromisoformat(body["payments_updating_until"])
+        remaining_secs = (until - before).total_seconds()
+        self.assertGreaterEqual(remaining_secs, 50)
+        self.assertLessEqual(remaining_secs, 70)
         platform_db.clear_payment_change_state()
         self.assertFalse(self.client.get("/api/platform/pricing").json()["payments_updating"])
 

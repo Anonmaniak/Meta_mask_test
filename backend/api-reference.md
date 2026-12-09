@@ -141,7 +141,7 @@ Only **platform membership** is a paid subscription (all groups are free). A mem
 | `monthly` | 30 days | `membership_monthly_fee_eth`, set by the admin in ETH |
 | `yearly` | 365 days | exactly **12 x** the monthly ETH price (no separate setting) |
 
-- `GET /api/platform/pricing` returns `plans: { monthly: {eth, wei, days}, yearly: {...} }`, plus `payments_updating` and `payments_updating_until` during the 5-minute pause after price/address/network changes.
+- `GET /api/platform/pricing` returns `plans: { monthly: {eth, wei, days}, yearly: {...} }`, plus `payments_updating` and `payments_updating_until` during the 1-minute pause after price/address/network changes.
 - `POST /api/platform/payments/verify` takes `billing_period` (`monthly` | `yearly` | `auto`, default `monthly`). With `auto` (used by `PasteTxHash`), an amount covering the yearly plan grants `yearly`, otherwise `monthly`. Concurrent verifications are serialized via `pg_advisory_xact_lock`, and `ETH` from any active linked wallet (`allowed_senders`) is accepted.
 - Paying again **adds** time on top of what is left; after expiry it starts from the payment time.
 - `GET /api/platform/membership/status` returns `platform_paid_until`, `platform_period`, `membership_is_free`, `total_verified_wei`, `total_verified_eth`, `latest_payment` (status `pending` / `verified` / `failed`, `error_message`, `required_eth`, `amount_eth`, `transaction_reference`), and empty `group_free_access: []` / `group_subscriptions: []`.

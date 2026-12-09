@@ -155,7 +155,7 @@ A. New wallet connects; B. signs in (one MetaMask signature); C. device set up (
 
 1. In `/Admin456` → Platform Settings, read the **Treasury Destination Address** character by character against the wallet you control (open that wallet and compare all 42 characters, not just the start and end). Confirm **Active network = Ethereum Mainnet**.
 2. Send yourself a tiny test amount to that address from another wallet and see it arrive in the treasury wallet.
-3. Temporarily set a small monthly price (for example `0.001`), save, wait for the "payments updating" pause to end (5 minutes).
+3. Temporarily set a small monthly price (for example `0.001`), save, wait for the "payments updating" pause to end (1 minute).
 4. From a fresh member wallet, pay the monthly plan. In MetaMask check the recipient equals the treasury address and the network is Ethereum Mainnet before confirming.
 5. Wait for 3 confirmations; the payment window shows the membership active. Check Etherscan: recipient, amount, success.
 6. `/Admin456` → Payments: one verified record with that hash. Re-submit the same hash: *already verified*, no extra days.

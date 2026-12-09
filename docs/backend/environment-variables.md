@@ -33,7 +33,7 @@ This document details all environment variables used by the **Zyphra.in** Chat P
 | `NEON_KEEP_ALIVE_INTERVAL_SECS` | Optional | `240` | Interval in seconds between Neon PostgreSQL `SELECT 1` keep-alive pings (default `240` = 4 minutes, safely under Neon's 5-minute auto-suspend timeout; minimum `30`). |
 | `NEON_KEEP_ALIVE_ENABLED` | Optional | Auto on `RENDER`; `true` in `render.yaml` | `true`/`1` or `false`/`0`. Keeps the Neon compute from scaling to zero. Costs about 186 Neon compute-hours a month at 0.25 CU; **set `false` on the Neon Free plan** (100 per project). See `backend/DEPLOYMENT.md` section 14. |
 | `PAYMENT_MAINNET_CONFIRMATIONS` | Optional | `3` | Minimum block confirmations required for Ethereum Mainnet (`chain_id=1`) payments before verification passes (Sepolia requires `1`). |
-| `PAYMENT_UPDATE_LOCK_MINUTES` | Optional | `5` | Minutes new payments pause after changing membership price, treasury destination, or network. |
+| `PAYMENT_UPDATE_LOCK_MINUTES` | Optional | `1` | Minutes new payments pause after changing membership price, treasury destination, or network. |
 | `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` | Optional | `30` | Minutes in-flight payments under previous price/address/Mainnet settings remain accepted after an admin settings change. |
 | `CHAT_KEY_CHALLENGE_TTL_SECONDS` | Optional | `300` | Challenge expiration window (seconds) for legacy public-room key challenges. |
 | `ADMIN_WALLET_ADDRESSES` | Optional | `""` | Comma-separated `0x...` wallet addresses automatically granted `superadmin` RBAC on SIWE login. |

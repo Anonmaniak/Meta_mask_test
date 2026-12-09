@@ -36,7 +36,7 @@ const POLL_FOR_MS = 5 * 60 * 1000;
 const QUOTE_REFRESH_MS = 60000;
 /** While the admin is changing payment settings, re-check often so the button comes back quickly. */
 const UPDATING_REFRESH_MS = 10000;
-const UPDATING_MESSAGE = 'Payments are being updated. Please try again in a few minutes.';
+const UPDATING_MESSAGE = 'Payments are being updated. Please try again in a minute.';
 const NOT_PRICED_MESSAGE = 'Membership payments are not open yet: the price has not been set. Please check back soon.';
 
 type Phase = 'quote' | 'wallet' | 'confirming' | 'success';

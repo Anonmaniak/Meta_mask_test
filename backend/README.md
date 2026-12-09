@@ -40,7 +40,7 @@ Copy `backend/.env.example` to `backend/.env`:
 | `PORT` | No | Uvicorn HTTP & WebSocket server port (default: `10000`). |
 | `RENDER_EXTERNAL_URL` | Optional | Self `/api/ping` keep-alive base URL (auto-set on Render; `KEEP_ALIVE_INTERVAL_SECS=600` / 10 min). Neon PostgreSQL also pings every `NEON_KEEP_ALIVE_INTERVAL_SECS=240` (4 min, under Neon's 5-min auto-suspend). |
 | `PAYMENT_MAINNET_CONFIRMATIONS` | Optional | Minimum block confirmations required on Ethereum Mainnet (`chain_id=1`, default: `3`; Sepolia requires `1`). |
-| `PAYMENT_UPDATE_LOCK_MINUTES` / `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` | Optional | Quote pause duration (`5` min) and prior-settings grace period (`30` min) after changing price, treasury address, or network. |
+| `PAYMENT_UPDATE_LOCK_MINUTES` / `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` | Optional | Quote pause duration (`1` min) and prior-settings grace period (`30` min) after changing price, treasury address, or network. |
 | `ADMIN_WALLET_ADDRESSES` | Optional | Comma-separated `0x...` wallet addresses automatically granted the `superadmin` role upon SIWE login. |
 | `ADMIN_TOKEN` | Optional | Break-glass header (`X-Admin-Token`) secret; ignored unless at least 24 characters. |
 | `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` | Optional | Server-only credentials for the `/Admin456` Admin Console login (`POST /api/platform/admin/login`, implemented in `admin_auth.py`). Login fails closed (`503`) if unset. |
