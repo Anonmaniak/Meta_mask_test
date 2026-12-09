@@ -401,7 +401,7 @@ export const MainApp: React.FC = () => {
         // Always verify authoritative payment status from the server before granting access;
         // if /membership/status fails transiently right after login, fall back to the fresh
         // membership fields that /auth/verify just queried from the database.
-        setGateBusyText('Verifying payment status...');
+        setGateBusyText('Verifying...');
         let membership: { paid: boolean; paidUntil: string | null };
         try {
           membership = await checkMembership();
@@ -441,7 +441,7 @@ export const MainApp: React.FC = () => {
           setGateError('Signature cancelled. Press Connect to verify your wallet.');
         } else {
           console.error('SIWE authentication failed:', err);
-          setGateError(friendlyError(err, 'Could not verify your wallet or payment status. Please try again.'));
+          setGateError(friendlyError(err, 'Could not verify. Please try again.'));
         }
       } finally {
         siweInFlightRef.current = false;
@@ -776,7 +776,7 @@ export const MainApp: React.FC = () => {
       if (sessionMatchesWallet) {
         // Wallet already verified in this session: ask the server again whether it is a paid member
         // (it may have paid on another device, been credited by an admin, or lapsed since).
-        setGateBusyText('Checking your membership...');
+        setGateBusyText('Verifying...');
         try {
           const m = await checkMembership();
           applyMembershipResult(m.paid, m.paidUntil, true);
@@ -938,7 +938,7 @@ export const MainApp: React.FC = () => {
             onConnect={handleConnectWallet}
             label="Connect to MetaMask"
             busy={Boolean(gateBusyText) || siweLoading}
-            busyText={gateBusyText || 'Verifying wallet...'}
+            busyText={gateBusyText || 'Verifying...'}
             error={gateError}
             notice={gateNotice}
             showInstallLink={gateError === 'MetaMask wallet not available'}
