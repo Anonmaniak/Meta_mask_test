@@ -173,6 +173,59 @@ def _is_pg() -> bool:
     return e2ee_db._is_pg()
 
 
+def _sqlite_subscriptions_per_network(cur: Any) -> None:
+    """SQLite twin of migration 019: memberships are kept per payment network. An older table (without
+    chain_id) is rebuilt once; each row takes the network of the member's latest verified payment for
+    it, or else the network selected now."""
+    cols = [r[1] for r in cur.execute("PRAGMA table_info(member_subscriptions)").fetchall()]
+    if not cols or "chain_id" in cols:
+        return
+    default_chain = SEPOLIA_CHAIN_ID
+    row = cur.execute(
+        "SELECT setting_value_json FROM platform_settings WHERE setting_key = 'default_balance_chain_id'"
+    ).fetchone()
+    if row and row[0] is not None:
+        try:
+            default_chain = int(json.loads(row[0]))
+        except (ValueError, TypeError):
+            pass
+    cur.execute("ALTER TABLE member_subscriptions RENAME TO member_subscriptions_old")
+    cur.execute(
+        """
+        CREATE TABLE member_subscriptions (
+            user_id TEXT NOT NULL,
+            scope_type TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            chain_id INTEGER NOT NULL,
+            paid_until TEXT NOT NULL,
+            last_period TEXT NOT NULL DEFAULT 'monthly',
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (user_id, scope_type, scope_id, chain_id)
+        )
+        """
+    )
+    cur.execute(
+        """
+        INSERT INTO member_subscriptions (user_id, scope_type, scope_id, chain_id, paid_until, last_period, updated_at)
+        SELECT s.user_id, s.scope_type, s.scope_id,
+               COALESCE((
+                   SELECT p.chain_id FROM payment_records p
+                   WHERE p.user_id = s.user_id AND p.status = 'verified' AND p.chain_id IS NOT NULL
+                     AND ((s.scope_type = 'platform' AND p.purpose = 'platform_entry')
+                       OR (s.scope_type = 'group' AND p.purpose = 'group_entry' AND p.target_id = s.scope_id))
+                   ORDER BY p.verified_at DESC LIMIT 1
+               ), ?),
+               s.paid_until, s.last_period, s.updated_at
+        FROM member_subscriptions_old s
+        """,
+        (default_chain,),
+    )
+    cur.execute("DROP TABLE member_subscriptions_old")
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_member_subs_scope ON member_subscriptions(scope_type, scope_id, paid_until)"
+    )
+
+
 def _sqlite_add_col_safe(cur: Any, table: str, col_def: str) -> None:
     try:
         cur.execute(f"ALTER TABLE {table} ADD COLUMN {col_def};")
@@ -208,6 +261,7 @@ def ensure_platform_tables() -> None:
                     "013_public_chat_replies.sql",
                     "014_access_grants.sql",
                     "015_audit_entity_id_length.sql",
+                    "019_subscriptions_per_network.sql",  # idempotent; 010 is written for this layout
                 ):
                     mig_path = os.path.join(mig_dir, mig_file)
                     if os.path.exists(mig_path):
@@ -417,10 +471,11 @@ def ensure_platform_tables() -> None:
                 user_id TEXT NOT NULL,
                 scope_type TEXT NOT NULL,
                 scope_id TEXT NOT NULL,
+                chain_id INTEGER NOT NULL,
                 paid_until TEXT NOT NULL,
                 last_period TEXT NOT NULL DEFAULT 'monthly',
                 updated_at TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (user_id, scope_type, scope_id)
+                PRIMARY KEY (user_id, scope_type, scope_id, chain_id)
             );
             CREATE INDEX IF NOT EXISTS idx_member_subs_scope ON member_subscriptions(scope_type, scope_id, paid_until);
 
@@ -443,6 +498,7 @@ def ensure_platform_tables() -> None:
         _sqlite_add_col_safe(cur, "payment_records", "purpose TEXT NOT NULL DEFAULT 'platform_entry'")
         _sqlite_add_col_safe(cur, "payment_records", "target_id TEXT")
         _sqlite_add_col_safe(cur, "public_chat_messages", "reply_to_message_id TEXT")
+        _sqlite_subscriptions_per_network(cur)
         chat_db._sqlite_conn.commit()
         _platform_tables_initialized = True
 
@@ -872,64 +928,83 @@ def _subscription_dict(scope_type: str, scope_id: str, paid_until: Any, last_per
     }
 
 
-def get_subscription(user_id: str, scope_type: str, scope_id: str) -> Optional[Dict[str, Any]]:
-    """The member's subscription for 'platform' or one group (None if they never paid)."""
+def get_subscription(
+    user_id: str, scope_type: str, scope_id: str, chain_id: Optional[int] = None
+) -> Optional[Dict[str, Any]]:
+    """The member's subscription for 'platform' or one group (None if they never paid) ON ONE NETWORK:
+    by default the network the admin has selected now. A membership paid on Sepolia does not count
+    while Mainnet is selected, and the other way round."""
     _ready()
-    q = "SELECT paid_until, last_period FROM member_subscriptions WHERE user_id = {p} AND scope_type = {p} AND scope_id = {p}"
+    cid = int(chain_id) if chain_id is not None else get_active_chain_id()
+    q = (
+        "SELECT paid_until, last_period FROM member_subscriptions "
+        "WHERE user_id = {p} AND scope_type = {p} AND scope_id = {p} AND chain_id = {p}"
+    )
     if _is_pg():
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor() as cur:
-                cur.execute(q.format(p="%s"), (user_id, scope_type, scope_id))
+                cur.execute(q.format(p="%s"), (user_id, scope_type, scope_id, cid))
                 row = cur.fetchone()
         finally:
             chat_db._pg_pool.putconn(conn)
     else:
         with chat_db._sqlite_lock:
             cur = chat_db._sqlite_conn.cursor()
-            cur.execute(q.format(p="?"), (user_id, scope_type, scope_id))
+            cur.execute(q.format(p="?"), (user_id, scope_type, scope_id, cid))
             row = cur.fetchone()
     return _subscription_dict(scope_type, scope_id, row[0], row[1]) if row else None
 
 
 def has_active_subscription(user_id: str, scope_type: str, scope_id: str) -> bool:
+    """Paid and not expired, on the network the admin has selected now."""
     sub = get_subscription(user_id, scope_type, scope_id)
     return bool(sub and sub["active"])
 
 
-def list_user_subscriptions(user_id: str) -> List[Dict[str, Any]]:
-    """Every subscription of the member (platform + groups), soonest-to-expire first."""
+def list_user_subscriptions(user_id: str, chain_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Every subscription of the member (platform + groups) on one network (default: the selected
+    one), soonest-to-expire first."""
     _ready()
-    q = "SELECT scope_type, scope_id, paid_until, last_period FROM member_subscriptions WHERE user_id = {p}"
+    cid = int(chain_id) if chain_id is not None else get_active_chain_id()
+    q = (
+        "SELECT scope_type, scope_id, paid_until, last_period FROM member_subscriptions "
+        "WHERE user_id = {p} AND chain_id = {p}"
+    )
     if _is_pg():
         conn = chat_db._pg_pool.getconn()
         try:
             with conn.cursor() as cur:
-                cur.execute(q.format(p="%s"), (user_id,))
+                cur.execute(q.format(p="%s"), (user_id, cid))
                 rows = cur.fetchall()
         finally:
             chat_db._pg_pool.putconn(conn)
     else:
         with chat_db._sqlite_lock:
             cur = chat_db._sqlite_conn.cursor()
-            cur.execute(q.format(p="?"), (user_id,))
+            cur.execute(q.format(p="?"), (user_id, cid))
             rows = cur.fetchall()
     out = [_subscription_dict(r[0], r[1], r[2], r[3]) for r in rows]
     out.sort(key=lambda s: s["paid_until"] or "")
     return out
 
 
-def _extend_subscription_cur(cur: Any, pg: bool, user_id: str, scope_type: str, scope_id: str, period: str) -> str:
-    """Extends (or starts) a subscription INSIDE the caller's transaction. Paying early never loses time:
-    the new period is added on top of whatever is left. Returns the new paid_until (ISO)."""
+def _extend_subscription_cur(
+    cur: Any, pg: bool, user_id: str, scope_type: str, scope_id: str, period: str, chain_id: int
+) -> str:
+    """Extends (or starts) a subscription INSIDE the caller's transaction, on the network the payment was
+    made on. Paying early never loses time: the new period is added on top of whatever is left on that
+    network. Returns the new paid_until (ISO)."""
     ph = "%s" if pg else "?"
+    cid = int(chain_id)
     if pg:
         # Two payments for the same subscription verified at the same moment must both add their
         # time: serialize them (the lock is released when the caller's transaction ends).
-        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"sub:{user_id}:{scope_type}:{scope_id}",))
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s));", (f"sub:{user_id}:{scope_type}:{scope_id}:{cid}",))
     cur.execute(
-        f"SELECT paid_until FROM member_subscriptions WHERE user_id = {ph} AND scope_type = {ph} AND scope_id = {ph}",
-        (user_id, scope_type, scope_id),
+        f"SELECT paid_until FROM member_subscriptions "
+        f"WHERE user_id = {ph} AND scope_type = {ph} AND scope_id = {ph} AND chain_id = {ph}",
+        (user_id, scope_type, scope_id, cid),
     )
     row = cur.fetchone()
     now = _now()
@@ -938,14 +1013,14 @@ def _extend_subscription_cur(cur: Any, pg: bool, user_id: str, scope_type: str, 
     new_until = (base + timedelta(days=PERIOD_DAYS[period])).isoformat()
     cur.execute(
         f"""
-        INSERT INTO member_subscriptions (user_id, scope_type, scope_id, paid_until, last_period, updated_at)
-        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
-        ON CONFLICT (user_id, scope_type, scope_id) DO UPDATE SET
+        INSERT INTO member_subscriptions (user_id, scope_type, scope_id, chain_id, paid_until, last_period, updated_at)
+        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+        ON CONFLICT (user_id, scope_type, scope_id, chain_id) DO UPDATE SET
             paid_until = excluded.paid_until,
             last_period = excluded.last_period,
             updated_at = excluded.updated_at
         """,
-        (user_id, scope_type, scope_id, new_until, period, now.isoformat()),
+        (user_id, scope_type, scope_id, cid, new_until, period, now.isoformat()),
     )
     return new_until
 
@@ -2267,7 +2342,8 @@ def get_payment_by_tx_ref(transaction_reference: str) -> Optional[Dict[str, Any]
 
 def get_user_verified_payment_total_wei(user_id: str) -> int:
     """
-    Returns the total sum of all authoritative VERIFIED ETH payments for `user_id` in Wei.
+    Returns the total sum of all authoritative VERIFIED ETH payments for `user_id` in Wei, on the network
+    the admin has selected now (Sepolia test ETH is not shown as paid while Mainnet is selected).
     Pending, failed, cancelled, reversed, or unverified payments STRICTLY return 0 and are not counted.
     """
     _ready()
@@ -2283,9 +2359,9 @@ def get_user_verified_payment_total_wei(user_id: str) -> int:
                     """
                     SELECT COALESCE(SUM(CAST(amount_atomic AS NUMERIC)), 0)
                     FROM payment_records
-                    WHERE user_id = %s AND status = 'verified' AND currency = 'ETH';
+                    WHERE user_id = %s AND status = 'verified' AND currency = 'ETH' AND chain_id = %s;
                     """,
-                    (uid,),
+                    (uid, get_active_chain_id()),
                 )
                 row = cur.fetchone()
                 return int(row[0]) if row and row[0] is not None else 0
@@ -2297,9 +2373,9 @@ def get_user_verified_payment_total_wei(user_id: str) -> int:
         cur.execute(
             """
             SELECT amount_atomic FROM payment_records
-            WHERE user_id = ? AND status = 'verified' AND currency = 'ETH'
+            WHERE user_id = ? AND status = 'verified' AND currency = 'ETH' AND chain_id = ?
             """,
-            (uid,),
+            (uid, get_active_chain_id()),
         )
         total = 0
         for r in cur.fetchall():
@@ -2479,6 +2555,8 @@ def record_verified_payment(
     w_addr = (wallet_address or existing.get("wallet_address") or "").strip() or None
     r_addr = (recipient_address or existing.get("recipient_address") or meta.get("recipient_address") or "").strip() or None
     cid = chain_id if chain_id is not None else existing.get("chain_id")
+    # The membership is credited on the network the payment was made on.
+    sub_chain = int(cid) if cid is not None else get_active_chain_id()
 
     if _is_pg():
         conn = chat_db._pg_pool.getconn()
@@ -2527,7 +2605,7 @@ def record_verified_payment(
                     conn.rollback()  # a concurrent request already verified (and credited) this payment
                     return get_payment_record(payment_id)  # type: ignore[return-value]
                 if sub_scope:
-                    _extend_subscription_cur(cur, True, user_id, sub_scope[0], sub_scope[1], sub_period)
+                    _extend_subscription_cur(cur, True, user_id, sub_scope[0], sub_scope[1], sub_period, sub_chain)
                 if p_purpose == "platform_entry":
                     cur.execute(
                         """
@@ -2586,7 +2664,7 @@ def record_verified_payment(
                 chat_db._sqlite_conn.rollback()  # a concurrent request already verified this payment
                 return get_payment_record(payment_id)  # type: ignore[return-value]
             if sub_scope:
-                _extend_subscription_cur(cur, False, user_id, sub_scope[0], sub_scope[1], sub_period)
+                _extend_subscription_cur(cur, False, user_id, sub_scope[0], sub_scope[1], sub_period, sub_chain)
             if p_purpose == "platform_entry":
                 cur.execute(
                     """
@@ -4663,7 +4741,9 @@ def admin_get_overview_stats() -> Dict[str, Any]:
                 total_users = int(cur.fetchone()[0])
                 cur.execute(
                     "SELECT COUNT(DISTINCT user_id) FROM member_subscriptions "
-                    "WHERE scope_type = 'platform' AND scope_id = 'platform' AND paid_until > CURRENT_TIMESTAMP;"
+                    "WHERE scope_type = 'platform' AND scope_id = 'platform' AND chain_id = %s "
+                    "AND paid_until > CURRENT_TIMESTAMP;",
+                    (get_active_chain_id(),),
                 )
                 paid_members = int(cur.fetchone()[0])
                 cur.execute("SELECT COUNT(DISTINCT user_id) FROM chat_auth_sessions WHERE revoked = FALSE AND expires_at > CURRENT_TIMESTAMP;")
@@ -4691,8 +4771,8 @@ def admin_get_overview_stats() -> Dict[str, Any]:
             total_users = int(cur.fetchone()[0])
             cur.execute(
                 "SELECT COUNT(DISTINCT user_id) FROM member_subscriptions "
-                "WHERE scope_type = 'platform' AND scope_id = 'platform' AND paid_until > ?",
-                (now_iso,),
+                "WHERE scope_type = 'platform' AND scope_id = 'platform' AND chain_id = ? AND paid_until > ?",
+                (get_active_chain_id(), now_iso),
             )
             paid_members = int(cur.fetchone()[0])
             cur.execute("SELECT COUNT(DISTINCT user_id) FROM chat_auth_sessions WHERE revoked = 0 AND expires_at > ?", (now_iso,))

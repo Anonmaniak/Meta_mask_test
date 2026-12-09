@@ -58,12 +58,19 @@ const statusLabel = (s: PaymentRecord['status']): { tone: Tone; label: string } 
   }
 };
 
+/** Payments made on the Sepolia test network are marked as such: they count only while the admin has
+ *  Sepolia selected, never on Ethereum Mainnet (the server decides). */
+const SEPOLIA_CHAIN_ID = 11155111;
+const isTestNetwork = (chainId: number | null | undefined) => chainId === SEPOLIA_CHAIN_ID;
+
 /** Where the member's most recent payment stands, in plain words (the server decides, never the app). */
 export const LatestPaymentNotice: React.FC<{ payment: LatestPaymentSummary }> = ({ payment }) => {
   const st = statusLabel(payment.status as PaymentRecord['status']);
   const text =
     payment.status === 'verified'
-      ? `Your last payment${payment.amount_eth ? ` of ${payment.amount_eth} ETH` : ''} was confirmed on-chain.`
+      ? isTestNetwork(payment.chain_id)
+        ? `Your last payment${payment.amount_eth ? ` of ${payment.amount_eth} ETH` : ''} was confirmed on Sepolia (test network). Test payments only count while the test network is in use.`
+        : `Your last payment${payment.amount_eth ? ` of ${payment.amount_eth} ETH` : ''} was confirmed on-chain.`
       : payment.status === 'pending'
         ? 'Your last payment is waiting for network confirmation. It is checked again automatically; your access starts once it is confirmed.'
         : `Your last payment was not accepted${payment.error_message ? `: ${payment.error_message}` : ''}.${
@@ -272,6 +279,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                             <td style={{ padding: '12px 10px 12px 0' }}>{periodLabel(p)}</td>
                             <td style={{ padding: '12px 10px 12px 0', fontVariantNumeric: 'tabular-nums' }}>
                               {p.status === 'verified' ? `${p.amount_formatted} ${p.currency}` : '–'}
+                              {p.status === 'verified' && isTestNetwork(p.chain_id) && (
+                                <span style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                                  Sepolia test
+                                </span>
+                              )}
                             </td>
                             <td style={{ padding: '12px 0' }}>
                               <Chip tone={st.tone}>{st.label}</Chip>

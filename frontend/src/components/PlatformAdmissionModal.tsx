@@ -311,6 +311,9 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
   const feeEth = plan?.eth ?? pricing?.platform_entry_fee_eth ?? '';
   const notPriced = Boolean(pricing && !pricing.price_configured);
   const working = phase === 'wallet' || phase === 'confirming';
+  const allowedChains = pricing?.allowed_payment_chain_ids?.length ? pricing.allowed_payment_chain_ids : [1];
+  const networkLabel = allowedChains.map((c) => CHAIN_NAMES[c] || `Chain ${c}`).join(' / ');
+  const isMainnetOnly = allowedChains.every((c) => c === 1);
 
   return (
     <div
@@ -455,6 +458,42 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                   </div>
                   <div style={{ marginTop: 10, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
                     A fixed price in ETH. The yearly plan is exactly 12 monthly payments.
+                  </div>
+                  <div
+                    aria-label="Payment network"
+                    style={{
+                      marginTop: 12,
+                      paddingTop: 10,
+                      borderTop: '1px solid var(--border-subtle)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      fontSize: '0.88rem',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span style={{ color: 'var(--text-secondary)' }}>Network</span>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontWeight: 600,
+                        color: isMainnetOnly ? 'var(--ok)' : 'var(--accent)',
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: '50%',
+                          background: isMainnetOnly ? 'var(--ok)' : 'var(--accent)',
+                        }}
+                      />
+                      {networkLabel}
+                    </span>
                   </div>
                 </div>
               )}

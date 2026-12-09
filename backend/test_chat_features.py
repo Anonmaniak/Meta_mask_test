@@ -392,8 +392,8 @@ class TestChatFeatures(_Fixtures):
 
     def _set_platform_until(self, uid, delta):
         until = (platform_db._now() + delta).isoformat()
-        self._sql("INSERT OR REPLACE INTO member_subscriptions (user_id, scope_type, scope_id, paid_until, last_period, updated_at) "
-                  "VALUES (?, 'platform', 'platform', ?, 'monthly', ?)", (uid, until, until))
+        self._sql("INSERT OR REPLACE INTO member_subscriptions (user_id, scope_type, scope_id, chain_id, paid_until, last_period, updated_at) "
+                  "VALUES (?, 'platform', 'platform', ?, ?, 'monthly', ?)", (uid, platform_db.get_active_chain_id(), until, until))
         platform_db.auth_cache.invalidate_all()
 
     def test_renewal_reminders(self):

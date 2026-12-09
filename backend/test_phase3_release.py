@@ -457,9 +457,11 @@ class RpcNetworkTests(unittest.TestCase):
 # ====================================================================================================
 class MigrationLayoutTests(unittest.TestCase):
     def test_auto_applied_migrations_are_001_to_016_in_order(self):
+        # 017 and 018 are reserved for the deferred migrations (migrations/deferred); 019 is automatic.
         names = [os.path.basename(f) for f in sorted(glob.glob(os.path.join(HERE, "migrations", "*.sql")))]
-        self.assertEqual([n[:3] for n in names], [f"{i:03d}" for i in range(1, 17)])
+        self.assertEqual([n[:3] for n in names], [f"{i:03d}" for i in range(1, 17)] + ["019"])
         self.assertIn("016_eth_membership_price_and_session_devices.sql", names)
+        self.assertIn("019_subscriptions_per_network.sql", names)
 
     def test_deferred_migrations_are_not_in_the_automatic_folder(self):
         deferred = sorted(os.path.basename(f) for f in glob.glob(os.path.join(HERE, "migrations", "deferred", "*.sql")))
@@ -498,11 +500,12 @@ class MigrationRunnerTests(_FreshDatabase, unittest.TestCase):
                                       "AND table_name = %s", (table,))}
 
     def test_fresh_database_gets_001_to_016_only(self):
-        """A fresh database: 001-016 applied, no level objects ever created (001 no longer makes them;
+        """A fresh database: 001-016 and 019 applied, no level objects ever created (001 no longer makes them;
         an EXISTING database keeps its old columns until 017, see test_membership_final)."""
         run_migrations.run_all_migrations()
         applied = [r[0] for r in self._q("SELECT version FROM schema_migrations ORDER BY version")]
-        self.assertEqual([v[:3] for v in applied], [f"{i:03d}" for i in range(1, 17)])
+        self.assertEqual([v[:3] for v in applied], [f"{i:03d}" for i in range(1, 17)] + ["019"])
+        self.assertIn("chain_id", self._columns("member_subscriptions"))  # memberships are per network
         self.assertIn("device_id", self._columns("chat_auth_sessions"))
         self.assertNotIn("current_level", self._columns("chat_users"))
         self.assertIsNone(self._q("SELECT to_regclass('public.level_definitions')")[0][0])
