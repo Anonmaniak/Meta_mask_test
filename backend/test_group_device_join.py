@@ -122,6 +122,28 @@ class TestGroupDeviceJoin(_Fixtures):
         # unknown group
         self.assertIn(self._join("grp_" + "0" * 24, m, new_dev, epoch=0).status_code, (403, 404))
 
+    def _remove_commit(self, gid, committer, removed):
+        return self.client.post(f"/api/e2ee/groups/{gid}/commits", headers=committer["h"], json={
+            "committer_device_id": committer["dev"], "expected_epoch": self._epoch(gid), "commit_type": "remove",
+            "mls_commit_b64": _b64(secrets.token_bytes(120)), "removed_members": removed})
+
+    def test_any_member_device_may_remove_a_revoked_device_but_nothing_else(self):
+        admin, m, other = self._member(), self._member(), self._member()
+        gid = self._group(admin, m)
+        new_dev = self._new_device(m)
+        self.assertEqual(self._join(gid, m, new_dev).status_code, 200)
+        # a plain member may not remove someone else's ACTIVE device (admin-only, as before)
+        self.assertEqual(self._remove_commit(gid, m, [{"user_id": admin["uid"], "device_id": admin["dev"]}]).status_code, 403)
+        # m revokes the new device (lost phone): any member device may now take it out of the group
+        self.assertEqual(self.client.post(f"/api/e2ee/devices/{new_dev}/revoke", headers=m["h"]).status_code, 200)
+        self.assertEqual(self._remove_commit(gid, m, [{"user_id": admin["uid"], "device_id": new_dev}]).status_code, 403)  # wrong owner
+        self.assertEqual(self._remove_commit(gid, m, [{"user_id": m["uid"]}]).status_code, 403)  # whole member: admin-only
+        r = self._remove_commit(gid, m, [{"user_id": m["uid"], "device_id": new_dev}])
+        self.assertEqual(r.status_code, 200, r.text)
+        # m (and its first device) stays in the group
+        self.assertTrue(e2ee_db.is_active_group_member(gid, m["uid"], m["dev"]))
+        self.assertFalse(e2ee_db.is_active_group_member(gid, m["uid"], new_dev))
+
 
 if __name__ == "__main__":
     unittest.main()

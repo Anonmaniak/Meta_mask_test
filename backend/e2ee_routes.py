@@ -2145,7 +2145,24 @@ def submit_group_mls_commit(
                 detail=f"Commit type '{payload.commit_type}' cannot include added_members, removed_members, or welcomes",
             )
 
-    if payload.added_members or payload.removed_members or payload.welcomes or payload.commit_type in ("add", "remove"):
+    # Removing only devices whose owners REVOKED them (signed out / lost device) is housekeeping any
+    # member device may do: a revoked device must not stay in the group's encryption.
+    revoked_cleanup = (
+        payload.commit_type == "remove"
+        and bool(payload.removed_members)
+        and not payload.added_members
+        and not payload.welcomes
+        and all(
+            rm.device_id
+            and (dev := e2ee_db.get_device(rm.device_id)) is not None
+            and dev.get("user_id") == rm.user_id
+            and dev.get("status") != "active"
+            for rm in payload.removed_members
+        )
+    )
+    if not revoked_cleanup and (
+        payload.added_members or payload.removed_members or payload.welcomes or payload.commit_type in ("add", "remove")
+    ):
         if not platform_db.is_group_admin(group_id, user_id):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -2601,7 +2618,13 @@ def put_history_backups(payload: HistoryBackupPut, ctx: Dict[str, Any] = Depends
     uid = ctx["user"]["user_id"]
     _check_rate_limit("history_put", uid, max_hits=120, window_sec=60.0)
     items = [i.model_dump() for i in payload.items]
-    return history_backup_db.put_backups(uid, payload.key_id, items)
+    try:
+        return history_backup_db.put_backups(uid, payload.key_id, items)
+    except history_backup_db.HistoryKeyMismatch as km:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": str(km), "current_key_id": km.current_key_id},
+        )
 
 
 @router.post("/history/get")

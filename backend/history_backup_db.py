@@ -88,6 +88,14 @@ class HistoryKeyConflict(Exception):
         self.existing_key_id = existing_key_id
 
 
+class HistoryKeyMismatch(Exception):
+    """A backup was made with a key that is not the member's registered history key."""
+
+    def __init__(self, current_key_id: Optional[str]):
+        super().__init__("This copy was made with an old or unknown chat history key")
+        self.current_key_id = current_key_id
+
+
 def _is_pg() -> bool:
     return e2ee_db._is_pg()
 
@@ -284,10 +292,35 @@ def _readable_messages(user_id: str, message_ids: List[str]) -> Dict[str, Option
     return out
 
 
+# First copy wins (copies of one message are identical), except a copy made with an old key, which is
+# unreadable now and is replaced.
+_UPSERT_OLD_KEY_PG = (
+    "ON CONFLICT (user_id, message_id) DO UPDATE SET key_id = EXCLUDED.key_id, iv_b64 = EXCLUDED.iv_b64, "
+    "ciphertext_b64 = EXCLUDED.ciphertext_b64, expires_at = EXCLUDED.expires_at, created_bucket = EXCLUDED.created_bucket "
+    "WHERE chat_history_backup.key_id <> EXCLUDED.key_id;"
+)
+_UPSERT_OLD_KEY_SQLITE = (
+    "ON CONFLICT(user_id, message_id) DO UPDATE SET key_id = excluded.key_id, iv_b64 = excluded.iv_b64, "
+    "ciphertext_b64 = excluded.ciphertext_b64, expires_at = excluded.expires_at, created_bucket = excluded.created_bucket "
+    "WHERE chat_history_backup.key_id <> excluded.key_id"
+)
+
+
+def current_key_id(user_id: str) -> Optional[str]:
+    """The member's registered history key id (all their wallets wrap the same key), or None."""
+    _ensure_schema()
+    rows = _fetchall("SELECT key_id FROM chat_history_keys WHERE user_id = ? LIMIT 1", (user_id,))
+    return rows[0]["key_id"] if rows else None
+
+
 def put_backups(user_id: str, key_id: str, items: List[Dict[str, str]]) -> Dict[str, List[str]]:
     """Stores encrypted copies of messages for this member. Returns stored and rejected ids.
-    A message that is not (yet) visible to the member is rejected; the client retries it later."""
+    A message that is not (yet) visible to the member is rejected; the client retries it later.
+    Raises HistoryKeyMismatch when `key_id` is not the member's registered key."""
     _ensure_schema()
+    current = current_key_id(user_id)
+    if current is None or current != key_id:
+        raise HistoryKeyMismatch(current)
     ids = list(dict.fromkeys(i["message_id"] for i in items))
     allowed = _readable_messages(user_id, ids)
     bucket = e2ee_db.coarse_timestamp_iso()
@@ -315,7 +348,7 @@ def put_backups(user_id: str, key_id: str, items: List[Dict[str, str]]) -> Dict[
             try:
                 with conn.cursor() as cur:
                     cur.executemany(
-                        sql.replace("?", "%s") + "ON CONFLICT (user_id, message_id) DO NOTHING;",
+                        sql.replace("?", "%s") + _UPSERT_OLD_KEY_PG,
                         rows,
                     )
                 conn.commit()
@@ -327,7 +360,7 @@ def put_backups(user_id: str, key_id: str, items: List[Dict[str, str]]) -> Dict[
         else:
             with chat_db._sqlite_lock:
                 cur = chat_db._sqlite_conn.cursor()
-                cur.executemany(sql + "ON CONFLICT(user_id, message_id) DO NOTHING", rows)
+                cur.executemany(sql + _UPSERT_OLD_KEY_SQLITE, rows)
                 chat_db._sqlite_conn.commit()
     return {"stored": stored, "rejected": rejected}
 

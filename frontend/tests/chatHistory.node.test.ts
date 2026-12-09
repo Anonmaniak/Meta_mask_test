@@ -14,6 +14,7 @@ import {
   unwrapHistoryKey,
   wipeHistoryKey,
   wrapHistoryKey,
+  _activeHistoryKeyForTests,
 } from '../src/services/chatHistory.ts';
 
 /** A stand-in for a wallet: deterministic per (wallet, text), like RFC 6979 ECDSA. 65 bytes, v last. */
@@ -169,5 +170,122 @@ describe('chat history across devices', () => {
       throw e;
     };
     assert.equal(await unlockChatHistory(UID, WALLET, reject), 'locked');
+  });
+});
+
+describe('chat history: races and stale keys', () => {
+  const UID_A = 'usr_hist_race_a';
+  const UID_B = 'usr_hist_race_b';
+  const W_A = '0xaaa0000000000000000000000000000000000001';
+  const W_B = '0xbbb0000000000000000000000000000000000002';
+  const keys = new Map<string, { key_id: string; iv_b64: string; wrapped_key_b64: string; user: string }>();
+  const backups = new Map<string, { key_id: string; iv_b64: string; ciphertext_b64: string }>();
+  let raceOnPut: null | (() => Promise<void>) = null;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const userOfWallet = (w: string) => (w.toLowerCase() === W_A ? UID_A : UID_B);
+  const registered = (uid: string) => [...keys.values()].find((k) => k.user === uid)?.key_id ?? null;
+  const handler = async (input: any, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input.url);
+    const method = (init?.method || 'GET').toUpperCase();
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    if (url.pathname.endsWith('/history/key') && method === 'GET') {
+      const w = (url.searchParams.get('wallet_address') || '').toLowerCase();
+      const k = keys.get(w);
+      return json({ key: k ? { key_id: k.key_id, iv_b64: k.iv_b64, wrapped_key_b64: k.wrapped_key_b64 } : null, existing_key_id: registered(userOfWallet(w)) });
+    }
+    if (url.pathname.endsWith('/history/key') && method === 'PUT') {
+      if (raceOnPut) {
+        const r = raceOnPut;
+        raceOnPut = null;
+        await r(); // another device of the member registers its key first
+      }
+      const uid = userOfWallet(body.wallet_address);
+      const cur = registered(uid);
+      if (cur && cur !== body.key_id) return json({ detail: { existing_key_id: cur } }, 409);
+      keys.set(String(body.wallet_address).toLowerCase(), { key_id: body.key_id, iv_b64: body.iv_b64, wrapped_key_b64: body.wrapped_key_b64, user: uid });
+      return json({ success: true });
+    }
+    if (url.pathname.endsWith('/history/put')) {
+      // the test only uploads as UID_A
+      const cur = registered(UID_A);
+      if (cur !== body.key_id) return json({ detail: { current_key_id: cur } }, 409);
+      for (const it of body.items) backups.set(it.message_id, { key_id: body.key_id, iv_b64: it.iv_b64, ciphertext_b64: it.ciphertext_b64 });
+      return json({ stored: body.items.map((i: any) => i.message_id), rejected: [] });
+    }
+    if (url.pathname.endsWith('/history/get')) {
+      return json({ items: (body.message_ids as string[]).filter((id) => backups.has(id)).map((id) => ({ message_id: id, ...backups.get(id)! })) });
+    }
+    return json({ detail: 'nope' }, 404);
+  };
+  const origFetch = globalThis.fetch;
+  before(async () => {
+    globalThis.fetch = handler as typeof fetch;
+    await wipeHistoryKey(UID_A);
+    await wipeHistoryKey(UID_B);
+  });
+  after(async () => {
+    globalThis.fetch = origFetch;
+    await wipeHistoryKey(UID_A);
+    await wipeHistoryKey(UID_B);
+  });
+
+  it('switching account while the wallet is still asking: the old unlock is dropped and not shared', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const slowSignA = async (t: string) => {
+      await gate;
+      return fakeWallet('wallet-a')(t);
+    };
+    const pendingA = unlockChatHistory(UID_A, W_A, slowSignA);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getHistoryState().status, 'unlocking');
+
+    // The member switches to account B (sign-out + sign-in with another wallet).
+    assert.equal(await loadHistoryKeyFromDevice(UID_B), false);
+    const pendingB = unlockChatHistory(UID_B, W_B, fakeWallet('wallet-b'));
+    assert.notEqual(pendingA, pendingB);
+    assert.equal(await pendingB, 'ready');
+    assert.equal(getHistoryState().userId, UID_B);
+
+    release();
+    assert.equal(await pendingA, 'idle'); // finished for the old account: nothing applied
+    assert.equal(getHistoryState().userId, UID_B);
+    assert.equal(getHistoryState().status, 'ready');
+    assert.equal(_activeHistoryKeyForTests()!.userId, UID_B);
+  });
+
+  it('two devices set up history at the same moment: the second one adopts the first one\'s key', async () => {
+    await wipeHistoryKey(UID_A);
+    const sign = fakeWallet('wallet-a');
+    // While this device is about to register its new key, another device of the member registers one.
+    raceOnPut = async () => {
+      const raw = crypto.getRandomValues(new Uint8Array(32));
+      const kek = await deriveWrappingKey(await sign(historySignText(W_A)), UID_A, W_A);
+      const w = await wrapHistoryKey(kek, raw, UID_A, 'hk_other_device_aaaaaaaa');
+      keys.set(W_A, { ...w, user: UID_A });
+    };
+    assert.equal(await unlockChatHistory(UID_A, W_A, sign), 'ready');
+    assert.equal(_activeHistoryKeyForTests()!.keyId, 'hk_other_device_aaaaaaaa');
+  });
+
+  it('a browser holding an out-of-date key drops it on upload and asks to unlock again', async () => {
+    assert.equal(_activeHistoryKeyForTests()!.userId, UID_A);
+    // The account's key is replaced on the server (e.g. database restored); this browser still has the old one.
+    const sign = fakeWallet('wallet-a');
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const kek = await deriveWrappingKey(await sign(historySignText(W_A)), UID_A, W_A);
+    keys.set(W_A, { ...(await wrapHistoryKey(kek, raw, UID_A, 'hk_new_server_key_aaaaa')), user: UID_A });
+
+    queueHistoryBackup(UID_A, 'msg_after_reset', { v: 1, text: 'hi', sent_at: 'x' });
+    for (let i = 0; i < 40 && getHistoryState().status !== 'locked'; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(getHistoryState().status, 'locked');
+    assert.equal(backups.has('msg_after_reset'), false);
+
+    // One signature loads the current key; the queued copy is then uploaded with it.
+    assert.equal(await unlockChatHistory(UID_A, W_A, sign), 'ready');
+    assert.equal(_activeHistoryKeyForTests()!.keyId, 'hk_new_server_key_aaaaa');
+    for (let i = 0; i < 40 && !backups.has('msg_after_reset'); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(backups.get('msg_after_reset')?.key_id, 'hk_new_server_key_aaaaa');
   });
 });

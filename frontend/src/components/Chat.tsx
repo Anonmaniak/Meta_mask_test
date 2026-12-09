@@ -49,7 +49,7 @@ import {
   forgetActiveHistoryKey,
   type HistoryState,
 } from '../services/chatHistory';
-import { publishGroupInfo, syncGroupDevices } from '../services/groupDeviceSync';
+import { publishGroupInfo, stopGroupDeviceSync, syncGroupDevices } from '../services/groupDeviceSync';
 import {
   OLM_PROTOCOL_ID,
   generateFreshLocalOlmDevice,
@@ -1496,8 +1496,12 @@ export const Chat: React.FC<ChatProps> = ({
     void loadHistoryKeyFromDevice(myProfileUserId).catch(() => { });
   }, [isVaultReadyForProfile, myProfileUserId]);
 
+  // Signed out (or switching account): stop history and group-device work started for the old account.
   useEffect(() => {
-    if (!e2eeProfile) forgetActiveHistoryKey();
+    if (!e2eeProfile) {
+      forgetActiveHistoryKey();
+      stopGroupDeviceSync();
+    }
   }, [e2eeProfile]);
 
   // Once history is usable, re-label unreadable messages and fetch their copies right away.

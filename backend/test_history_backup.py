@@ -73,6 +73,10 @@ class TestHistoryBackup(_Fixtures):
         self.assertEqual(self.client.post("/api/e2ee/devices/register", json=bundle, headers=h).status_code, 200)
         return {"uid": uid, "h": h, "dev": dev, "wallet": acct.address}
 
+    def _reg(self, m, kid):
+        r = self.client.put("/api/e2ee/history/key", json=_key_body(m["wallet"], kid), headers=m["h"])
+        self.assertEqual(r.status_code, 200, r.text)
+
     # ------------------------------------------------------------------ key
     def test_history_key_is_per_wallet_and_one_key_per_member(self):
         a, b = self._member(), self._member()
@@ -102,6 +106,8 @@ class TestHistoryBackup(_Fixtures):
         a, b, c = self._member(), self._member(), self._member()
         mid = self._dsend(a, b).json()["message_id"]
         kid = "hk_" + "c" * 24
+        for m in (a, b, c):
+            self._reg(m, kid)
 
         r = self.client.post("/api/e2ee/history/put", json={"key_id": kid, "items": [_item(mid), _item("dm_not_a_real_one")]}, headers=a["h"])
         self.assertEqual(r.status_code, 200, r.text)
@@ -129,6 +135,7 @@ class TestHistoryBackup(_Fixtures):
         mid = self._dsend(a, b).json()["message_id"]
         kid = "hk_" + "d" * 24
         for m in (a, b):
+            self._reg(m, kid)
             self.client.post("/api/e2ee/history/put", json={"key_id": kid, "items": [_item(mid)]}, headers=m["h"])
         self.assertEqual(self.client.post(f"/api/e2ee/dm/messages/{mid}/delete", headers=a["h"]).status_code, 200)
         for m in (a, b):
@@ -141,6 +148,8 @@ class TestHistoryBackup(_Fixtures):
         gid = self._group(admin, m)
         mid = self._gsend(gid, admin).json()["message"]["message_id"]
         kid = "hk_" + "e" * 24
+        for x in (m, outsider):
+            self._reg(x, kid)
         self.assertEqual(self.client.post("/api/e2ee/history/put", json={"key_id": kid, "items": [_item(mid)]}, headers=m["h"]).json()["stored"], [mid])
         self.assertEqual(self.client.post("/api/e2ee/history/put", json={"key_id": kid, "items": [_item(mid)]}, headers=outsider["h"]).json()["rejected"], [mid])
         self.assertEqual(self.client.post(f"/api/e2ee/groups/{gid}/messages/{mid}/delete", headers=admin["h"]).status_code, 200)
@@ -152,6 +161,7 @@ class TestHistoryBackup(_Fixtures):
         soon = (e2ee_db.now_utc() + timedelta(minutes=5)).isoformat()
         self._sql("UPDATE chat_dm_messages SET expires_at = ? WHERE message_id = ?", (soon, mid))
         kid = "hk_" + "f" * 24
+        self._reg(a, kid)
         self.client.post("/api/e2ee/history/put", json={"key_id": kid, "items": [_item(mid)]}, headers=a["h"])
         self.assertEqual(len(self.client.post("/api/e2ee/history/get", json={"message_ids": [mid]}, headers=a["h"]).json()["items"]), 1)
 
@@ -165,6 +175,32 @@ class TestHistoryBackup(_Fixtures):
             left = platform_db.chat_db._sqlite_conn.execute(
                 "SELECT COUNT(*) FROM chat_history_backup WHERE message_id = ?", (mid,)).fetchone()[0]
         self.assertEqual(left, 0)
+
+    def test_backups_must_use_the_registered_key_and_old_key_copies_are_replaced(self):
+        a, b = self._member(), self._member()
+        mid = self._dsend(a, b).json()["message_id"]
+        good, stale = "hk_" + "g" * 24, "hk_" + "s" * 24
+        # no key registered yet -> refused
+        r = self.client.post("/api/e2ee/history/put", json={"key_id": good, "items": [_item(mid)]}, headers=a["h"])
+        self.assertEqual(r.status_code, 409)
+        self.assertIsNone(r.json()["detail"]["current_key_id"])
+        self._reg(a, good)
+        # a stale / unknown key -> refused, and says which key is current
+        r = self.client.post("/api/e2ee/history/put", json={"key_id": stale, "items": [_item(mid)]}, headers=a["h"])
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["detail"]["current_key_id"], good)
+        self.assertEqual(self.client.post("/api/e2ee/history/get", json={"message_ids": [mid]}, headers=a["h"]).json()["items"], [])
+
+        # a copy left behind with an old key (e.g. from before a key reset) is replaced by a good one
+        self._sql(
+            "INSERT INTO chat_history_backup (user_id, message_id, key_id, iv_b64, ciphertext_b64, expires_at, created_bucket) "
+            "VALUES (?, ?, ?, 'AAAAAAAAAAAAAAAA', 'b2xkb2xkb2xkb2xkb2xkb2xk', NULL, 'x')",
+            (a["uid"], mid, stale),
+        )
+        item = _item(mid)
+        self.assertEqual(self.client.post("/api/e2ee/history/put", json={"key_id": good, "items": [item]}, headers=a["h"]).json()["stored"], [mid])
+        row = self.client.post("/api/e2ee/history/get", json={"message_ids": [mid]}, headers=a["h"]).json()["items"][0]
+        self.assertEqual((row["key_id"], row["ciphertext_b64"]), (good, item["ciphertext_b64"]))
 
     def test_payload_shape_is_strict(self):
         a, b = self._member(), self._member()

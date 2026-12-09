@@ -60,6 +60,17 @@ const vaultId = (userId: string) => `hist_key:${userId}`;
 
 let state: HistoryState = { status: 'idle', userId: null };
 let active: ActiveKey | null = null;
+/** The account this tab is working for now; work started for another account is dropped. */
+let boundUser: string | null = null;
+/** Bumped on every account change: an operation started under an older value must not apply. */
+let generation = 0;
+
+function bindUser(userId: string): void {
+  if (boundUser !== userId) {
+    if (boundUser !== null || active) forgetActiveHistoryKey();
+    boundUser = userId;
+  }
+}
 const listeners = new Set<(s: HistoryState) => void>();
 
 function setState(next: HistoryState): void {
@@ -193,12 +204,14 @@ export async function decryptHistoryEntry<T>(
   return JSON.parse(dec.decode(pt)) as T;
 }
 
-async function activate(userId: string, stored: StoredHistoryKey): Promise<void> {
+async function activate(userId: string, stored: StoredHistoryKey, gen: number): Promise<boolean> {
   const key = await importHistoryKey(base64ToBytes(stored.keyB64));
+  if (gen !== generation || boundUser !== userId) return false; // the account changed meanwhile
   active = { userId, keyId: stored.keyId, key };
   missingUntil.clear();
   setState({ status: 'ready', userId });
   scheduleFlush(50);
+  return true;
 }
 
 /**
@@ -206,18 +219,20 @@ async function activate(userId: string, stored: StoredHistoryKey): Promise<void>
  * Call it whenever the signed-in member is known (page load, account switch).
  */
 export async function loadHistoryKeyFromDevice(userId: string): Promise<boolean> {
+  bindUser(userId);
   if (active?.userId === userId) return true;
-  if (active && active.userId !== userId) forgetActiveHistoryKey();
+  const gen = generation;
   const stored = await getVaultRecord<StoredHistoryKey>(vaultId(userId)).catch(() => null);
+  if (gen !== generation) return false;
   if (stored?.keyId && stored.keyB64) {
-    await activate(userId, stored);
-    return true;
+    return activate(userId, stored, gen);
   }
   if (state.userId !== userId || state.status === 'idle') setState({ status: 'locked', userId });
   return false;
 }
 
-let unlockInflight: Promise<HistoryStatus> | null = null;
+/** One unlock at a time per account and wallet (never shared between accounts). */
+const unlockInflight = new Map<string, Promise<HistoryStatus>>();
 
 /**
  * Opens (or, the first time ever, creates) the member's history key with one wallet signature.
@@ -228,36 +243,53 @@ export function unlockChatHistory(
   walletAddress: string,
   sign: (text: string) => Promise<string>
 ): Promise<HistoryStatus> {
-  if (unlockInflight) return unlockInflight;
-  unlockInflight = doUnlock(userId, walletAddress, sign).finally(() => {
-    unlockInflight = null;
+  bindUser(userId);
+  const k = `${userId}|${walletAddress.toLowerCase()}|${generation}`;
+  const existing = unlockInflight.get(k);
+  if (existing) return existing;
+  const p = doUnlock(userId, walletAddress, sign, generation).finally(() => {
+    unlockInflight.delete(k);
   });
-  return unlockInflight;
+  unlockInflight.set(k, p);
+  return p;
 }
 
 async function doUnlock(
   userId: string,
   walletAddress: string,
   sign: (text: string) => Promise<string>,
+  gen: number,
   attempt = 0
 ): Promise<HistoryStatus> {
-  setState({ status: 'unlocking', userId });
+  // Everything below re-checks this before changing anything: the member may switch accounts while
+  // the wallet is still waiting for the signature.
+  const stale = () => gen !== generation || boundUser !== userId;
+  const setMine = (next: HistoryState) => {
+    if (!stale()) setState(next);
+  };
+  const finish = async (stored: StoredHistoryKey): Promise<HistoryStatus> => {
+    if (stale()) return 'idle';
+    await putVaultRecord(vaultId(userId), stored);
+    return (await activate(userId, stored, gen)) ? 'ready' : 'idle';
+  };
+  setMine({ status: 'unlocking', userId });
   try {
     const server = await fetchHistoryKeyState(walletAddress);
     const local = await getVaultRecord<StoredHistoryKey>(vaultId(userId)).catch(() => null);
+    if (stale()) return 'idle';
 
     // This wallet already has the key on the server.
     if (server.key) {
       if (local && local.keyId === server.key.key_id) {
-        await activate(userId, local);
-        return 'ready';
+        return (await activate(userId, local, gen)) ? 'ready' : 'idle';
       }
       const kek = await deriveWrappingKey(await sign(historySignText(walletAddress)), userId, walletAddress);
+      if (stale()) return 'idle';
       let raw: Uint8Array;
       try {
         raw = await unwrapHistoryKey(kek, server.key, userId);
       } catch {
-        setState({
+        setMine({
           status: 'error',
           userId,
           error: 'Your wallet gave a different signature than before, so older chats cannot be opened with it.',
@@ -266,14 +298,12 @@ async function doUnlock(
       }
       const stored = { keyId: server.key.key_id, keyB64: bytesToBase64(raw) };
       raw.fill(0);
-      await putVaultRecord(vaultId(userId), stored);
-      await activate(userId, stored);
-      return 'ready';
+      return finish(stored);
     }
 
     // The account has a key, made with another linked wallet, and this browser does not hold it.
     if (server.existing_key_id && (!local || local.keyId !== server.existing_key_id)) {
-      setState({ status: 'other_wallet', userId });
+      setMine({ status: 'other_wallet', userId });
       return 'other_wallet';
     }
 
@@ -283,30 +313,31 @@ async function doUnlock(
         ? local
         : { keyId: randomId(), keyB64: bytesToBase64(globalThis.crypto.getRandomValues(new Uint8Array(32))) };
     const kek = await deriveWrappingKey(await sign(historySignText(walletAddress)), userId, walletAddress);
+    if (stale()) return 'idle';
     const wrapped = await wrapHistoryKey(kek, base64ToBytes(stored.keyB64), userId, stored.keyId);
     try {
       await putHistoryKey(walletAddress, wrapped);
     } catch (e: any) {
       // Another device of this member created the key a moment ago: use that one instead.
-      if (e?.status === 409 && attempt === 0) return doUnlock(userId, walletAddress, sign, 1);
+      if (e?.status === 409 && attempt === 0) return doUnlock(userId, walletAddress, sign, gen, 1);
       throw e;
     }
-    await putVaultRecord(vaultId(userId), stored);
-    await activate(userId, stored);
-    return 'ready';
+    return finish(stored);
   } catch (e: any) {
     if (e?.code === 4001) {
       // The member pressed Reject in the wallet.
-      setState({ status: 'locked', userId });
+      setMine({ status: 'locked', userId });
       return 'locked';
     }
-    setState({ status: 'error', userId, error: e?.message || 'Could not unlock chat history' });
+    setMine({ status: 'error', userId, error: e?.message || 'Could not unlock chat history' });
     return 'error';
   }
 }
 
 /** Sign-out / account switch: drop the key from memory (it stays in this browser's vault). */
 export function forgetActiveHistoryKey(): void {
+  generation += 1;
+  boundUser = null;
   active = null;
   pending.clear();
   checked.clear();
@@ -317,7 +348,15 @@ export function forgetActiveHistoryKey(): void {
 /** Device revoked: remove the key from this browser too. */
 export async function wipeHistoryKey(userId: string): Promise<void> {
   if (active?.userId === userId) forgetActiveHistoryKey();
-  await deleteVaultRecord(vaultId(userId)).catch(() => {});
+  await deleteVaultRecord(vaultId(userId)).catch(() => { });
+}
+
+async function handleStaleKey(key: ActiveKey): Promise<void> {
+  if (active !== key) return;
+  active = null;
+  missingUntil.clear();
+  await deleteVaultRecord(vaultId(key.userId)).catch(() => { });
+  if (boundUser === key.userId) setState({ status: 'locked', userId: key.userId });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -388,7 +427,13 @@ async function flush(): Promise<void> {
       let res: { stored: string[]; rejected: string[] };
       try {
         res = await putHistoryBackups(key.keyId, items);
-      } catch {
+      } catch (e: any) {
+        if (e?.status === 409 && active === key) {
+          // This browser's key is out of date (the account's key is a different one): drop it and
+          // ask for the signature again, which loads the current key. Queued copies stay queued.
+          await handleStaleKey(key);
+          break;
+        }
         for (const [, it] of batch) it.notBefore = Date.now() + 15000;
         break;
       }
@@ -422,12 +467,14 @@ export async function backfillHistory(userId: string, entries: Array<[string, un
   for (let i = 0; i < todo.length; i += 200) {
     const slice = todo.slice(i, i + 200);
     let have: Set<string>;
+    const key: ActiveKey | null = active;
     try {
       const res = await fetchHistoryBackups(slice.map(([id]) => id), true);
       have = new Set(res.items.map((r) => r.message_id));
     } catch {
       return;
     }
+    if (!key || active !== key) return; // account changed meanwhile
     for (const [id, value] of slice) {
       if (have.has(id)) checked.add(id);
       else queueHistoryBackup(userId, id, value);
@@ -457,6 +504,7 @@ export async function restoreFromHistory<T>(userId: string, messageIds: string[]
     } catch {
       return out;
     }
+    if (active !== key) return new Map(); // account changed meanwhile: hand nothing back
     const found = new Set<string>();
     for (const r of rows) {
       if (!r.iv_b64 || !r.ciphertext_b64 || r.key_id !== key.keyId) continue;

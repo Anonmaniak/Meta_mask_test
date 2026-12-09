@@ -243,7 +243,7 @@ const mlsGroupLocks = new Map<string, Promise<unknown>>();
 
 function withMlsGroupLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
   const prev = mlsGroupLocks.get(lockKey) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
+  const next = prev.catch(() => { }).then(fn);
   const cleanup = () => {
     if (mlsGroupLocks.get(lockKey) === tracked) {
       mlsGroupLocks.delete(lockKey);
@@ -691,6 +691,16 @@ function treeMemberIdentities(tree: RatchetTree): Array<{ userId: string; device
     if (cred.credentialType === 'basic') out.push(decodeMlsCredentialIdentity(cred.identity));
   }
   return out;
+}
+
+/** The (user, device) of every leaf in this device's copy of the group's ratchet tree; null without state. */
+export async function listMlsGroupLeaves(
+  userId: string,
+  serverGroupId: string
+): Promise<Array<{ userId: string; deviceId: string }> | null> {
+  if (!(await loadMlsGroupVaultState(userId, serverGroupId))) return null;
+  const state = await restoreClientState(userId, serverGroupId);
+  return treeMemberIdentities(state.ratchetTree);
 }
 
 /** True when this device holds the group's MLS state (it can read and send in the group). */

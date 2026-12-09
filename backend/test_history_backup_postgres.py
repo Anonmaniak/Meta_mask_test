@@ -116,6 +116,8 @@ class PostgresHistoryBackupTests(unittest.TestCase):
             history_backup_db.put_history_key(a, wa, "hk_two_xxxxxxxxxxxxxxxx", "iv", "wrapped")
 
         mid = _dm(a, b)
+        with self.assertRaises(history_backup_db.HistoryKeyMismatch):
+            history_backup_db.put_backups(a, "hk_two_xxxxxxxxxxxxxxxx", [_item(mid)])
         res = history_backup_db.put_backups(a, "hk_one_xxxxxxxxxxxxxxxx", [_item(mid), _item("dm_nope")])
         self.assertEqual(res, {"stored": [mid], "rejected": ["dm_nope"]})
         first = history_backup_db.get_backups(a, [mid])[0]["ciphertext_b64"]
@@ -129,7 +131,12 @@ class PostgresHistoryBackupTests(unittest.TestCase):
 
         soon = (e2ee_db.now_utc() + timedelta(minutes=5)).isoformat()
         mid2 = _dm(a, b, expires=soon)
+        history_backup_db.put_history_key(b, wb, "hk_b_xxxxxxxxxxxxxxxxxx", "iv", "wrapped")
         history_backup_db.put_backups(b, "hk_b_xxxxxxxxxxxxxxxxxx", [_item(mid2)])
+        # a copy made with an old key is replaced (PostgreSQL upsert path)
+        _sql("UPDATE chat_history_backup SET key_id = 'hk_old' WHERE message_id = %s;", (mid2,))
+        history_backup_db.put_backups(b, "hk_b_xxxxxxxxxxxxxxxxxx", [_item(mid2)])
+        self.assertEqual(history_backup_db.get_backups(b, [mid2])[0]["key_id"], "hk_b_xxxxxxxxxxxxxxxxxx")
         self.assertEqual(len(history_backup_db.get_backups(b, [mid2])), 1)
         _sql("UPDATE chat_history_backup SET expires_at = %s WHERE message_id = %s;",
              ((e2ee_db.now_utc() - timedelta(minutes=1)).isoformat(), mid2))
