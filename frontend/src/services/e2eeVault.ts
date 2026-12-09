@@ -387,6 +387,7 @@ export async function wipeUserDeviceVault(userId: string): Promise<void> {
     `olm_index:${userId}`,
     `mls_kp_index:${userId}`,
     `mls_grp_index:${userId}`,
+    `hist_key:${userId}`,
   ];
   const olmIdx = (await getVaultRecord<string[]>(`olm_index:${userId}`)) || [];
   const kpIdx = (await getVaultRecord<string[]>(`mls_kp_index:${userId}`)) || [];

@@ -513,6 +513,13 @@ _purge_lock = threading.Lock()
 _purge_running = False
 
 
+def _purge_history_backups() -> None:
+    """Disappeared messages lose their history-backup copies too (see history_backup_db)."""
+    import history_backup_db  # local import: history_backup_db is independent of this module
+
+    history_backup_db.purge_expired()
+
+
 def purge_expired_if_due(min_interval_sec: float = 60.0) -> Optional[Dict[str, int]]:
     """Removes disappeared messages at most once a minute per server process.
 
@@ -527,7 +534,9 @@ def purge_expired_if_due(min_interval_sec: float = 60.0) -> Optional[Dict[str, i
         _last_purge = now
         if os.getenv("TESTING") == "1" or "unittest" in sys.modules or "pytest" in sys.modules:
             try:
-                return e2ee_db.purge_expired_messages()
+                res = e2ee_db.purge_expired_messages()
+                _purge_history_backups()
+                return res
             except Exception:
                 return None
         _purge_running = True
@@ -536,6 +545,7 @@ def purge_expired_if_due(min_interval_sec: float = 60.0) -> Optional[Dict[str, i
         global _purge_running
         try:
             e2ee_db.purge_expired_messages()
+            _purge_history_backups()
         except Exception:
             pass
         finally:

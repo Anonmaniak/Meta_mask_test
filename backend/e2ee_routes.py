@@ -49,6 +49,8 @@ import platform_db
 import chat_features_db
 import capacity
 import read_markers_db
+import history_backup_db
+import group_info_db
 
 logger = logging.getLogger(__name__)
 
@@ -2000,7 +2002,12 @@ def create_encrypted_group_endpoint(
 
 @router.get("/groups")
 def list_my_encrypted_groups(ctx: Dict[str, Any] = Depends(require_paid_member)):
-    return {"groups": e2ee_db.list_groups_for_user(ctx["user"]["user_id"])}
+    groups = [dict(g) for g in e2ee_db.list_groups_for_user(ctx["user"]["user_id"])]
+    # Which epoch the stored public GroupInfo is at (members refresh it when it is behind theirs).
+    gi_epochs = group_info_db.get_group_info_epochs([g["group_id"] for g in groups])
+    for g in groups:
+        g["group_info_epoch"] = gi_epochs.get(g["group_id"])
+    return {"groups": groups}
 
 
 @router.get("/groups/welcomes")
@@ -2486,6 +2493,7 @@ def delete_dm_message_for_everyone(message_id: str, ctx: Dict[str, Any] = Depend
     except e2ee_db.MessageDeleteError as de:
         raise HTTPException(status_code=de.status, detail=str(de))
     chat_features_db.unpin_everywhere(message_id)
+    history_backup_db.delete_message(message_id)
     _schedule_ws_notify(
         [res["sender_user_id"], res["recipient_user_id"]],
         {"type": "message_deleted", "scope_type": "dm", "conversation_id": res["conversation_id"], "message_id": message_id},
@@ -2504,8 +2512,177 @@ def delete_group_message_for_everyone(group_id: str, message_id: str, ctx: Dict[
     except e2ee_db.MessageDeleteError as de:
         raise HTTPException(status_code=de.status, detail=str(de))
     chat_features_db.unpin_everywhere(message_id)
+    history_backup_db.delete_message(message_id)
     _notify_group_admins_and_members(group_id, {"type": "message_deleted", "scope_type": "group", "group_id": group_id, "message_id": message_id})
     return {"success": True, "message_id": message_id}
+
+
+# ============================================================================
+# Chat history on every device (see history_backup_db). Everything here is ciphertext the server
+# cannot read: the history key is wrapped per wallet, the messages are encrypted under it.
+# ============================================================================
+
+_B64_RE = r"^[A-Za-z0-9+/_=-]+$"
+_HIST_KEY_ID_RE = r"^hk_[A-Za-z0-9_-]{16,60}$"
+
+
+def _checksum_wallet(v: str) -> str:
+    if not Web3.is_address(v):
+        raise ValueError("Invalid Ethereum wallet address")
+    return Web3.to_checksum_address(v)
+
+
+class HistoryKeyPut(StrictModel):
+    wallet_address: str
+    key_id: str = Field(..., pattern=_HIST_KEY_ID_RE)
+    iv_b64: str = Field(..., min_length=16, max_length=24, pattern=_B64_RE)
+    wrapped_key_b64: str = Field(..., min_length=40, max_length=96, pattern=_B64_RE)
+
+    @field_validator("wallet_address")
+    @classmethod
+    def check_wallet(cls, v: str) -> str:
+        return _checksum_wallet(v)
+
+
+class HistoryBackupItem(StrictModel):
+    message_id: str = Field(..., min_length=4, max_length=64)
+    iv_b64: str = Field(..., min_length=16, max_length=24, pattern=_B64_RE)
+    ciphertext_b64: str = Field(..., min_length=24, max_length=history_backup_db.MAX_CIPHERTEXT_B64, pattern=_B64_RE)
+
+
+class HistoryBackupPut(StrictModel):
+    key_id: str = Field(..., pattern=_HIST_KEY_ID_RE)
+    items: List[HistoryBackupItem] = Field(..., min_length=1, max_length=history_backup_db.MAX_ITEMS_PER_REQUEST)
+
+
+class HistoryBackupQuery(StrictModel):
+    message_ids: List[Annotated[str, StringConstraints(min_length=4, max_length=64)]] = Field(
+        ..., min_length=1, max_length=200
+    )
+    ids_only: bool = False
+
+
+def _require_own_wallet(uid: str, wallet: str) -> str:
+    if not history_backup_db.is_active_wallet_of_user(uid, wallet):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="That wallet is not linked to this account")
+    return wallet
+
+
+@router.get("/history/key")
+def get_history_key(wallet_address: str = Query(..., min_length=42, max_length=42), ctx: Dict[str, Any] = Depends(require_paid_member)):
+    """This wallet's wrapped history key, if it has one, and the member's key id (if any wallet has one)."""
+    uid = ctx["user"]["user_id"]
+    try:
+        wallet = _checksum_wallet(wallet_address)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+    _require_own_wallet(uid, wallet)
+    return history_backup_db.get_history_key_state(uid, wallet)
+
+
+@router.put("/history/key")
+def put_history_key(payload: HistoryKeyPut, ctx: Dict[str, Any] = Depends(require_paid_member)):
+    uid = ctx["user"]["user_id"]
+    _check_rate_limit("history_key", uid, max_hits=10, window_sec=60.0)
+    _require_own_wallet(uid, payload.wallet_address)
+    try:
+        history_backup_db.put_history_key(uid, payload.wallet_address, payload.key_id, payload.iv_b64, payload.wrapped_key_b64)
+    except history_backup_db.HistoryKeyConflict as hc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": str(hc), "existing_key_id": hc.existing_key_id},
+        )
+    return {"success": True}
+
+
+@router.post("/history/put")
+def put_history_backups(payload: HistoryBackupPut, ctx: Dict[str, Any] = Depends(require_paid_member)):
+    """Stores the member's own encrypted copies of messages they can read."""
+    uid = ctx["user"]["user_id"]
+    _check_rate_limit("history_put", uid, max_hits=120, window_sec=60.0)
+    items = [i.model_dump() for i in payload.items]
+    return history_backup_db.put_backups(uid, payload.key_id, items)
+
+
+@router.post("/history/get")
+def get_history_backups(payload: HistoryBackupQuery, ctx: Dict[str, Any] = Depends(require_paid_member)):
+    """The member's own encrypted copies of these messages (ids_only: just which ones exist)."""
+    uid = ctx["user"]["user_id"]
+    _check_rate_limit("history_get", uid, max_hits=240, window_sec=60.0)
+    items = history_backup_db.get_backups(uid, list(payload.message_ids), ids_only=payload.ids_only)
+    return {"items": items}
+
+
+# ============================================================================
+# A member's new device joins their groups by itself (MLS external commit). See group_info_db.
+# ============================================================================
+
+class GroupInfoPutRequest(StrictModel):
+    device_id: DeviceIdKey
+    epoch: int = Field(..., ge=0)
+    group_info_b64: str = Field(..., min_length=24, max_length=group_info_db.MAX_GROUP_INFO_B64)
+
+
+class ExternalJoinRequest(StrictModel):
+    device_id: DeviceIdKey
+    expected_epoch: int = Field(..., ge=0)
+    mls_commit_b64: str = Field(..., min_length=24, max_length=262144)
+
+
+@router.get("/groups/{group_id}/group-info")
+def get_group_info_endpoint(group_id: str, ctx: Dict[str, Any] = Depends(require_paid_member)):
+    """The group's latest public GroupInfo, for a member's new device to join with. Members only."""
+    uid = ctx["user"]["user_id"]
+    if not e2ee_db.is_active_group_member(group_id, uid):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only group members can do this")
+    gi = group_info_db.get_group_info(group_id)
+    if not gi:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No join information for this group yet")
+    return {"group_id": group_id, "epoch": int(gi["epoch"]), "group_info_b64": gi["group_info_b64"]}
+
+
+@router.put("/groups/{group_id}/group-info")
+def put_group_info_endpoint(group_id: str, payload: GroupInfoPutRequest, ctx: Dict[str, Any] = Depends(require_paid_member)):
+    """A member device publishes the GroupInfo of the group's current epoch."""
+    uid = ctx["user"]["user_id"]
+    _check_rate_limit("group_info_put", uid, max_hits=60, window_sec=60.0)
+    if not e2ee_db.is_active_group_member(group_id, uid, payload.device_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only a member device of this group can do this")
+    _decode_b64_any(payload.group_info_b64, "group_info_b64")
+    stored = group_info_db.put_group_info(group_id, payload.epoch, payload.group_info_b64, uid, payload.device_id)
+    return {"success": True, "stored": stored}
+
+
+@router.post("/groups/{group_id}/external-join")
+def external_join_group_endpoint(group_id: str, payload: ExternalJoinRequest, ctx: Dict[str, Any] = Depends(require_paid_member)):
+    """A NEW device of a member who is already in the group adds itself to the group's next epoch."""
+    uid = ctx["user"]["user_id"]
+    _check_rate_limit("external_join", uid, max_hits=30, window_sec=60.0)
+    _decode_b64_any(payload.mls_commit_b64, "mls_commit_b64")
+    try:
+        res = e2ee_db.submit_mls_external_join_atomic(
+            group_id=group_id,
+            user_id=uid,
+            device_id=payload.device_id,
+            expected_epoch=payload.expected_epoch,
+            mls_commit_b64=payload.mls_commit_b64,
+        )
+    except PermissionError as pe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
+    except e2ee_db.EpochConflictError as ec:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": str(ec), "current_epoch": ec.current_epoch, "expected_epoch": ec.expected_epoch},
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
+    grp = e2ee_db.get_mls_group(group_id)
+    active_uids = list({m["user_id"] for m in (grp["members"] if grp else []) if m["status"] == "active"})
+    _schedule_ws_notify(
+        active_uids,
+        {"type": "group_commit", "group_id": group_id, "epoch": res["epoch"], "commit_type": "external_join"},
+    )
+    return {"success": True, "epoch": res["epoch"]}
 
 
 @router.post("/typing")

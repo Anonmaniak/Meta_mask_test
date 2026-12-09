@@ -29,6 +29,7 @@ import {
 import { subscribeE2EERealtime } from './services/e2eeRealtime';
 import { startNotifications } from './services/notificationStore';
 import { NotificationToast } from './components/NotificationBell';
+import { loadHistoryKeyFromDevice, unlockChatHistory } from './services/chatHistory';
 import { ensureLocalDeviceRegistered } from './services/deviceProvisioning';
 import {
   connectMemberPresenceWebSocket,
@@ -431,6 +432,22 @@ export const MainApp: React.FC = () => {
           }
         } catch (vaultErr) {
           console.warn('E2EE device vault background setup warning (non-fatal):', vaultErr);
+        }
+
+        // Chat history on every device: on a browser that does not have the history key yet, ask the
+        // wallet for one more (free) signature now, while the member is signing in anyway. Declining
+        // is fine: the chat screen offers "Unlock chat history" later.
+        if (membership.paid) {
+          try {
+            const uid = verified.user.user_id;
+            if (!(await loadHistoryKeyFromDevice(uid))) {
+              await unlockChatHistory(uid, walletAddress, (text) =>
+                window.ethereum.request({ method: 'personal_sign', params: [text, walletAddress] })
+              );
+            }
+          } catch (histErr) {
+            console.warn('Chat history unlock skipped (non-fatal):', histErr);
+          }
         }
       } catch (err: any) {
         enterAfterAuthRef.current = false;

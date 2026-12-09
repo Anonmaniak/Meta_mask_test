@@ -27,13 +27,15 @@ import chat_features_db
 import public_attachments_db
 import read_markers_db
 import support_db
+import history_backup_db
+import group_info_db
 
 
 def _ensure_module_tables() -> None:
     """Tables that these modules would otherwise create on the first request that needs them: create
     them now, before the app serves anything, so no request runs CREATE TABLE (and a burst of first
     requests on a fresh database cannot race to create the same table)."""
-    for module in (chat_features_db, read_markers_db, public_attachments_db, support_db):
+    for module in (chat_features_db, read_markers_db, public_attachments_db, support_db, history_backup_db, group_info_db):
         module.ensure_schema()
 
 

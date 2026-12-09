@@ -30,7 +30,13 @@ import {
   type ClientState,
 } from 'ts-mls/clientState.js';
 import { defaultClientConfig } from 'ts-mls/clientConfig.js';
-import { createCommit } from 'ts-mls/createCommit.js';
+import {
+  createCommit,
+  joinGroupExternal,
+  createGroupInfoWithExternalPubAndRatchetTree,
+} from 'ts-mls/createCommit.js';
+import { encodeGroupInfo, decodeGroupInfo, ratchetTreeFromExtension } from 'ts-mls/groupInfo.js';
+import type { RatchetTree } from 'ts-mls/ratchetTree.js';
 import { createApplicationMessage } from 'ts-mls/createMessage.js';
 import { processMessage } from 'ts-mls/processMessages.js';
 import { acceptAll } from 'ts-mls/incomingMessageAction.js';
@@ -564,7 +570,21 @@ export async function processIncomingMlsCommits(
       ) {
         throw new Error(`Unexpected MLS wireformat '${decodedMsg.wireformat}' for Commit`);
       }
+      const isExternalJoin =
+        decodedMsg.wireformat === 'mls_public_message' &&
+        decodedMsg.publicMessage.content.sender.senderType === 'new_member_commit';
+      const usersBefore = isExternalJoin
+        ? new Set(treeMemberIdentities(state.ratchetTree).map((m) => m.userId))
+        : null;
       const res = await processMessage(decodedMsg, state, emptyPskIndex, acceptAll, cs);
+      if (res.kind === 'newState' && usersBefore) {
+        // A device may only join this way for an account that is already in the group.
+        const before = new Set(treeMemberIdentities(state.ratchetTree).map((m) => `${m.userId}|${m.deviceId}`));
+        const joined = treeMemberIdentities(res.newState.ratchetTree).filter((m) => !before.has(`${m.userId}|${m.deviceId}`));
+        if (joined.some((m) => !usersBefore.has(m.userId))) {
+          throw new Error('Rejected an external group join by an account that is not in the group');
+        }
+      }
       if (res.kind === 'newState') {
         state = res.newState;
         if (state.groupActiveState.kind === 'removedFromGroup') {
@@ -657,6 +677,92 @@ export async function decryptMlsGroupMessage(
     const decodedText = new TextDecoder().decode(res.message);
     return JSON.parse(decodedText) as E2EEPlaintextEnvelope;
   });
+}
+
+/** `${userId}|${deviceId}` of every member leaf in a ratchet tree. */
+function treeMemberIdentities(tree: RatchetTree): Array<{ userId: string; deviceId: string }> {
+  const out: Array<{ userId: string; deviceId: string }> = [];
+  for (let nodeIdx = 0; nodeIdx < tree.length; nodeIdx++) {
+    const nIdx = toNodeIndex(nodeIdx);
+    if (!isLeaf(nIdx)) continue;
+    const node = tree[nodeIdx];
+    if (!node || node.nodeType !== 'leaf') continue;
+    const cred = node.leaf.credential;
+    if (cred.credentialType === 'basic') out.push(decodeMlsCredentialIdentity(cred.identity));
+  }
+  return out;
+}
+
+/** True when this device holds the group's MLS state (it can read and send in the group). */
+export async function hasLocalMlsGroupState(userId: string, serverGroupId: string): Promise<boolean> {
+  return Boolean(await loadMlsGroupVaultState(userId, serverGroupId));
+}
+
+/**
+ * The group's public GroupInfo for its current epoch (signed by this device, with the ratchet tree
+ * and the external_pub key). Published so the member's NEW devices can join by themselves; it holds
+ * no message keys. Null when this device is not in the group.
+ */
+export async function exportMlsGroupInfoB64(
+  userId: string,
+  serverGroupId: string
+): Promise<{ epoch: number; groupInfoB64: string } | null> {
+  return withMlsGroupLock(`${userId}:${serverGroupId}`, async () => {
+    let state: ClientState;
+    try {
+      state = await restoreClientState(userId, serverGroupId);
+    } catch {
+      return null;
+    }
+    if (state.groupActiveState.kind !== 'active') return null;
+    const cs = await getMlsCiphersuite();
+    const gi = await createGroupInfoWithExternalPubAndRatchetTree(state, [], cs);
+    return { epoch: Number(state.groupContext.epoch), groupInfoB64: bytesToBase64(encodeGroupInfo(gi)) };
+  });
+}
+
+/**
+ * This NEW device of a member who is already in the group adds itself (RFC 9420 external commit).
+ * Checks before joining: the GroupInfo signature (inside ts-mls) and that the account already has a
+ * device in the group, so a server cannot steer a device into a group its owner is not in.
+ */
+export async function buildMlsExternalJoinCommit(
+  userId: string,
+  deviceId: string,
+  serverGroupId: string,
+  groupInfoB64: string
+): Promise<{ expectedEpoch: number; mlsCommitB64: string; applyLocalCommit: () => Promise<number> }> {
+  const cs = await getMlsCiphersuite();
+  const decoded = decodeGroupInfo(base64ToBytes(groupInfoB64), 0);
+  if (!decoded) throw new Error('Malformed MLS GroupInfo');
+  const [groupInfo] = decoded;
+  const tree = ratchetTreeFromExtension(groupInfo);
+  if (!tree) throw new Error('GroupInfo has no ratchet tree');
+  if (!treeMemberIdentities(tree).some((m) => m.userId === userId)) {
+    throw new Error('This account has no device in this group yet');
+  }
+  const kp = await generateKeyPackage(
+    { credentialType: 'basic', identity: encodeMlsCredentialIdentity(userId, deviceId) },
+    defaultCapabilities(),
+    defaultLifetime,
+    [],
+    cs
+  );
+  const { publicMessage, newState } = await joinGroupExternal(groupInfo, kp.publicPackage, kp.privatePackage, false, cs);
+  const mlsCommitB64 = bytesToBase64(
+    encodeMlsMessage({ version: 'mls10', wireformat: 'mls_public_message', publicMessage })
+  );
+  const mlsGroupIdB64 = bytesToBase64(newState.groupContext.groupId);
+  return {
+    expectedEpoch: Number(groupInfo.groupContext.epoch),
+    mlsCommitB64,
+    async applyLocalCommit() {
+      return withMlsGroupLock(`${userId}:${serverGroupId}`, async () => {
+        await persistClientState(userId, serverGroupId, mlsGroupIdB64, newState);
+        return Number(newState.groupContext.epoch);
+      });
+    },
+  };
 }
 
 /**

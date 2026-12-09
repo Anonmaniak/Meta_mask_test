@@ -93,6 +93,8 @@ export interface E2EEGroupRecord {
     joined_epoch: number;
     removed_epoch: number | null;
   }>;
+  /** Epoch of the group's stored public GroupInfo (for members' new devices to join with); null if none. */
+  group_info_epoch?: number | null;
 }
 
 const SESSION_STORAGE_KEY = 'zyphra_e2ee_token';
@@ -1006,4 +1008,82 @@ export function connectE2EEWebSocket(onEvent: (evt: Record<string, any>) => void
       }
     },
   };
+}
+// ============================================================================
+// Chat history on every device (see services/chatHistory.ts). Only ciphertext goes to the server.
+// ============================================================================
+
+export interface WrappedHistoryKey {
+  key_id: string;
+  iv_b64: string;
+  wrapped_key_b64: string;
+}
+
+export interface HistoryBackupRow {
+  message_id: string;
+  key_id?: string;
+  iv_b64?: string;
+  ciphertext_b64?: string;
+}
+
+export async function fetchHistoryKeyState(
+  walletAddress: string
+): Promise<{ key: WrappedHistoryKey | null; existing_key_id: string | null }> {
+  return e2eeFetch(`/history/key?wallet_address=${encodeURIComponent(walletAddress)}`, { method: 'GET' });
+}
+
+export async function putHistoryKey(walletAddress: string, key: WrappedHistoryKey): Promise<void> {
+  await e2eeFetch('/history/key', {
+    method: 'PUT',
+    body: JSON.stringify({ wallet_address: walletAddress, ...key }),
+  });
+}
+
+export async function putHistoryBackups(
+  keyId: string,
+  items: Array<{ message_id: string; iv_b64: string; ciphertext_b64: string }>
+): Promise<{ stored: string[]; rejected: string[] }> {
+  return e2eeFetch('/history/put', { method: 'POST', body: JSON.stringify({ key_id: keyId, items }) });
+}
+
+export async function fetchHistoryBackups(
+  messageIds: string[],
+  idsOnly = false
+): Promise<{ items: HistoryBackupRow[] }> {
+  return e2eeFetch('/history/get', {
+    method: 'POST',
+    body: JSON.stringify({ message_ids: messageIds, ids_only: idsOnly }),
+  });
+}
+
+// ============================================================================
+// A member's new device joins their groups by itself (MLS external commit).
+// ============================================================================
+
+export async function fetchGroupInfo(groupId: string): Promise<{ group_id: string; epoch: number; group_info_b64: string }> {
+  return e2eeFetch(`/groups/${encodeURIComponent(groupId)}/group-info`, { method: 'GET' });
+}
+
+export async function putGroupInfo(
+  groupId: string,
+  deviceId: string,
+  epoch: number,
+  groupInfoB64: string
+): Promise<{ success: boolean; stored: boolean }> {
+  return e2eeFetch(`/groups/${encodeURIComponent(groupId)}/group-info`, {
+    method: 'PUT',
+    body: JSON.stringify({ device_id: deviceId, epoch, group_info_b64: groupInfoB64 }),
+  });
+}
+
+export async function submitExternalGroupJoin(
+  groupId: string,
+  deviceId: string,
+  expectedEpoch: number,
+  mlsCommitB64: string
+): Promise<{ success: boolean; epoch: number }> {
+  return e2eeFetch(`/groups/${encodeURIComponent(groupId)}/external-join`, {
+    method: 'POST',
+    body: JSON.stringify({ device_id: deviceId, expected_epoch: expectedEpoch, mls_commit_b64: mlsCommitB64 }),
+  });
 }

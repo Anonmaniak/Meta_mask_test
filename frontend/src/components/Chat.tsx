@@ -39,6 +39,18 @@ import {
   deleteVaultRecord,
 } from '../services/e2eeVault';
 import {
+  backfillHistory,
+  getHistoryState,
+  loadHistoryKeyFromDevice,
+  queueHistoryBackup,
+  restoreFromHistory,
+  subscribeHistoryState,
+  unlockChatHistory,
+  forgetActiveHistoryKey,
+  type HistoryState,
+} from '../services/chatHistory';
+import { publishGroupInfo, syncGroupDevices } from '../services/groupDeviceSync';
+import {
   OLM_PROTOCOL_ID,
   generateFreshLocalOlmDevice,
   markLocalPrekeysPublished,
@@ -270,6 +282,20 @@ interface ConversationSyncEntry {
   lastReceiptSeq: number;
   /** Goes up every time `msgs` changes, so the screen can tell whether it shows the latest list. */
   version?: number;
+}
+
+/** Keeps a readable copy on this device AND (encrypted under the member's history key) for their other devices. */
+async function saveAndBackup(userId: string, messageId: string, envelope: E2EEPlaintextEnvelope): Promise<void> {
+  await saveVaultDecryptedMessage(userId, messageId, envelope);
+  queueHistoryBackup(userId, messageId, envelope);
+}
+
+/** What an unreadable message says, depending on whether this device can use the chat history yet. */
+function unavailableText(isGroup: boolean): string {
+  const st = getHistoryState().status;
+  if (st === 'locked' || st === 'idle' || st === 'unlocking') return 'Unlock your chat history to read this message on this device.';
+  if (isGroup) return 'This message was sent before you joined, or is not synced yet.';
+  return 'Not synced yet. Open this chat once on the device you used then, and it appears here.';
 }
 
 /** Reads already-decrypted messages from the local vault in parallel (in batches), instead of one by one. */
@@ -908,6 +934,9 @@ export const Chat: React.FC<ChatProps> = ({
     [e2eeProfile, registerOpenedPeer, handleSelectChannelTab]
   );
 
+  // Set once loadActiveChannelMessages exists (it is defined further down).
+  const loadActiveRef = useRef<(() => Promise<void>) | null>(null);
+
   // Sync DM conversation list & MLS groups/welcomes (serialized & safe Welcome ACK)
   const syncSidebarLists = useCallback(async () => {
     if (!isVaultReadyForProfile || !e2eeProfile || !localDeviceId) return;
@@ -943,6 +972,14 @@ export const Chat: React.FC<ChatProps> = ({
 
         const grpRes = await fetchMyServerMlsGroups();
         setGroups(grpRes.groups);
+        // Groups on every device: join groups this (new) device is not in yet, and keep each group's
+        // public join information current for the member's other new devices. Runs in the background.
+        void syncGroupDevices(e2eeProfile.user_id, localDeviceId, grpRes.groups)
+          .then((joinedIds) => {
+            const cur = selectedGroupIdRef.current;
+            if (cur && joinedIds.includes(cur)) void loadActiveRef.current?.();
+          })
+          .catch(() => { });
         const pendingOpen = openGroupWhenReadyRef.current;
         const justAccepted = pendingOpen ? grpRes.groups.find((g) => g.group_id === pendingOpen.id) : undefined;
         // Not in a list fetched after the request (left or deleted): stop waiting for it.
@@ -1111,6 +1148,8 @@ export const Chat: React.FC<ChatProps> = ({
           if (needSecCheck) forceSecurityRefreshRef.current = false;
 
           let dmPreloaded = new Map<string, E2EEPlaintextEnvelope | null>();
+          // Messages this device can read: their history copies are checked (and uploaded if missing).
+          const dmReadable: Array<[string, E2EEPlaintextEnvelope]> = [];
           const resolveDm = async (rec: any) => {
             if (rec.deleted || rec.expired) {
               const setupCt = rec.device_ciphertexts?.[myDevId];
@@ -1138,12 +1177,13 @@ export const Chat: React.FC<ChatProps> = ({
                     devCt.message_type,
                     devCt.ciphertext_b64
                   );
-                  await saveVaultDecryptedMessage(myUserId, rec.message_id, cached);
+                  await saveAndBackup(myUserId, rec.message_id, cached);
                 } catch {
                   cached = null;
                 }
               }
             }
+            if (cached) dmReadable.push([rec.message_id, cached]);
             return cached;
           };
           const dmToDisplay = (rec: any, cached: E2EEPlaintextEnvelope | null): RichDisplayMessage => ({
@@ -1152,7 +1192,7 @@ export const Chat: React.FC<ChatProps> = ({
             channel: rec.conversation_id,
             localScope: dmScope,
             sender: rec.sender_user_id,
-            message: rec.deleted || rec.expired ? '' : cached ? cached.text : 'This message is not available on this device.',
+            message: rec.deleted || rec.expired ? '' : cached ? cached.text : unavailableText(false),
             attachments: cached?.attachments,
             replyTo: cleanReplyRef(cached?.reply_to),
             isEncrypted: true,
@@ -1222,6 +1262,22 @@ export const Chat: React.FC<ChatProps> = ({
               changed = true;
             }
           }
+          // Messages this device has no copy of (sent before it signed in): use the member's
+          // encrypted history, uploaded by whichever of their devices could read them.
+          const dmMissing = Object.keys(dmEntry.retry);
+          if (dmMissing.length) {
+            const restored = await restoreFromHistory<E2EEPlaintextEnvelope>(myUserId, dmMissing);
+            for (const [mid, env] of restored) {
+              const rec = dmEntry.retry[mid];
+              if (!rec) continue;
+              await saveVaultDecryptedMessage(myUserId, mid, env).catch(() => { });
+              delete dmEntry.retry[mid];
+              dmEntry.msgs = dmEntry.msgs.map((m) => (m.id === mid ? dmToDisplay(rec, env) : m));
+              changed = true;
+            }
+          }
+          if (dmReadable.length) void backfillHistory(myUserId, dmReadable);
+
           dmEntry.lastSeq = maxSeq;
           if (changed) dmEntry.version = (dmEntry.version || 0) + 1;
 
@@ -1313,6 +1369,7 @@ export const Chat: React.FC<ChatProps> = ({
 
           // Already-decrypted messages come from the local vault in parallel; only new ones are decrypted.
           const grpPreloaded = await preloadVaultPlaintexts(myUserId, newGrpMessages);
+          const grpReadable: Array<[string, E2EEPlaintextEnvelope]> = [];
           const resolveGrp = async (gm: any) => {
             if (gm.deleted) {
               await deleteVaultRecord(`dec_msg:${myUserId}:${gm.message_id}`).catch(() => { });
@@ -1324,11 +1381,12 @@ export const Chat: React.FC<ChatProps> = ({
             if (!cached) {
               try {
                 cached = await decryptMlsGroupMessage(myUserId, targetGroupId, gm.mls_ciphertext_b64);
-                await saveVaultDecryptedMessage(myUserId, gm.message_id, cached);
+                await saveAndBackup(myUserId, gm.message_id, cached);
               } catch {
                 cached = null;
               }
             }
+            if (cached) grpReadable.push([gm.message_id, cached]);
             return cached;
           };
           const grpToDisplay = (gm: any, cached: E2EEPlaintextEnvelope | null): RichDisplayMessage => ({
@@ -1341,7 +1399,7 @@ export const Chat: React.FC<ChatProps> = ({
               ? ''
               : cached
                 ? cached.text
-                : 'This message was sent before you joined, or is not available on this device.',
+                : unavailableText(true),
             attachments: cached?.attachments,
             replyTo: cleanReplyRef(cached?.reply_to),
             epoch: gm.epoch,
@@ -1374,6 +1432,20 @@ export const Chat: React.FC<ChatProps> = ({
               changed = true;
             }
           }
+          const grpMissing = Object.keys(grpEntry.retry);
+          if (grpMissing.length) {
+            const restored = await restoreFromHistory<E2EEPlaintextEnvelope>(myUserId, grpMissing);
+            for (const [mid, env] of restored) {
+              const gm = grpEntry.retry[mid];
+              if (!gm) continue;
+              await saveVaultDecryptedMessage(myUserId, mid, env).catch(() => { });
+              delete grpEntry.retry[mid];
+              grpEntry.msgs = grpEntry.msgs.map((m) => (m.id === mid ? grpToDisplay(gm, env) : m));
+              changed = true;
+            }
+          }
+          if (grpReadable.length) void backfillHistory(myUserId, grpReadable);
+
           grpEntry.lastSeq = grpMaxSeq;
           if (changed) grpEntry.version = (grpEntry.version || 0) + 1;
 
@@ -1411,6 +1483,58 @@ export const Chat: React.FC<ChatProps> = ({
     syncSidebarLists,
     mergeScopeMessages,
   ]);
+
+  loadActiveRef.current = loadActiveChannelMessages;
+
+  // ---- Chat history on every device (services/chatHistory.ts) ----
+  const [historyState, setHistoryState] = useState<HistoryState>(getHistoryState());
+  useEffect(() => subscribeHistoryState(setHistoryState), []);
+
+  // Use the key this browser already keeps (no wallet prompt). Without one, the bar below offers to unlock.
+  useEffect(() => {
+    if (!isVaultReadyForProfile || !myProfileUserId) return;
+    void loadHistoryKeyFromDevice(myProfileUserId).catch(() => { });
+  }, [isVaultReadyForProfile, myProfileUserId]);
+
+  useEffect(() => {
+    if (!e2eeProfile) forgetActiveHistoryKey();
+  }, [e2eeProfile]);
+
+  // Once history is usable, re-label unreadable messages and fetch their copies right away.
+  const historyStatus = historyState.userId === myProfileUserId ? historyState.status : 'idle';
+  useEffect(() => {
+    if (!myProfileUserId) return;
+    for (const [key, entry] of Object.entries(syncCacheRef.current)) {
+      if (!key.startsWith(`${myProfileUserId}|`)) continue;
+      const isGroup = key.includes('|groups|');
+      let touched = false;
+      entry.msgs = entry.msgs.map((m) => {
+        if (m.canDecrypt || m.deleted || m.expired || !entry.retry[m.id]) return m;
+        const text = unavailableText(isGroup);
+        if (m.message === text) return m;
+        touched = true;
+        return { ...m, message: text };
+      });
+      if (touched) entry.version = (entry.version || 0) + 1;
+    }
+    if (historyStatus === 'ready') void loadActiveChannelMessages();
+    else if (activeScopeRef.current) {
+      const cacheKey = `${myProfileUserId}|${localDeviceId}|${activeScopeRef.current}`;
+      const entry = syncCacheRef.current[cacheKey];
+      if (entry) setMessages(mergeScopeMessages([...entry.msgs], activeScopeRef.current));
+    }
+  }, [historyStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const handleUnlockHistory = useCallback(async () => {
+    if (!account || !myProfileUserId || historyBusy) return;
+    setHistoryBusy(true);
+    try {
+      await unlockChatHistory(myProfileUserId, account, (text) => signWalletAuthChallenge(account, text));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }, [account, myProfileUserId, historyBusy]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Polling is a safety net. New messages, commits, invitations and receipts arrive instantly over the
   // live connection, so while it is up we only re-check every 30 s; when it is down (or the server is
@@ -1737,7 +1861,7 @@ export const Chat: React.FC<ChatProps> = ({
         const targets = [...peerDevs.devices, ...ownAccount.devices.filter((d) => d.status === 'active')];
         if (!targets.length) throw new Error('This member has not signed in to chats yet.');
         const enc = await encryptOlmMultiDevicePayload(myUserId, envelope, targets, (uid, ids) => claimPeerOlmPrekeyBundles(uid, ids));
-        await saveVaultDecryptedMessage(myUserId, msgId, envelope);
+        await saveAndBackup(myUserId, msgId, envelope);
         await submitOlmDmCiphertext({
           message_id: msgId,
           recipient_user_id: peerId,
@@ -1944,6 +2068,7 @@ export const Chat: React.FC<ChatProps> = ({
           welcomes,
         });
         await built.applyLocalCommit();
+        void publishGroupInfo(e2eeProfile.user_id, localDeviceId, groupId);
         setSelectedGroup(res.group);
         await syncSidebarLists();
         await loadActiveChannelMessages();
@@ -2276,7 +2401,7 @@ export const Chat: React.FC<ChatProps> = ({
     const attemptSend = async () => {
       // Encrypted afresh on every attempt, with the group state as it is now (after a resync).
       const mlsEncrypted = await encryptMlsGroupMessage(myUserId, groupId, plainEnvelope);
-      await saveVaultDecryptedMessage(myUserId, msgId, plainEnvelope);
+      await saveAndBackup(myUserId, msgId, plainEnvelope);
       await submitServerMlsGroupMessage(groupId, {
         message_id: msgId,
         sender_device_id: devId,
@@ -2455,7 +2580,7 @@ export const Chat: React.FC<ChatProps> = ({
             );
 
             // Save our own readable copy first so the sender's view never races the server round trip.
-            await saveVaultDecryptedMessage(myUserId, msgId, plainEnvelope);
+            await saveAndBackup(myUserId, msgId, plainEnvelope);
             if (recentlySentIdsRef.current.size > 200) recentlySentIdsRef.current.clear();
             recentlySentIdsRef.current.add(msgId);
             await submitOlmDmCiphertext({
@@ -2621,7 +2746,7 @@ export const Chat: React.FC<ChatProps> = ({
               targetDevices,
               (uid, devIds) => claimPeerOlmPrekeyBundles(uid, devIds)
             );
-            await saveVaultDecryptedMessage(myUserId, retryMsgId, freshPlain);
+            await saveAndBackup(myUserId, retryMsgId, freshPlain);
             await submitOlmDmCiphertext({
               message_id: retryMsgId,
               recipient_user_id: targetId,
@@ -3674,6 +3799,32 @@ export const Chat: React.FC<ChatProps> = ({
                       )}
                     </div>
                   )}
+
+                {/* Chat history on this device: one wallet signature, once per device */}
+                {isVaultReadyForProfile && historyStatus !== 'ready' && historyStatus !== 'idle' && (
+                  <div className="chat-extras-bar">
+                    <div className="chat-extras-row" role="status">
+                      <span className="chat-chip" style={{ whiteSpace: 'normal' }}>
+                        {historyStatus === 'other_wallet'
+                          ? 'Your chat history is locked to another wallet linked to this account. Sign in once with that wallet on this device to open it.'
+                          : historyStatus === 'error'
+                            ? historyState.error || 'Could not unlock your chat history.'
+                            : 'Sign once with your wallet to read your full chat history on this device. It is free and is not a transaction.'}
+                      </span>
+                      {historyStatus !== 'other_wallet' && (
+                        <button
+                          type="button"
+                          className="btn-outline"
+                          style={{ padding: '6px 12px', fontSize: '0.86rem', whiteSpace: 'nowrap' }}
+                          disabled={historyBusy || historyStatus === 'unlocking' || !account}
+                          onClick={() => void handleUnlockHistory()}
+                        >
+                          {historyBusy || historyStatus === 'unlocking' ? 'Waiting for wallet…' : historyStatus === 'error' ? 'Try again' : 'Unlock chat history'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* Message Stream */}
                 <div className="chat-stream-body" ref={chatBodyRef}>

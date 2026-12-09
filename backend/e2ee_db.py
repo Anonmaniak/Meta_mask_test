@@ -3305,6 +3305,101 @@ def _added_member_status(am: Dict[str, Any]) -> str:
 
 
 @auth_cache.invalidates_auth_cache(namespaces=('group', 'user_groups'))
+def submit_mls_external_join_atomic(
+    group_id: str,
+    user_id: str,
+    device_id: str,
+    expected_epoch: int,
+    mls_commit_b64: str,
+) -> Dict[str, Any]:
+    """
+    A NEW device of a member who is already active in the group adds itself (MLS external commit,
+    RFC 9420 section 12.4.3.2), so a member who signs in on another phone or browser gets their groups
+    without anyone else having to be online. Only allowed when:
+    - `user_id` already has an ACTIVE membership row in the group (a new device, never a new person),
+    - `device_id` is an active device owned by `user_id`,
+    - `expected_epoch` is the group's current epoch (otherwise EpochConflictError).
+    The device becomes an active member from the new epoch (no earlier MLS keys).
+    """
+    _ready()
+    commit_id = f"cmt_{secrets.token_hex(12)}"
+    bucket = coarse_timestamp_iso()
+    new_epoch = expected_epoch + 1
+
+    def run(cur: Any, ph: str) -> None:
+        cur.execute(f"SELECT current_epoch FROM chat_groups WHERE group_id = {ph}" + (" FOR UPDATE" if ph == "%s" else ""), (group_id,))
+        g_row = cur.fetchone()
+        if not g_row:
+            raise ValueError("Group not found")
+        cur_epoch = int(g_row["current_epoch"])
+        cur.execute(
+            f"SELECT 1 FROM chat_group_members WHERE group_id = {ph} AND user_id = {ph} AND status = 'active' LIMIT 1",
+            (group_id, user_id),
+        )
+        if not cur.fetchone():
+            raise PermissionError("Only a member who is already in this group can add a new device of theirs")
+        cur.execute(f"SELECT user_id, status FROM chat_devices WHERE device_id = {ph}", (device_id,))
+        d_row = cur.fetchone()
+        if not d_row or d_row["user_id"] != user_id or d_row["status"] != "active":
+            raise PermissionError("This device is not an active device of this account")
+        if cur_epoch != expected_epoch:
+            raise EpochConflictError(current_epoch=cur_epoch, expected_epoch=expected_epoch)
+        cur.execute(
+            f"""
+            INSERT INTO chat_group_commits (
+                commit_id, group_id, epoch, committer_user_id, committer_device_id,
+                commit_type, mls_commit_b64, ratchet_tree_b64, created_bucket
+            ) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, 'external_join', {ph}, NULL, {ph})
+            """,
+            (commit_id, group_id, new_epoch, user_id, device_id, mls_commit_b64, bucket),
+        )
+        # Same role as the member's other devices.
+        cur.execute(
+            f"SELECT role FROM chat_group_members WHERE group_id = {ph} AND user_id = {ph} AND status = 'active' LIMIT 1",
+            (group_id, user_id),
+        )
+        role = (cur.fetchone() or {"role": "member"})["role"] or "member"
+        cur.execute(
+            f"""
+            INSERT INTO chat_group_members (
+                group_id, user_id, device_id, role, leaf_index,
+                status, joined_epoch, removed_epoch, updated_bucket
+            ) VALUES ({ph}, {ph}, {ph}, {ph}, NULL, 'active', {ph}, NULL, {ph})
+            ON CONFLICT (group_id, user_id, device_id) DO UPDATE SET
+                status = 'active', role = EXCLUDED.role, joined_epoch = EXCLUDED.joined_epoch,
+                removed_epoch = NULL, updated_bucket = EXCLUDED.updated_bucket
+            """,
+            (group_id, user_id, device_id, role, new_epoch, bucket),
+        )
+        cur.execute(
+            f"UPDATE chat_groups SET current_epoch = {ph}, updated_bucket = {ph} WHERE group_id = {ph}",
+            (new_epoch, bucket, group_id),
+        )
+
+    if _is_pg():
+        conn = chat_db._pg_pool.getconn()
+        try:
+            with conn.cursor(cursor_factory=chat_db.RealDictCursor) as cur:
+                run(cur, "%s")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            chat_db._pg_pool.putconn(conn)
+    else:
+        with chat_db._sqlite_lock:
+            cur = chat_db._sqlite_conn.cursor()
+            try:
+                run(cur, "?")
+                chat_db._sqlite_conn.commit()
+            except Exception:
+                chat_db._sqlite_conn.rollback()
+                raise
+    return {"commit_id": commit_id, "epoch": new_epoch}
+
+
+@auth_cache.invalidates_auth_cache(namespaces=('group', 'user_groups'))
 def submit_mls_commit_atomic(
     group_id: str,
     committer_user_id: str,

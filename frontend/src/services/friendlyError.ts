@@ -25,6 +25,9 @@ export function friendlyError(err: unknown, fallback: string): string {
     if (/failed to fetch|networkerror/i.test(msg)) {
       return 'Could not reach the server. Check your internet connection and try again.';
     }
+    if (/no local mls group state/i.test(msg)) {
+      return 'This group is still being set up on this device. Try again in a few seconds.';
+    }
     return fallback;
   }
   return msg;
