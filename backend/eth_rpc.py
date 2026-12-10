@@ -1,11 +1,30 @@
 """
-Read-Only Ethereum RPC Payment Verification Service (Mainnet & Sepolia).
+Read-Only Ethereum RPC Payment Verification Service.
+
+Payment network
+---------------
+This server takes payments on exactly ONE network, fixed by its trusted deployment environment.
+It never comes from an admin setting, the database or the browser:
+
+- Production (``RENDER`` set, or ``ENVIRONMENT=production``), without ``ALLOW_TESTNET_PAYMENTS``:
+  Ethereum Mainnet, chain id 1.
+- Staging (``ALLOW_TESTNET_PAYMENTS=true``) and local development: Sepolia, chain id 11155111.
+
+RPC endpoints (exactly two settings)
+------------------------------------
+- ``RPC_URL``           primary endpoint for that network (Mainnet in production, Sepolia on staging).
+- ``RPC_URL_FALLBACK``  second Ethereum Mainnet endpoint. Used ONLY when the network is Mainnet and the
+                        primary is unreachable or unhealthy. Never used for Sepolia, whatever it holds.
+
+Each endpoint is asked which chain it serves (``eth_chainId``) before it is used. An endpoint serving
+another chain is never used, and when no endpoint can be verified the check fails closed
+(``EthereumRpcUnavailableError``). URLs carry provider API keys, so they never appear in logs, errors
+or API responses: endpoints are named by their setting (``RPC_URL`` / ``RPC_URL_FALLBACK``) only.
 
 Security Guarantees:
 - Zero server-side private keys (no signing or escrow wallet on backend).
 - Membership payments are verified from the transaction receipt on-chain (status, recipient, sender,
   amount, chain, confirmations); the browser's word is never trusted.
-- Web3 HTTPProvider with automatic Mainnet fallback and clean timeout/error handling.
 """
 
 import os
@@ -14,10 +33,24 @@ import sys
 import threading
 import time
 import logging
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, Iterator, List, Sequence, Tuple
 from web3 import Web3
+from web3.exceptions import TransactionNotFound
 
 logger = logging.getLogger("zyphra.eth_rpc")
+
+MAINNET_CHAIN_ID = 1
+SEPOLIA_CHAIN_ID = 11155111
+NETWORK_NAMES = {MAINNET_CHAIN_ID: "mainnet", SEPOLIA_CHAIN_ID: "sepolia"}
+
+# The two (and only two) RPC settings, by endpoint name.
+ENDPOINT_ENV_VARS = {"primary": "RPC_URL", "fallback": "RPC_URL_FALLBACK"}
+
+RPC_TIMEOUT_SECS = 10
+# After an endpoint fails, it is tried after the others for this long, so payments go straight to the
+# Mainnet fallback instead of waiting for a dead primary to time out on every request. It is still
+# tried (last): a mark never makes the service "unavailable" on its own.
+RPC_ENDPOINT_RETRY_SECS = 30.0
 
 
 def is_test_environment() -> bool:
@@ -34,87 +67,98 @@ def is_test_environment() -> bool:
 
 
 class EthereumRpcUnavailableError(RuntimeError):
-    """Raised when no configured Ethereum RPC endpoint can serve a balance query."""
+    """No verified RPC endpoint of this server's payment network could answer.
+
+    The message is safe to log and to show an admin: it names settings, never URLs."""
 
 
+class _EndpointQueryError(Exception):
+    """An endpoint failed in the middle of a verification (timeout, connection reset, bad answer)."""
+
+
+# ---------------------------------------------------------------------------
+# The payment network: from the deployment environment only
+# ---------------------------------------------------------------------------
+def testnet_payments_allowed() -> bool:
+    """Does this server take Sepolia (free test ETH) payments instead of Mainnet?
+
+    Development: yes. Production (RENDER, or ENVIRONMENT=production): no, unless it is a staging server
+    that says so with ALLOW_TESTNET_PAYMENTS=true."""
+    import origin_policy  # same production rule as CORS / WebSockets (RENDER or ENVIRONMENT)
+
+    if not origin_policy.is_production_env():
+        return True
+    return os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes")
+
+
+def expected_chain_id() -> int:
+    """The one chain id this server verifies payments on (1 = Mainnet, 11155111 = Sepolia).
+
+    Read from the server's environment on every call (cheap, no I/O). Never from the database, an admin
+    setting or anything the browser sends."""
+    return SEPOLIA_CHAIN_ID if testnet_payments_allowed() else MAINNET_CHAIN_ID
+
+
+def network_name(chain_id: int) -> str:
+    return NETWORK_NAMES.get(int(chain_id), f"chain {chain_id}")
+
+
+def _endpoint_names(chain_id: int) -> Tuple[str, ...]:
+    """Primary first. The fallback exists for Ethereum Mainnet only: never for Sepolia."""
+    return ("primary", "fallback") if int(chain_id) == MAINNET_CHAIN_ID else ("primary",)
+
+
+def _url_configured(name: str) -> bool:
+    return bool((os.getenv(ENDPOINT_ENV_VARS[name]) or "").strip())
+
+
+# ---------------------------------------------------------------------------
+# Providers
+# ---------------------------------------------------------------------------
 def _init_provider(url: Optional[str]) -> Optional[Web3]:
     if is_test_environment():
         return None
     cleaned = (url or "").strip()
     if not cleaned:
         return None
-    return Web3(Web3.HTTPProvider(cleaned, request_kwargs={"timeout": 10}))
+    return Web3(Web3.HTTPProvider(cleaned, request_kwargs={"timeout": RPC_TIMEOUT_SECS}))
 
 
-def _providers() -> Dict[str, Optional[Web3]]:
-    return {
-        "mainnet_primary": _init_provider(os.getenv("RPC_URL_MAINNET")),
-        "mainnet_fallback": _init_provider(os.getenv("RPC_URL_MAINNET_FALLBACK")),
-        "sepolia": _init_provider(os.getenv("RPC_URL_SEPOLIA")),
-        "legacy": _init_provider(os.getenv("RPC_URL")),
-    }
+def _providers(names: Sequence[str] = ("primary", "fallback")) -> Dict[str, Optional[Web3]]:
+    """Web3 clients for the named endpoints (no network I/O; only the endpoints asked for are built)."""
+    return {name: _init_provider(os.getenv(ENDPOINT_ENV_VARS[name])) for name in names}
 
 
-def get_w3_with_source(target_chain_id: int = 1) -> Tuple[Web3, str]:
-    """
-    Returns `(w3, rpc_source_label)` for the requested EVM `target_chain_id`.
-    Supports Ethereum Mainnet (1) with automatic fallback and Sepolia Testnet (11155111).
-    """
-    cid = int(target_chain_id or 1)
-    provs = _providers()
-
-    if cid == 1:
-        candidates = [
-            ("mainnet_primary", provs["mainnet_primary"]),
-            ("mainnet_fallback", provs["mainnet_fallback"]),
-            ("legacy_rpc", provs["legacy"]),
-        ]
-    elif cid == 11155111:
-        candidates = [
-            ("sepolia_rpc", provs["sepolia"]),
-            ("legacy_rpc", provs["legacy"]),
-        ]
-    else:
-        candidates = [
-            ("legacy_rpc", provs["legacy"]),
-            ("mainnet_primary", provs["mainnet_primary"]),
-            ("sepolia_rpc", provs["sepolia"]),
-        ]
-
-    last_err: Optional[Exception] = None
-    for source_name, w3 in candidates:
-        if w3 is None:
-            continue
-        try:
-            if not w3.is_connected():
-                continue
-        except Exception as exc:
-            last_err = exc
-            continue
-        if cid in (1, 11155111):
-            # The endpoint must really serve the requested network. A Sepolia URL pasted into
-            # RPC_URL_MAINNET (or a Sepolia RPC_URL used as the Mainnet fallback) would otherwise
-            # verify free test-network transactions as real Mainnet payments.
-            served = _endpoint_chain_id(source_name, w3)
-            if served != cid:
-                last_err = RuntimeError(f"{source_name} serves chain {served}, not {cid}")
-                _log_wrong_network(source_name, served, cid)
-                continue
-        return w3, source_name
-
-    detail = f" ({last_err})" if last_err else ""
-    raise EthereumRpcUnavailableError(
-        f"No active Ethereum RPC provider available for chain_id={cid}{detail}"
-    )
+def _endpoint_key(name: str, w3: Web3) -> str:
+    """In-memory cache key. Holds the URL but is never logged or returned."""
+    return f"{name}|{getattr(getattr(w3, 'provider', None), 'endpoint_uri', '')}"
 
 
 _endpoint_chain_cache: Dict[str, int] = {}
 _wrong_network_logged: set = set()
+_endpoint_down_until: Dict[str, float] = {}
+_endpoint_state_lock = threading.Lock()
+
+
+def _mark_endpoint_down(key: str) -> None:
+    with _endpoint_state_lock:
+        _endpoint_down_until[key] = time.monotonic() + RPC_ENDPOINT_RETRY_SECS
+
+
+def _mark_endpoint_up(key: str) -> None:
+    with _endpoint_state_lock:
+        _endpoint_down_until.pop(key, None)
+
+
+def _is_marked_down(key: str) -> bool:
+    with _endpoint_state_lock:
+        until = _endpoint_down_until.get(key)
+    return until is not None and until > time.monotonic()
 
 
 def _endpoint_chain_id(source_name: str, w3: Web3) -> Optional[int]:
     """The chain id the endpoint reports (eth_chainId), remembered per endpoint. None if unknown."""
-    key = f"{source_name}|{getattr(getattr(w3, 'provider', None), 'endpoint_uri', '')}"
+    key = _endpoint_key(source_name, w3)
     if key in _endpoint_chain_cache:
         return _endpoint_chain_cache[key]
     try:
@@ -131,53 +175,135 @@ def _log_wrong_network(source_name: str, served: Optional[int], wanted: int) -> 
     if marker in _wrong_network_logged:
         return
     _wrong_network_logged.add(marker)
-    logger.error("[CONFIG] Ethereum RPC %s answers for chain %s, but chain %s was needed: it is not "
-                 "used for these payments. Check the RPC_URL_* settings.", source_name, served, wanted)
+    logger.error("[CONFIG] Ethereum RPC %s answers for chain %s, but this server takes payments on chain %s "
+                 "(%s): it is not used. Check %s.", ENDPOINT_ENV_VARS.get(source_name, source_name), served,
+                 wanted, network_name(wanted), ENDPOINT_ENV_VARS.get(source_name, source_name))
 
 
-def get_w3(target_chain_id: int = 1) -> Web3:
+def _check_endpoint(name: str, w3: Web3, chain_id: int) -> Optional[str]:
+    """None when the endpoint is reachable AND serves `chain_id`; otherwise a short, URL-free reason."""
+    key = _endpoint_key(name, w3)
+    try:
+        if not w3.is_connected():
+            _mark_endpoint_down(key)
+            return "not reachable"
+    except Exception as exc:
+        _mark_endpoint_down(key)
+        return f"not reachable ({type(exc).__name__})"
+    served = _endpoint_chain_id(name, w3)
+    if served is None:
+        _mark_endpoint_down(key)
+        return "chain id could not be read"
+    if served != chain_id:
+        _log_wrong_network(name, served, chain_id)
+        return f"serves chain {served}, not {chain_id}"
+    return None
+
+
+def _require_expected_chain(target_chain_id: Optional[int]) -> int:
+    """The chain to query: always this server's payment network. Asking for any other chain fails
+    (there is no cross-network fallback, in either direction)."""
+    expected = expected_chain_id()
+    cid = expected if target_chain_id is None else int(target_chain_id)
+    if cid != expected:
+        raise EthereumRpcUnavailableError(
+            f"This server verifies payments on {network_name(expected)} (chain {expected}) only, "
+            f"not chain {cid}."
+        )
+    return cid
+
+
+def _iter_usable_endpoints(chain_id: int, reasons: List[str]) -> Iterator[Tuple[Web3, str, str]]:
+    """Yields (w3, source_label, cache_key) for each endpoint that is reachable and serves `chain_id`:
+    RPC_URL first, then (Mainnet only) RPC_URL_FALLBACK. Endpoints that failed recently go last.
+    Each endpoint is checked only when reached, so a healthy primary costs no fallback request.
+    Every skipped endpoint adds a URL-free reason to `reasons`."""
+    names = _endpoint_names(chain_id)
+    provs = _providers(names)
+    entries: List[Tuple[str, Web3]] = []
+    for name in names:
+        w3 = provs.get(name)
+        if w3 is None:
+            reasons.append(f"{ENDPOINT_ENV_VARS[name]} not configured")
+        else:
+            entries.append((name, w3))
+    entries.sort(key=lambda e: _is_marked_down(_endpoint_key(e[0], e[1])))  # stable: primary stays first
+    for name, w3 in entries:
+        problem = _check_endpoint(name, w3, chain_id)
+        if problem:
+            reasons.append(f"{ENDPOINT_ENV_VARS[name]} {problem}")
+            continue
+        yield w3, f"rpc_{name}", _endpoint_key(name, w3)
+
+
+def _unavailable(chain_id: int, reasons: List[str]) -> EthereumRpcUnavailableError:
+    detail = "; ".join(reasons) if reasons else "no endpoint configured"
+    return EthereumRpcUnavailableError(
+        f"No verified Ethereum RPC endpoint for {network_name(chain_id)} (chain {chain_id}): {detail}"
+    )
+
+
+def get_w3_with_source(target_chain_id: Optional[int] = None) -> Tuple[Web3, str]:
+    """
+    Returns `(w3, rpc_source_label)` for this server's payment network: RPC_URL, or for Mainnet
+    RPC_URL_FALLBACK when the primary is down. `target_chain_id` must be that network (or None).
+    Raises EthereumRpcUnavailableError when no endpoint can be verified (fail closed).
+    """
+    cid = _require_expected_chain(target_chain_id)
+    reasons: List[str] = []
+    for w3, source, _key in _iter_usable_endpoints(cid, reasons):
+        return w3, source
+    raise _unavailable(cid, reasons)
+
+
+def get_w3(target_chain_id: Optional[int] = None) -> Web3:
     w3, _ = get_w3_with_source(target_chain_id)
     return w3
 
 
-def get_rpc_health_status() -> Dict[str, Any]:
-    """Live probe of every configured RPC (slow: up to 10 s per provider). Prefer the
-    cached variant below from request handlers."""
-    if is_test_environment():
-        return {
-            "mainnet": {"configured": True, "connected": True},
-            "sepolia": {"configured": True, "connected": True},
-        }
-
-    provs = _providers()
-    mainnet_configured = bool(
-        provs["mainnet_primary"] or provs["mainnet_fallback"] or provs["legacy"]
-    )
-    sepolia_configured = bool(provs["sepolia"] or provs["legacy"])
-
-    mainnet_connected = False
-    sepolia_connected = False
-    if mainnet_configured:
-        try:
-            mainnet_connected = get_w3(1).is_connected()
-        except Exception:
-            mainnet_connected = False
-    if sepolia_configured:
-        try:
-            sepolia_connected = get_w3(11155111).is_connected()
-        except Exception:
-            sepolia_connected = False
-
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+def _health_shape(chain_id: int, primary: Dict[str, Any], fallback: Dict[str, Any]) -> Dict[str, Any]:
+    connected = bool(primary.get("connected")) or (bool(fallback.get("enabled")) and bool(fallback.get("connected")))
     return {
-        "mainnet": {
-            "configured": mainnet_configured,
-            "connected": mainnet_connected,
-        },
-        "sepolia": {
-            "configured": sepolia_configured,
-            "connected": sepolia_connected,
-        },
+        "network": network_name(chain_id),
+        "chain_id": chain_id,
+        "configured": bool(primary.get("configured")),
+        "connected": connected,
+        "primary": primary,
+        "fallback": fallback,
     }
+
+
+def _probe_endpoint(name: str, w3: Optional[Web3], chain_id: int) -> Dict[str, Any]:
+    if w3 is None:
+        return {"configured": False, "connected": False}
+    problem = _check_endpoint(name, w3, chain_id)
+    return {"configured": True, "connected": problem is None, "issue": problem}
+
+
+def get_rpc_health_status() -> Dict[str, Any]:
+    """Live probe of this server's payment-network endpoints (slow: up to RPC_TIMEOUT_SECS each).
+    Prefer the cached variants below from request handlers. The Mainnet fallback is probed only when
+    the network is Mainnet. Contains no URL."""
+    cid = expected_chain_id()
+    fallback_enabled = cid == MAINNET_CHAIN_ID
+    if is_test_environment():
+        return _health_shape(
+            cid,
+            {"configured": True, "connected": True},
+            {"enabled": fallback_enabled, "configured": fallback_enabled, "connected": fallback_enabled},
+        )
+
+    provs = _providers(_endpoint_names(cid))
+    primary = _probe_endpoint("primary", provs.get("primary"), cid)
+    if fallback_enabled:
+        fallback = {"enabled": True, **_probe_endpoint("fallback", provs.get("fallback"), cid)}
+    else:
+        # Sepolia: the fallback is never contacted (it is a Mainnet endpoint).
+        fallback = {"enabled": False, "configured": _url_configured("fallback"), "connected": False}
+    return _health_shape(cid, primary, fallback)
 
 
 # ---------------------------------------------------------------------------
@@ -204,18 +330,15 @@ def _configured_only_status() -> Dict[str, Any]:
     """Cheap placeholder used before the first probe finishes (no network I/O)."""
     if is_test_environment():
         return get_rpc_health_status()
-    mainnet_configured = bool(
-        (os.getenv("RPC_URL_MAINNET") or "").strip()
-        or (os.getenv("RPC_URL_MAINNET_FALLBACK") or "").strip()
-        or (os.getenv("RPC_URL") or "").strip()
+    cid = expected_chain_id()
+    fallback_enabled = cid == MAINNET_CHAIN_ID
+    status = _health_shape(
+        cid,
+        {"configured": _url_configured("primary"), "connected": False},
+        {"enabled": fallback_enabled, "configured": _url_configured("fallback"), "connected": False},
     )
-    sepolia_configured = bool(
-        (os.getenv("RPC_URL_SEPOLIA") or "").strip() or (os.getenv("RPC_URL") or "").strip()
-    )
-    return {
-        "mainnet": {"configured": mainnet_configured, "connected": False, "checking": True},
-        "sepolia": {"configured": sepolia_configured, "connected": False, "checking": True},
-    }
+    status["checking"] = True
+    return status
 
 
 def get_cached_rpc_health_status(block_if_empty: bool = False) -> Dict[str, Any]:
@@ -255,6 +378,9 @@ def peek_rpc_health_status() -> Dict[str, Any]:
     return cached if cached is not None else _configured_only_status()
 
 
+# ---------------------------------------------------------------------------
+# Payment verification
+# ---------------------------------------------------------------------------
 def _mainnet_confirmations() -> int:
     """Blocks a Mainnet payment must be buried under before it counts (1 = the block itself)."""
     try:
@@ -263,9 +389,21 @@ def _mainnet_confirmations() -> int:
         return 3
 
 
+def _tx_chain_mismatch(tx: Any, cid: int) -> Optional[int]:
+    """The chain id the transaction itself was signed for (EIP-155), when it is not `cid`."""
+    raw = tx.get("chainId") if hasattr(tx, "get") else None
+    if raw is None:
+        return None  # legacy pre-EIP-155 transaction: the endpoint's verified chain decides
+    try:
+        signed_for = int(raw, 16) if isinstance(raw, str) else int(raw)
+    except (TypeError, ValueError):
+        return -1
+    return signed_for if signed_for != cid else None
+
+
 def verify_onchain_payment_transaction(
     tx_hash: str,
-    chain_id: int = 1,
+    chain_id: Optional[int] = None,
     expected_sender: Optional[str] = None,
     expected_recipient: Optional[str] = None,
     allowed_chain_ids: Optional[List[int]] = None,
@@ -273,15 +411,19 @@ def verify_onchain_payment_transaction(
     allowed_recipients: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Authoritatively queries the configured Ethereum RPC node to verify a transaction.
+    Authoritatively queries this server's payment-network RPC endpoint to verify a transaction.
     Returns authoritative payment verification details without trusting client input.
 
     Enforces all of:
+    - the transaction's chain is this server's payment network (from the environment), and is among
+      `allowed_chain_ids` when given,
+    - the endpoint really serves that chain (eth_chainId),
     - on-chain transaction success (status == 1),
     - sender matches expected authenticated user wallet,
     - recipient matches server-controlled authorized payment destination,
-    - network chain_id is among allowed chains.
-    Fails closed if the expected authorized recipient is missing or invalid.
+    - Mainnet confirmations.
+    Fails closed if the expected authorized recipient is missing or invalid, or if no endpoint of the
+    payment network can be verified (EthereumRpcUnavailableError).
     """
     raw_hash = (tx_hash or "").strip()
     if not re.match(r"^0x[a-fA-F0-9]{64}$", raw_hash):
@@ -312,100 +454,122 @@ def verify_onchain_payment_transaction(
         if extra and Web3.is_address(extra):
             sender_ok.add(str(extra).lower())
 
-    cid = int(chain_id or 1)
-    allowed = list(allowed_chain_ids) if allowed_chain_ids is not None else [1, 11155111]
-    if cid not in allowed:
+    # The network comes from the server environment. A caller (or the browser behind it) asking for
+    # another chain is refused here, independently of the routes' own check.
+    expected = expected_chain_id()
+    cid = int(chain_id) if chain_id else expected
+    allowed = [int(c) for c in allowed_chain_ids] if allowed_chain_ids is not None else [expected]
+    if cid != expected or cid not in allowed:
         return {
             "verified": False,
             "status": "failed",
-            "reason": f"Transaction chain {cid} is not an allowed payment network (allowed: {allowed})",
+            "reason": (f"Transaction chain {cid} is not this server's payment network "
+                       f"({network_name(expected)}, chain {expected})"),
             "transaction_reference": raw_hash,
             "chain_id": cid,
             "verification_source": "ethereum_rpc",
         }
 
-    w3, rpc_source = get_w3_with_source(cid)
-
-    try:
-        # Check receipt first for confirmation and status
-        receipt = None
+    reasons: List[str] = []
+    for w3, rpc_source, key in _iter_usable_endpoints(cid, reasons):
         try:
-            receipt = w3.eth.get_transaction_receipt(raw_hash)
-        except Exception:
-            receipt = None
+            result = _verify_on_endpoint(
+                w3, rpc_source, raw_hash, cid,
+                sender_ok, recipient_ok, norm_expected_sender, norm_expected_recipient,
+            )
+        except _EndpointQueryError as exc:
+            # The endpoint answered eth_chainId but failed during the lookup: try the next one
+            # (the Mainnet fallback), never an endpoint of another network.
+            _mark_endpoint_down(key)
+            reasons.append(f"{rpc_source} query failed ({exc})")
+            logger.warning("[RPC] %s failed while verifying %s (%s); trying the next endpoint",
+                           rpc_source, raw_hash, exc)
+            continue
+        _mark_endpoint_up(key)
+        return result
+    raise _unavailable(cid, reasons)
 
-        if receipt is None:
+
+def _verify_on_endpoint(
+    w3: Web3,
+    rpc_source: str,
+    raw_hash: str,
+    cid: int,
+    sender_ok: set,
+    recipient_ok: set,
+    norm_expected_sender: Optional[str],
+    norm_expected_recipient: str,
+) -> Dict[str, Any]:
+    """One complete verification against ONE endpoint (so receipt, transaction and head block all come
+    from the same node). Raises _EndpointQueryError when the endpoint fails mid-way."""
+    try:
+        return _verify_on_endpoint_inner(
+            w3, rpc_source, raw_hash, cid, sender_ok, recipient_ok, norm_expected_sender, norm_expected_recipient
+        )
+    except _EndpointQueryError:
+        raise
+    except Exception as exc:
+        # Only the exception class: its text can contain the endpoint URL (and API key).
+        raise _EndpointQueryError(type(exc).__name__) from exc
+
+
+def _verify_on_endpoint_inner(
+    w3: Web3,
+    rpc_source: str,
+    raw_hash: str,
+    cid: int,
+    sender_ok: set,
+    recipient_ok: set,
+    norm_expected_sender: Optional[str],
+    norm_expected_recipient: str,
+) -> Dict[str, Any]:
+    network_label = "sepolia" if cid == SEPOLIA_CHAIN_ID else "ethereum"
+
+    def _wrong_chain(signed_for: int, sender: Optional[str], recipient: Optional[str]) -> Dict[str, Any]:
+        return {
+            "verified": False,
+            "status": "failed",
+            "reason": f"Transaction was signed for chain {signed_for}, not {cid}",
+            "transaction_reference": raw_hash,
+            "wallet_address": sender,
+            "recipient_address": recipient,
+            "chain_id": cid,
+            "verification_source": rpc_source,
+        }
+
+    # Check receipt first for confirmation and status. "Not found" is an answer (not mined yet);
+    # any other error is an endpoint failure and moves on to the next endpoint.
+    try:
+        receipt = w3.eth.get_transaction_receipt(raw_hash)
+    except TransactionNotFound:
+        receipt = None
+
+    if receipt is None:
+        try:
+            tx = w3.eth.get_transaction(raw_hash)
+        except TransactionNotFound:
             tx = None
-            try:
-                tx = w3.eth.get_transaction(raw_hash)
-            except Exception:
-                tx = None
 
-            if tx is None:
-                return {
-                    "verified": False,
-                    "status": "pending",
-                    "reason": "Transaction not found or not yet propagated",
-                    "transaction_reference": raw_hash,
-                    "chain_id": cid,
-                    "verification_source": rpc_source,
-                }
-
-            sender = Web3.to_checksum_address(tx["from"]) if tx.get("from") else None
-            recipient = Web3.to_checksum_address(tx["to"]) if tx.get("to") else None
-            val_wei = int(tx.get("value", 0))
-
-            # Early check even when pending: if sender or recipient mismatch, fail immediately
-            if sender_ok and sender and sender.lower() not in sender_ok:
-                return {
-                    "verified": False,
-                    "status": "failed",
-                    "reason": f"Sender mismatch (expected {norm_expected_sender}, found {sender})",
-                    "transaction_reference": raw_hash,
-                    "wallet_address": sender,
-                    "recipient_address": recipient,
-                    "chain_id": cid,
-                    "verification_source": rpc_source,
-                }
-            # A contract-creation tx (to=None) can never pay the authorized destination, so it
-            # fails immediately too, exactly like the mined-path check below.
-            if not recipient or recipient.lower() not in recipient_ok:
-                return {
-                    "verified": False,
-                    "status": "failed",
-                    "reason": f"Recipient mismatch (expected {norm_expected_recipient}, found {recipient})",
-                    "transaction_reference": raw_hash,
-                    "wallet_address": sender,
-                    "recipient_address": recipient,
-                    "chain_id": cid,
-                    "verification_source": rpc_source,
-                }
-
+        if tx is None:
             return {
                 "verified": False,
                 "status": "pending",
-                "reason": "Transaction pending confirmation on-chain",
+                "reason": "Transaction not found or not yet propagated",
                 "transaction_reference": raw_hash,
-                "wallet_address": sender,
-                "recipient_address": recipient,
-                "amount_atomic": str(val_wei),
-                "amount_formatted": str(Web3.from_wei(val_wei, "ether")),
-                "currency": "ETH",
-                "network": "sepolia" if cid == 11155111 else "ethereum",
                 "chain_id": cid,
                 "verification_source": rpc_source,
             }
 
-        status_code = int(receipt.get("status", 0))
-        block_num = int(receipt.get("blockNumber", 0))
-
-        tx = w3.eth.get_transaction(raw_hash)
         sender = Web3.to_checksum_address(tx["from"]) if tx.get("from") else None
         recipient = Web3.to_checksum_address(tx["to"]) if tx.get("to") else None
         val_wei = int(tx.get("value", 0))
 
-        # 1. Verify sender
-        if not sender or (sender_ok and sender.lower() not in sender_ok):
+        signed_for = _tx_chain_mismatch(tx, cid)
+        if signed_for is not None:
+            return _wrong_chain(signed_for, sender, recipient)
+
+        # Early check even when pending: if sender or recipient mismatch, fail immediately
+        if sender_ok and sender and sender.lower() not in sender_ok:
             return {
                 "verified": False,
                 "status": "failed",
@@ -414,11 +578,10 @@ def verify_onchain_payment_transaction(
                 "wallet_address": sender,
                 "recipient_address": recipient,
                 "chain_id": cid,
-                "block_number": block_num,
                 "verification_source": rpc_source,
             }
-
-        # 2. Verify recipient matches authorized destination
+        # A contract-creation tx (to=None) can never pay the authorized destination, so it
+        # fails immediately too, exactly like the mined-path check below.
         if not recipient or recipient.lower() not in recipient_ok:
             return {
                 "verified": False,
@@ -428,63 +591,115 @@ def verify_onchain_payment_transaction(
                 "wallet_address": sender,
                 "recipient_address": recipient,
                 "chain_id": cid,
-                "block_number": block_num,
                 "verification_source": rpc_source,
             }
 
-        # 3. Verify on-chain success
-        if status_code == 0:
-            return {
-                "verified": False,
-                "status": "failed",
-                "reason": "Transaction reverted on-chain",
-                "transaction_reference": raw_hash,
-                "wallet_address": sender,
-                "recipient_address": recipient,
-                "chain_id": cid,
-                "block_number": block_num,
-                "verification_source": rpc_source,
-            }
-
-        # Real money (Ethereum Mainnet): wait until the block is a few blocks deep, because the newest
-        # block is occasionally replaced. Test networks (Sepolia) need only the first confirmation.
-        if cid == 1:
-            need = _mainnet_confirmations()
-            if need > 1:
-                head = int(w3.eth.block_number)
-                have = max(0, head - block_num + 1)
-                if have < need:
-                    return {
-                        "verified": False,
-                        "status": "pending",
-                        "reason": f"Waiting for network confirmations ({have}/{need})",
-                        "transaction_reference": raw_hash,
-                        "wallet_address": sender,
-                        "recipient_address": recipient,
-                        "amount_atomic": str(val_wei),
-                        "chain_id": cid,
-                        "block_number": block_num,
-                        "confirmations": have,
-                        "required_confirmations": need,
-                        "verification_source": rpc_source,
-                    }
-
-        network_name = "sepolia" if cid == 11155111 else "ethereum"
         return {
-            "verified": True,
-            "status": "verified",
+            "verified": False,
+            "status": "pending",
+            "reason": "Transaction pending confirmation on-chain",
+            "transaction_reference": raw_hash,
             "wallet_address": sender,
             "recipient_address": recipient,
             "amount_atomic": str(val_wei),
             "amount_formatted": str(Web3.from_wei(val_wei, "ether")),
             "currency": "ETH",
-            "network": network_name,
+            "network": network_label,
             "chain_id": cid,
-            "block_number": block_num,
-            "transaction_reference": raw_hash,
             "verification_source": rpc_source,
         }
-    except EthereumRpcUnavailableError:
-        raise
-    except Exception as exc:
-        raise EthereumRpcUnavailableError(f"RPC query error for transaction {raw_hash}: {exc}") from exc
+
+    status_code = int(receipt.get("status", 0))
+    block_num = int(receipt.get("blockNumber", 0))
+
+    tx = w3.eth.get_transaction(raw_hash)
+    sender = Web3.to_checksum_address(tx["from"]) if tx.get("from") else None
+    recipient = Web3.to_checksum_address(tx["to"]) if tx.get("to") else None
+    val_wei = int(tx.get("value", 0))
+
+    # 0. The transaction must have been signed for this network (EIP-155 chain id)
+    signed_for = _tx_chain_mismatch(tx, cid)
+    if signed_for is not None:
+        result = _wrong_chain(signed_for, sender, recipient)
+        result["block_number"] = block_num
+        return result
+
+    # 1. Verify sender
+    if not sender or (sender_ok and sender.lower() not in sender_ok):
+        return {
+            "verified": False,
+            "status": "failed",
+            "reason": f"Sender mismatch (expected {norm_expected_sender}, found {sender})",
+            "transaction_reference": raw_hash,
+            "wallet_address": sender,
+            "recipient_address": recipient,
+            "chain_id": cid,
+            "block_number": block_num,
+            "verification_source": rpc_source,
+        }
+
+    # 2. Verify recipient matches authorized destination
+    if not recipient or recipient.lower() not in recipient_ok:
+        return {
+            "verified": False,
+            "status": "failed",
+            "reason": f"Recipient mismatch (expected {norm_expected_recipient}, found {recipient})",
+            "transaction_reference": raw_hash,
+            "wallet_address": sender,
+            "recipient_address": recipient,
+            "chain_id": cid,
+            "block_number": block_num,
+            "verification_source": rpc_source,
+        }
+
+    # 3. Verify on-chain success
+    if status_code == 0:
+        return {
+            "verified": False,
+            "status": "failed",
+            "reason": "Transaction reverted on-chain",
+            "transaction_reference": raw_hash,
+            "wallet_address": sender,
+            "recipient_address": recipient,
+            "chain_id": cid,
+            "block_number": block_num,
+            "verification_source": rpc_source,
+        }
+
+    # Real money (Ethereum Mainnet): wait until the block is a few blocks deep, because the newest
+    # block is occasionally replaced. Test networks (Sepolia) need only the first confirmation.
+    if cid == MAINNET_CHAIN_ID:
+        need = _mainnet_confirmations()
+        if need > 1:
+            head = int(w3.eth.block_number)
+            have = max(0, head - block_num + 1)
+            if have < need:
+                return {
+                    "verified": False,
+                    "status": "pending",
+                    "reason": f"Waiting for network confirmations ({have}/{need})",
+                    "transaction_reference": raw_hash,
+                    "wallet_address": sender,
+                    "recipient_address": recipient,
+                    "amount_atomic": str(val_wei),
+                    "chain_id": cid,
+                    "block_number": block_num,
+                    "confirmations": have,
+                    "required_confirmations": need,
+                    "verification_source": rpc_source,
+                }
+
+    return {
+        "verified": True,
+        "status": "verified",
+        "wallet_address": sender,
+        "recipient_address": recipient,
+        "amount_atomic": str(val_wei),
+        "amount_formatted": str(Web3.from_wei(val_wei, "ether")),
+        "currency": "ETH",
+        "network": network_label,
+        "chain_id": cid,
+        "block_number": block_num,
+        "transaction_reference": raw_hash,
+        "verification_source": rpc_source,
+    }

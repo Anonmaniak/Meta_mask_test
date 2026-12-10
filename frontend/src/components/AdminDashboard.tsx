@@ -18,6 +18,7 @@ import { AdminSupportInbox } from './AdminSupportInbox';
 import { AdminFreeAccess } from './AdminFreeAccess';
 import { AdminDashboardSkeleton } from './Skeleton';
 import type { E2EEAccountProfile } from '../services/e2eeApi';
+import type { RpcNetworkStatus } from '../types';
 import {
   fetchAdminOverview,
   fetchAdminUsers,
@@ -45,6 +46,14 @@ interface AdminDashboardProps {
 }
 
 type AdminTab = 'overview' | 'users' | 'groups' | 'payments' | 'access' | 'reports' | 'support' | 'settings' | 'audit';
+
+/** Read-only: the network comes from the server environment (RPC_URL), never from this console. */
+function paymentNetworkLabel(net?: RpcNetworkStatus | null): string {
+  if (!net || !net.chain_id) return 'Loading\u2026';
+  const name = net.chain_id === 1 ? 'Ethereum Mainnet' : net.chain_id === 11155111 ? 'Sepolia (test network)' : `Chain ${net.chain_id}`;
+  const state = net.checking ? 'checking RPC\u2026' : net.connected ? 'RPC connected' : 'RPC not reachable';
+  return `${name} (chain ${net.chain_id}) \u00b7 ${state}`;
+}
 
 /**
  * Asks the admin why and for how long (empty = until restored). Returns null when cancelled.
@@ -1031,24 +1040,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ e2eeProfile, adm
             <div className="admin-settings-grid admin-settings-grid--two">
               <div className="admin-settings-field">
                 <label className="admin-settings-label">Payment network</label>
-                <div className="dropdown-theme-toggle admin-network-toggle">
-                  <button
-                    type="button"
-                    className={`dropdown-theme-btn ${Number(settings.default_balance_chain_id ?? 11155111) === 1 ? 'active' : ''}`}
-                    onClick={() => setSettings({ ...settings, default_balance_chain_id: 1 })}
-                  >
-                    Ethereum Mainnet (1)
-                  </button>
-                  <button
-                    type="button"
-                    className={`dropdown-theme-btn ${Number(settings.default_balance_chain_id ?? 11155111) === 11155111 ? 'active' : ''}`}
-                    onClick={() => setSettings({ ...settings, default_balance_chain_id: 11155111 })}
-                  >
-                    Sepolia Testnet (11155111)
-                  </button>
+                <div
+                  className="admin-settings-input admin-settings-input--mono"
+                  aria-readonly="true"
+                  style={{ display: 'flex', alignItems: 'center', color: 'var(--text-muted)' }}
+                >
+                  {paymentNetworkLabel(overview?.networks)}
                 </div>
                 <div className="admin-settings-hint">
-                  Payments are accepted only on this network. Use Sepolia for testing and Mainnet for real money.
+                  Set by this server&apos;s deployment (RPC_URL), not here: production takes Ethereum Mainnet only,
+                  the staging server Sepolia only.
                 </div>
               </div>
 

@@ -24,6 +24,7 @@ os.environ["TESTING"] = "1"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from eth_account import Account
+from web3.exceptions import TransactionNotFound
 
 import chat_features_db
 import e2ee_db
@@ -167,12 +168,15 @@ class TestAuditFixesRound2(_Fixtures):
     def test_admin_overview_uses_cached_rpc_health(self):
         _, _, admin_h, _ = self._make_admin()
         self.client.cookies.clear()
-        with patch("eth_rpc.get_cached_rpc_health_status", return_value={"mainnet": {"configured": True, "connected": True}}) as cached, \
+        health = {"network": "mainnet", "chain_id": 1, "configured": True, "connected": True,
+                  "primary": {"configured": True, "connected": True},
+                  "fallback": {"enabled": True, "configured": True, "connected": True}}
+        with patch("eth_rpc.get_cached_rpc_health_status", return_value=health) as cached, \
              patch("eth_rpc.get_rpc_health_status", side_effect=AssertionError("live probe must not run per request")):
             r = self.client.get("/api/platform/admin/overview", headers=admin_h)
         self.assertEqual(r.status_code, 200, r.text)
         cached.assert_called_once()
-        self.assertTrue(r.json()["networks"]["mainnet"]["connected"])
+        self.assertTrue(r.json()["networks"]["connected"])
 
 
 class TestRpcHealthCache(unittest.TestCase):
@@ -183,8 +187,8 @@ class TestRpcHealthCache(unittest.TestCase):
         eth_rpc._rpc_health_refreshing.clear()
 
     def test_stale_value_returned_immediately_and_refreshed_in_background(self):
-        stale = {"mainnet": {"configured": True, "connected": False}}
-        fresh = {"mainnet": {"configured": True, "connected": True}}
+        stale = {"network": "mainnet", "connected": False}
+        fresh = {"network": "mainnet", "connected": True}
         eth_rpc._rpc_health_cache.update({"at": 0.0, "value": stale})  # long expired
         gate = threading.Event()
 
@@ -210,7 +214,7 @@ class TestRpcHealthCache(unittest.TestCase):
         def probe():
             calls.append(1)
             gate.wait(2)
-            return {"mainnet": {"configured": True, "connected": True}}
+            return {"network": "mainnet", "connected": True}
 
         with patch("eth_rpc.is_test_environment", return_value=False), \
              patch("eth_rpc.get_rpc_health_status", side_effect=probe):
@@ -236,8 +240,9 @@ class TestRpcHealthCache(unittest.TestCase):
         with patch("eth_rpc.is_test_environment", return_value=False), \
              patch("eth_rpc.get_rpc_health_status", side_effect=lambda: threading.Event().wait(1) or {}):
             got = eth_rpc.get_cached_rpc_health_status()
-        self.assertIn("mainnet", got)
-        self.assertTrue(got["mainnet"].get("checking"))
+        self.assertEqual(got["chain_id"], eth_rpc.expected_chain_id())
+        self.assertTrue(got.get("checking"))
+        self.assertFalse(got["connected"])
 
 
 # ---------------------------------------------------------------------- 6. pending contract creation
@@ -246,21 +251,26 @@ class TestPendingContractCreation(unittest.TestCase):
 
     def _w3(self, tx):
         w3 = MagicMock()
-        w3.eth.get_transaction_receipt.side_effect = Exception("not mined")
+        w3.is_connected.return_value = True
+        w3.eth.chain_id = 1
+        w3.eth.get_transaction_receipt.side_effect = TransactionNotFound("not mined")
         w3.eth.get_transaction.return_value = tx
         return w3
 
+    def _verify(self, w3, tx_hash):
+        with patch("eth_rpc.expected_chain_id", return_value=1), \
+             patch("eth_rpc._providers", return_value={"primary": w3}):
+            return eth_rpc.verify_onchain_payment_transaction(tx_hash, 1, expected_recipient=self.DEST)
+
     def test_unmined_contract_creation_fails_immediately(self):
         tx = {"from": Account.create().address, "to": None, "value": 10**16}
-        with patch("eth_rpc.get_w3_with_source", return_value=(self._w3(tx), "mainnet_primary")):
-            res = eth_rpc.verify_onchain_payment_transaction("0x" + "ab" * 32, 1, expected_recipient=self.DEST)
+        res = self._verify(self._w3(tx), "0x" + "ab" * 32)
         self.assertEqual(res["status"], "failed")
         self.assertIn("Recipient mismatch", res["reason"])
 
     def test_unmined_correct_recipient_is_still_pending(self):
         tx = {"from": Account.create().address, "to": self.DEST, "value": 10**16}
-        with patch("eth_rpc.get_w3_with_source", return_value=(self._w3(tx), "mainnet_primary")):
-            res = eth_rpc.verify_onchain_payment_transaction("0x" + "cd" * 32, 1, expected_recipient=self.DEST)
+        res = self._verify(self._w3(tx), "0x" + "cd" * 32)
         self.assertEqual(res["status"], "pending")
 
 

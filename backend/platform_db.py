@@ -23,6 +23,7 @@ from web3 import Web3
 
 import chat_db
 import e2ee_db
+import eth_rpc
 
 import auth_cache
 
@@ -37,14 +38,11 @@ DEFAULT_PLATFORM_SETTINGS: Dict[str, Any] = {
     "username_reservation_days": 30,
     # ---- Managed ONLY from the Admin console (/Admin456) -- no environment variables. ----
     # These are first-boot defaults for a brand-new database; after that the database value rules.
-    # Active network: 1 = Ethereum Mainnet, 11155111 = Sepolia (testing). Payments are accepted
-    # ONLY on this network (see get_allowed_payment_chain_ids).
-    "default_balance_chain_id": 11155111,
+    # (The payment NETWORK is not one of them: it is fixed by the server environment, see
+    # get_active_chain_id / eth_rpc.expected_chain_id.)
     # Where membership / group payments are sent. Deliberately EMPTY until the admin sets it:
     # payments fail closed (nobody can pay) rather than going to a hardcoded address.
     "authorized_payment_destination": None,
-    # Kept only so old databases/clients do not break; no longer used (the active network above decides).
-    "allowed_payment_chain_ids": [1, 11155111],
     # The membership price is NOT a default: it is MEMBERSHIP_PRICE_KEY below, set only by the admin
     # (or by migration 016 when upgrading a database whose old USD price was 0, i.e. free).
     # Banner at the top of the app for everyone ("Maintenance Sunday 10 pm"). Empty text = no banner.
@@ -53,11 +51,11 @@ DEFAULT_PLATFORM_SETTINGS: Dict[str, Any] = {
     "announcement_level": "info",  # 'info' | 'warning'
     "announcement_id": "",
     "announcement_ends_at": "",  # ISO time after which it is hidden; "" = until removed
-    # Set automatically when the admin changes the price, treasury address or network: new payments
+    # Set automatically when the admin changes the price or treasury address: new payments
     # show "Payments are being updated" until this time (see payments_updating_status).
     "payments_updating_until": "",
     # The payment settings in force just before the last change. For a while after a change, a payment
-    # that was already on its way (sent to the old address / network / price) is still accepted.
+    # that was already on its way (sent to the old address / price) is still accepted.
     "payment_settings_previous": None,
 }
 
@@ -78,8 +76,12 @@ WRITABLE_SETTING_KEYS = frozenset(DEFAULT_PLATFORM_SETTINGS) | {MEMBERSHIP_PRICE
 PAYMENT_SETTING_KEYS = (
     MEMBERSHIP_PRICE_KEY,
     "authorized_payment_destination",
-    "default_balance_chain_id",
 )
+
+# Former admin network selector ("Active Ethereum Network") and its legacy companion. The payment
+# network now comes from the server environment only: these may still sit in an older database, but
+# they are never read for payments, never returned by the settings API and can no longer be written.
+OBSOLETE_NETWORK_SETTING_KEYS = ("default_balance_chain_id", "allowed_payment_chain_ids")
 
 
 def parse_eth_amount_to_wei(raw: Any) -> int:
@@ -176,11 +178,12 @@ def _is_pg() -> bool:
 def _sqlite_subscriptions_per_network(cur: Any) -> None:
     """SQLite twin of migration 019: memberships are kept per payment network. An older table (without
     chain_id) is rebuilt once; each row takes the network of the member's latest verified payment for
-    it, or else the network selected now."""
+    it, or else the network that old database had selected (its legacy setting), or else this server's
+    payment network."""
     cols = [r[1] for r in cur.execute("PRAGMA table_info(member_subscriptions)").fetchall()]
     if not cols or "chain_id" in cols:
         return
-    default_chain = SEPOLIA_CHAIN_ID
+    default_chain = get_active_chain_id()
     row = cur.execute(
         "SELECT setting_value_json FROM platform_settings WHERE setting_key = 'default_balance_chain_id'"
     ).fetchone()
@@ -755,7 +758,7 @@ def get_platform_settings() -> Dict[str, Any]:
         gen = auth_cache.generation()
         cached = _get_platform_settings_uncached()
         auth_cache.put("settings", "all", cached, gen)
-    return _apply_payment_network_policy(cached)
+    return cached
 
 
 def _pg_setting_value(val: Any) -> Any:
@@ -777,6 +780,8 @@ def _get_platform_settings_uncached() -> Dict[str, Any]:
             with conn.cursor(cursor_factory=chat_db.RealDictCursor) as cur:
                 cur.execute("SELECT setting_key, setting_value_json FROM platform_settings;")
                 for r in cur.fetchall():
+                    if r["setting_key"] in OBSOLETE_NETWORK_SETTING_KEYS:
+                        continue  # old admin network selector: the environment decides now
                     merged[r["setting_key"]] = _pg_setting_value(r["setting_value_json"])
             return merged
         finally:
@@ -786,6 +791,8 @@ def _get_platform_settings_uncached() -> Dict[str, Any]:
         cur = chat_db._sqlite_conn.cursor()
         cur.execute("SELECT setting_key, setting_value_json FROM platform_settings")
         for r in cur.fetchall():
+            if r["setting_key"] in OBSOLETE_NETWORK_SETTING_KEYS:
+                continue  # old admin network selector: the environment decides now
             merged[r["setting_key"]] = _jload(r["setting_value_json"], None)
         return merged
 
@@ -820,73 +827,29 @@ def get_authorized_payment_destination() -> Optional[str]:
     return Web3.to_checksum_address(cleaned)
 
 
-SUPPORTED_PAYMENT_CHAIN_IDS = (1, 11155111)
-MAINNET_CHAIN_ID = 1
-SEPOLIA_CHAIN_ID = 11155111
+MAINNET_CHAIN_ID = eth_rpc.MAINNET_CHAIN_ID
+SEPOLIA_CHAIN_ID = eth_rpc.SEPOLIA_CHAIN_ID
+SUPPORTED_PAYMENT_CHAIN_IDS = (MAINNET_CHAIN_ID, SEPOLIA_CHAIN_ID)
 
 
 def testnet_payments_allowed() -> bool:
-    """May a Sepolia (free test ETH) payment grant membership on this server?
-
-    Development: yes. Production (Render, or ENVIRONMENT=production): NO, unless the server is a
-    staging server that says so with ALLOW_TESTNET_PAYMENTS=true. A production server therefore only
-    ever accepts Ethereum Mainnet, whatever the Active-network setting in the database says."""
-    import origin_policy  # same production rule as CORS / WebSockets (RENDER or ENVIRONMENT)
-
-    if not origin_policy.is_production_env():
-        return True
-    return os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes")
-
-
-def permitted_payment_chain_ids() -> Tuple[int, ...]:
-    """Networks this server may take payments on at all (the admin chooses one of them)."""
-    return SUPPORTED_PAYMENT_CHAIN_IDS if testnet_payments_allowed() else (MAINNET_CHAIN_ID,)
-
-
-def _apply_payment_network_policy(settings: Dict[str, Any]) -> Dict[str, Any]:
-    """The settings as they take effect: on a Mainnet-only production server a stored Sepolia
-    choice (or the Sepolia default of a fresh database) reads as Mainnet everywhere: pricing,
-    admin console and payment verification. The stored row itself is not changed."""
-    try:
-        cid = int(settings.get("default_balance_chain_id") or SEPOLIA_CHAIN_ID)
-    except (ValueError, TypeError):
-        cid = SEPOLIA_CHAIN_ID
-    permitted = permitted_payment_chain_ids()
-    if cid in permitted:
-        return settings
-    effective = dict(settings)
-    effective["default_balance_chain_id"] = MAINNET_CHAIN_ID if MAINNET_CHAIN_ID in permitted else permitted[0]
-    return effective
-
-
-def stored_active_chain_id_differs() -> bool:
-    """True when the database asks for a network this server will not use (production + Sepolia)."""
-    try:
-        stored = int(_get_platform_settings_uncached().get("default_balance_chain_id") or SEPOLIA_CHAIN_ID)
-    except (ValueError, TypeError):
-        return True
-    return stored not in permitted_payment_chain_ids()
+    """Does this server take Sepolia payments (staging / development) instead of Mainnet (production)?
+    Decided by the server environment only (see eth_rpc.testnet_payments_allowed)."""
+    return eth_rpc.testnet_payments_allowed()
 
 
 def get_active_chain_id() -> int:
-    """The network payments are taken on: the admin's choice in /Admin456 ("Active Ethereum
-    Network"), limited to the networks this server permits (production: Mainnet only)."""
-    try:
-        cid = int(get_platform_settings().get("default_balance_chain_id") or SEPOLIA_CHAIN_ID)
-    except (ValueError, TypeError):
-        cid = SEPOLIA_CHAIN_ID
-    permitted = permitted_payment_chain_ids()
-    if cid in permitted:
-        return cid
-    return MAINNET_CHAIN_ID if MAINNET_CHAIN_ID in permitted else permitted[0]
+    """The ONE network this server takes payments on, from its deployment environment:
+    production -> Ethereum Mainnet (1); staging (ALLOW_TESTNET_PAYMENTS=true) and development ->
+    Sepolia (11155111). Never from the database, an admin setting or the browser."""
+    return eth_rpc.expected_chain_id()
 
 
 def get_allowed_payment_chain_ids() -> List[int]:
-    """Chain IDs accepted for verified on-chain payments: ONLY the admin's active network.
+    """Chain IDs accepted for verified on-chain payments: ONLY this server's payment network.
 
-    Security: previously both Mainnet AND Sepolia were always accepted, so on a live Mainnet site a buyer
-    could pay with free testnet ETH. A payment is now valid only on the network chosen in /Admin456.
-    """
+    A Sepolia (free test ETH) payment can never grant membership on a Mainnet server, and a Mainnet
+    payment is never taken by a Sepolia staging server."""
     return [get_active_chain_id()]
 
 
@@ -932,8 +895,8 @@ def get_subscription(
     user_id: str, scope_type: str, scope_id: str, chain_id: Optional[int] = None
 ) -> Optional[Dict[str, Any]]:
     """The member's subscription for 'platform' or one group (None if they never paid) ON ONE NETWORK:
-    by default the network the admin has selected now. A membership paid on Sepolia does not count
-    while Mainnet is selected, and the other way round."""
+    by default this server's payment network. A membership paid on Sepolia never counts on a Mainnet
+    server, and the other way round."""
     _ready()
     cid = int(chain_id) if chain_id is not None else get_active_chain_id()
     q = (
@@ -957,14 +920,14 @@ def get_subscription(
 
 
 def has_active_subscription(user_id: str, scope_type: str, scope_id: str) -> bool:
-    """Paid and not expired, on the network the admin has selected now."""
+    """Paid and not expired, on this server's payment network."""
     sub = get_subscription(user_id, scope_type, scope_id)
     return bool(sub and sub["active"])
 
 
 def list_user_subscriptions(user_id: str, chain_id: Optional[int] = None) -> List[Dict[str, Any]]:
-    """Every subscription of the member (platform + groups) on one network (default: the selected
-    one), soonest-to-expire first."""
+    """Every subscription of the member (platform + groups) on one network (default: this server's
+    payment network), soonest-to-expire first."""
     _ready()
     cid = int(chain_id) if chain_id is not None else get_active_chain_id()
     q = (
@@ -1059,7 +1022,7 @@ def get_platform_pricing() -> Dict[str, Any]:
         "quoted_at": _now_iso(),
         "authorized_payment_destination": get_authorized_payment_destination(),
         "allowed_payment_chain_ids": get_allowed_payment_chain_ids(),
-        # True for a few minutes after the admin changed the price, address or network.
+        # True for a few minutes after the admin changed the price or address.
         "payments_updating": _upd["updating"],
         "payments_updating_until": _upd["until"],
     }
@@ -1433,11 +1396,6 @@ def _setting_differs(
         return _w(new_val) != _w(old_val)
     if key == "authorized_payment_destination":
         return str(new_val or "").lower() != str(old_val or "").lower()
-    if key == "default_balance_chain_id":
-        try:
-            return int(new_val) != int(old_val)
-        except (TypeError, ValueError):
-            return True
     return new_val != old_val
 
 
@@ -1454,23 +1412,6 @@ def previous_destinations(prev: Optional[Dict[str, Any]]) -> List[str]:
     out = [d for d in (p.get("destinations") or []) if d]
     if p.get("authorized_payment_destination") and p["authorized_payment_destination"] not in out:
         out.append(p["authorized_payment_destination"])  # snapshot written by an earlier version
-    return out
-
-
-def previous_chain_ids(prev: Optional[Dict[str, Any]]) -> List[int]:
-    """Networks from before the recent change(s)."""
-    p = prev or {}
-    raw = list(p.get("chain_ids") or [])
-    if p.get("chain_id"):
-        raw.append(p["chain_id"])
-    out: List[int] = []
-    for c in raw:
-        try:
-            ci = int(c)
-        except (TypeError, ValueError):
-            continue
-        if ci not in out:
-            out.append(ci)
     return out
 
 
@@ -1536,19 +1477,14 @@ def update_platform_settings(
             raw_end = end_dt.isoformat()
         updates["announcement_ends_at"] = raw_end
 
-    if "default_balance_chain_id" in updates:
-        try:
-            chain_val = int(updates["default_balance_chain_id"])
-        except (ValueError, TypeError):
-            raise ValueError("Active network must be a chain id number")
-        if chain_val not in SUPPORTED_PAYMENT_CHAIN_IDS:
-            raise ValueError("Active network must be Ethereum Mainnet (1) or Sepolia (11155111)")
-        if chain_val not in permitted_payment_chain_ids():
-            raise ValueError(
-                "This production server takes payments on Ethereum Mainnet only. Sepolia is for a "
-                "staging server (set ALLOW_TESTNET_PAYMENTS=true there)."
-            )
-        updates["default_balance_chain_id"] = chain_val
+    # The payment network is fixed by the server environment (RPC_URL / ALLOW_TESTNET_PAYMENTS), never
+    # by a setting: refuse the old "Active Ethereum Network" keys outright, even from internal callers.
+    blocked = [k for k in OBSOLETE_NETWORK_SETTING_KEYS if k in updates]
+    if blocked:
+        raise ValueError(
+            "The payment network can no longer be changed here: it is set by the server environment "
+            f"({eth_rpc.network_name(get_active_chain_id())}, chain {get_active_chain_id()})."
+        )
 
     # Normalize & validate authorized_payment_destination if present in updates
     if "authorized_payment_destination" in updates:
@@ -1578,12 +1514,10 @@ def update_platform_settings(
         lock_until = (_now() + timedelta(minutes=_payment_update_lock_minutes())).isoformat()
         updates["payments_updating_until"] = lock_until
         old_dest_q = old_pricing.get("authorized_payment_destination")
-        old_chain_q = (old_pricing.get("allowed_payment_chain_ids") or [None])[0]
         snap = {
             "changed_at": ts,
             "changed_keys": changed_payment_keys,
             "destinations": [old_dest_q] if old_dest_q else [],
-            "chain_ids": [old_chain_q] if old_chain_q else [],
             "monthly_wei": str(old_pricing["plans"]["monthly"]["wei"]),
             "yearly_wei": str(old_pricing["plans"]["yearly"]["wei"]),
         }
@@ -1594,9 +1528,6 @@ def update_platform_settings(
             for d in previous_destinations(earlier):
                 if d and d.lower() not in {x.lower() for x in snap["destinations"]}:
                     snap["destinations"].append(d)
-            for c in previous_chain_ids(earlier):
-                if c not in snap["chain_ids"]:
-                    snap["chain_ids"].append(c)
             for k in ("monthly_wei", "yearly_wei"):
                 try:
                     a, b = int(snap[k] or 0), int(earlier.get(k) or 0)

@@ -60,10 +60,13 @@ class TestPaidMembershipAndGroups(unittest.TestCase):
 
     def setUp(self):
         self.client.cookies.clear()
+        # Run as a production server: its environment fixes the payment network to Ethereum Mainnet.
+        mainnet = patch("eth_rpc.expected_chain_id", return_value=1)
+        mainnet.start()
+        self.addCleanup(mainnet.stop)
         platform_db.update_platform_settings(
             {
                 "authorized_payment_destination": AUTH_DESTINATION,
-                "default_balance_chain_id": 1,  # payments are accepted only on the active network
                 platform_db.MEMBERSHIP_PRICE_KEY: "0",  # free by default; paywall tests set a price
             },
             actor_user_id="test_setup",

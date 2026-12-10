@@ -76,9 +76,13 @@ class TestVerifiedPaymentRecords(unittest.TestCase):
 
     def setUp(self):
         self.client.cookies.clear()
+        # Run as a production server: its environment fixes the payment network to Ethereum Mainnet.
+        mainnet = patch("eth_rpc.expected_chain_id", return_value=1)
+        mainnet.start()
+        self.addCleanup(mainnet.stop)
         # Ensure default authorized destination is set
         platform_db.update_platform_settings(
-            {"authorized_payment_destination": AUTH_DESTINATION, "default_balance_chain_id": 1},
+            {"authorized_payment_destination": AUTH_DESTINATION},
             actor_user_id="test_setup",
         )
 
@@ -775,17 +779,21 @@ if __name__ == "__main__":
     unittest.main()
 
 class TestActiveNetworkOnly(unittest.TestCase):
-    """Security: a payment is valid ONLY on the network the admin selected (no free-testnet-ETH bypass)."""
+    """Security: a payment is valid ONLY on this server's network, which its environment fixes
+    (no free-testnet-ETH bypass, and no setting that could change it)."""
 
-    def test_only_active_chain_is_allowed(self):
-        platform_db.update_platform_settings({"default_balance_chain_id": 1}, actor_user_id="t")
-        self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [1])
-        platform_db.update_platform_settings({"default_balance_chain_id": 11155111}, actor_user_id="t")
-        self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [11155111])
+    def test_only_the_environment_network_is_allowed(self):
+        with patch("eth_rpc.expected_chain_id", return_value=1):
+            self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [1])
+        with patch("eth_rpc.expected_chain_id", return_value=11155111):
+            self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [11155111])
 
-    def test_unsupported_chain_rejected_by_settings(self):
+    def test_network_settings_cannot_be_written(self):
+        for value in (1, 11155111, 137):
+            with self.assertRaises(ValueError):
+                platform_db.update_platform_settings({"default_balance_chain_id": value}, actor_user_id="t")
         with self.assertRaises(ValueError):
-            platform_db.update_platform_settings({"default_balance_chain_id": 137}, actor_user_id="t")
+            platform_db.update_platform_settings({"allowed_payment_chain_ids": [1, 11155111]}, actor_user_id="t")
 
     def test_destination_empty_by_default_fails_closed(self):
         self.assertIsNone(platform_db.DEFAULT_PLATFORM_SETTINGS["authorized_payment_destination"])

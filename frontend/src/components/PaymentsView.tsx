@@ -58,8 +58,8 @@ const statusLabel = (s: PaymentRecord['status']): { tone: Tone; label: string } 
   }
 };
 
-/** Payments made on the Sepolia test network are marked as such: they count only while the admin has
- *  Sepolia selected, never on Ethereum Mainnet (the server decides). */
+/** Payments made on the Sepolia test network are marked as such: they count only on the Sepolia staging
+ *  server, never on the Ethereum Mainnet production server (the server's environment decides). */
 const SEPOLIA_CHAIN_ID = 11155111;
 const isTestNetwork = (chainId: number | null | undefined) => chainId === SEPOLIA_CHAIN_ID;
 
@@ -69,7 +69,7 @@ export const LatestPaymentNotice: React.FC<{ payment: LatestPaymentSummary }> = 
   const text =
     payment.status === 'verified'
       ? isTestNetwork(payment.chain_id)
-        ? `Your last payment${payment.amount_eth ? ` of ${payment.amount_eth} ETH` : ''} was confirmed on Sepolia (test network). Test payments only count while the test network is in use.`
+        ? `Your last payment${payment.amount_eth ? ` of ${payment.amount_eth} ETH` : ''} was confirmed on Sepolia (test network). Test payments only count on the test server.`
         : `Your last payment${payment.amount_eth ? ` of ${payment.amount_eth} ETH` : ''} was confirmed on-chain.`
       : payment.status === 'pending'
         ? 'Your last payment is waiting for network confirmation. It is checked again automatically; your access starts once it is confirmed.'

@@ -20,7 +20,11 @@ _UNUSED_SECRET_NAMES = ("MONGO_URL", "MONGODB_URI", "MONGO_URI")
 _PRIVATE_KEY_NAME = re.compile(r"(^|_)PRIVATE_KEY$", re.IGNORECASE)
 
 # Settings that now live ONLY in the Admin console (/Admin456) and the database. Environment values are ignored.
-_ADMIN_CONSOLE_ONLY_VARS = ("EXPECTED_CHAIN_ID", "AUTHORIZED_PAYMENT_DESTINATION", "PLATFORM_ENTRY_FEE_USD")
+_ADMIN_CONSOLE_ONLY_VARS = ("AUTHORIZED_PAYMENT_DESTINATION", "PLATFORM_ENTRY_FEE_USD")
+
+# Old RPC / network settings. Replaced by exactly two variables, RPC_URL and RPC_URL_FALLBACK; the payment
+# network itself comes from the deployment environment (production = Mainnet, ALLOW_TESTNET_PAYMENTS = Sepolia).
+_OBSOLETE_RPC_VARS = ("RPC_URL_MAINNET", "RPC_URL_MAINNET_FALLBACK", "RPC_URL_SEPOLIA", "EXPECTED_CHAIN_ID")
 
 
 def collect_warnings() -> List[str]:
@@ -57,6 +61,18 @@ def collect_warnings() -> List[str]:
                 "Remove it from the environment so nobody thinks it has an effect."
             )
 
+    for name in _OBSOLETE_RPC_VARS:
+        if (os.environ.get(name) or "").strip():
+            warnings.append(
+                f"{name} is set but is IGNORED. Use RPC_URL (this server's payment network: Mainnet on "
+                "production, Sepolia on staging) and, for Mainnet only, RPC_URL_FALLBACK. Remove it."
+            )
+    if not (os.getenv("RPC_URL") or "").strip():
+        warnings.append(
+            "RPC_URL is not set: no payment can be verified (payments stay pending). Set it to an Ethereum "
+            "Mainnet endpoint on production, or a Sepolia endpoint on staging."
+        )
+
     token = (os.getenv("ADMIN_TOKEN") or "").strip()
     if token and len(token) < 24:
         warnings.append("ADMIN_TOKEN is shorter than 24 characters, so it is ignored. Use a long random value or unset it.")
@@ -68,8 +84,8 @@ def collect_warnings() -> List[str]:
 
     if origin_policy.is_production_env() and os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes"):
         warnings.append(
-            "ALLOW_TESTNET_PAYMENTS is on: Sepolia (free test ETH) payments can grant membership on this server. "
-            "Use it ONLY on a staging server with its own database; remove it on production."
+            "ALLOW_TESTNET_PAYMENTS is on: this server takes Sepolia (free test ETH) payments ONLY and no Mainnet "
+            "payments. Use it ONLY on a staging server with its own database; remove it on production."
         )
     return warnings
 
@@ -86,12 +102,16 @@ def payment_config_notes() -> List[str]:
                 "No payment destination wallet is set, so paid membership/groups cannot be paid. "
                 "Open /Admin456 -> Platform Settings and set the Treasury Destination Address."
             )
-        if platform_db.get_active_chain_id() == 11155111:
-            notes.append("Active network is Sepolia (testnet). Switch to Ethereum Mainnet in /Admin456 when you go live.")
-        elif platform_db.stored_active_chain_id_differs():
+        cid = platform_db.get_active_chain_id()
+        if cid == platform_db.SEPOLIA_CHAIN_ID:
             notes.append(
-                "The saved Active network is Sepolia, but this production server takes payments on Ethereum "
-                "Mainnet only, so Mainnet is used. Select Ethereum Mainnet in /Admin456 to make the setting match."
+                "Payment network: Sepolia (chain 11155111, test network) from the server environment. RPC_URL must "
+                "be a Sepolia endpoint; RPC_URL_FALLBACK is never used here."
+            )
+        else:
+            notes.append(
+                "Payment network: Ethereum Mainnet (chain 1) from the server environment. RPC_URL and "
+                "RPC_URL_FALLBACK must both be Mainnet endpoints."
             )
     except Exception as exc:  # never block startup
         notes.append(f"Could not read payment settings: {exc}")

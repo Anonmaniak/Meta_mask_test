@@ -12,15 +12,13 @@ This document details all environment variables used by the **Zyphra.in** Chat P
 | :--- | :---: | :--- | :--- |
 | `NEON_DATABASE_URL` | **Yes (Prod)** | `:memory:` SQLite in tests | Neon PostgreSQL TLS connection URI (`postgresql://user:pass@host/neondb?sslmode=require`; also accepts `DATABASE_URL` / `POSTGRES_URL` aliases). |
 | `FRONTEND_URL` | **Yes (Prod)** | `https://zyphra.in` | Comma-separated site origins. In production this is the **only** allowlist for CORS and for WebSocket handshakes (exact scheme + host + port, `origin_policy.py`); localhost is refused there. In development, `localhost` / `127.0.0.1` / `[::1]` on any port are also allowed. The first entry is the SIWE `APP_URI`. |
-| `RENDER` / `ENVIRONMENT` | Auto / Optional | - | Production mode when `RENDER` is `1`/`true`/`yes` (Render sets it) or `ENVIRONMENT=production`: origin lock, Mainnet-only payments, no SQLite fallback. |
-| `ALLOW_TESTNET_PAYMENTS` | **Staging only** | unset | On a production-mode server, lets Sepolia payments grant membership. Set only on a staging server with its own database; never on production. |
+| `RENDER` / `ENVIRONMENT` | Auto / Optional | - | Production mode when `RENDER` is `1`/`true`/`yes` (Render sets it) or `ENVIRONMENT=production`: origin lock, Mainnet-only payments (unless `ALLOW_TESTNET_PAYMENTS`), no SQLite fallback. |
+| `ALLOW_TESTNET_PAYMENTS` | **Staging only** | unset | Makes a production-mode server a staging server whose payment network is **Sepolia only** (Mainnet payments are refused). Set only on a staging server with its own database; never on production. Local development (not production mode) always uses Sepolia. |
 | `APP_DOMAIN` | No | `zyphra.in` | Expected domain validated in EIP-4361 Sign-In with Ethereum challenges (`localhost` / `127.0.0.1` also accepted in dev). |
 | `PORT` | No | `10000` | Port for Uvicorn ASGI HTTP & WebSocket server. |
-| `RPC_URL_MAINNET` | Recommended | None | Primary read-only Ethereum Mainnet JSON-RPC endpoint (`chain_id = 1`) used to verify membership payments when Admin `Active Ethereum Network` is Mainnet. |
-| `RPC_URL_MAINNET_FALLBACK` | Optional | None | Automatic failover Ethereum Mainnet JSON-RPC endpoint (e.g., `https://ethereum-rpc.publicnode.com`). |
-| `RPC_URL_SEPOLIA` | Staging / dev | None | Read-only Ethereum Sepolia Testnet JSON-RPC endpoint (`chain_id = 11155111`), used when Admin `Active Ethereum Network` (`default_balance_chain_id`) is `11155111`. Not needed on production, which takes Mainnet payments only. |
-| `RPC_URL` | Legacy | None | Fallback endpoint for either network. Every endpoint is checked with `eth_chainId`; one that serves the wrong network is never used for payment checks. |
-| _(removed)_ `EXPECTED_CHAIN_ID`, `AUTHORIZED_PAYMENT_DESTINATION`, `PLATFORM_ENTRY_FEE_USD`, `PLATFORM_ENTRY_FEE_ETH`, `ETH_USD_PRICE`, `ETH_PRICE_CACHE_SECS`, `ETH_PRICE_STALE_OK_SECS`, `PAYMENT_PRICE_TOLERANCE_PCT`, `BALANCE_REFRESH_SECS` | - | - | No longer read. The active network, treasury wallet and the monthly membership price in ETH are set in `/Admin456` (Platform Settings). Delete these from Render and `backend/.env` if present. |
+| `RPC_URL` | **Yes** | None | Primary read-only JSON-RPC endpoint for this server's payment network: an Ethereum **Mainnet** URL on production (`chain_id = 1`), a **Sepolia** URL on staging and local development (`chain_id = 11155111`). It must answer `eth_chainId` with that chain, or it is not used and payment checks fail closed. Secret (contains the provider API key). |
+| `RPC_URL_FALLBACK` | Recommended on production | None | Second Ethereum **Mainnet** endpoint (e.g. `https://ethereum-rpc.publicnode.com`), used automatically when the Mainnet `RPC_URL` is unreachable or unhealthy; also checked with `eth_chainId` before use. Never used on a Sepolia server. |
+| _(removed)_ `RPC_URL_MAINNET`, `RPC_URL_MAINNET_FALLBACK`, `RPC_URL_SEPOLIA`, `EXPECTED_CHAIN_ID`, `AUTHORIZED_PAYMENT_DESTINATION`, `PLATFORM_ENTRY_FEE_USD`, `PLATFORM_ENTRY_FEE_ETH`, `ETH_USD_PRICE`, `ETH_PRICE_CACHE_SECS`, `ETH_PRICE_STALE_OK_SECS`, `PAYMENT_PRICE_TOLERANCE_PCT`, `BALANCE_REFRESH_SECS` | - | - | No longer read (the start-up log warns while they are set). The payment network comes from the environment (above); the treasury wallet and the monthly membership price in ETH are set in `/Admin456` (Platform Settings). Delete these from Render and `backend/.env` if present. |
 | `DB_POOL_MIN` / `DB_POOL_MAX` | Optional | `3` / `10` (`20` when the capacity limit is 1,000+ or off) | Minimum and maximum PostgreSQL connections maintained in `chat_db` `ThreadedConnectionPool`. Up to `DB_POOL_MAX` idle connections are kept open and reused (re-checked before use). When all are busy a request waits up to `DB_POOL_WAIT_SECS` (default 15 s) for one. |
 | `MAX_ONLINE_USERS` | Optional | Automatic; `50` in `render.yaml` (Render Free) | Distinct signed-in **members** online at once (each may hold several sockets). A new member beyond it gets WebSocket close 4503 and retries; members already online and their extra tabs are unaffected. `0` = no limit. Remove or raise after upgrading the plan. |
 | `CAP_USERS_PER_CPU` | Optional | `600` | Members per full CPU core used by the automatic limit (measured). |
@@ -53,10 +51,12 @@ This document details all environment variables used by the **Zyphra.in** Chat P
 # Neon PostgreSQL Connection String (falls back to in-memory SQLite in dev/tests)
 NEON_DATABASE_URL=postgresql://user:password@your-neon-host/neondb?sslmode=require
 
-# Ethereum RPC Providers (used strictly for server-side payment verification)
-RPC_URL_MAINNET=https://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY
-RPC_URL_MAINNET_FALLBACK=https://ethereum-rpc.publicnode.com
-RPC_URL_SEPOLIA=https://eth-sepolia.g.alchemy.com/v2/YOUR_API_KEY
+# Ethereum RPC (server-side payment verification only). Exactly two settings.
+# RPC_URL: primary endpoint for this server's network (production: Mainnet URL; staging/dev: Sepolia URL)
+RPC_URL=https://eth-sepolia.g.alchemy.com/v2/YOUR_API_KEY
+# RPC_URL_FALLBACK: second Ethereum MAINNET URL; used only on production (never for Sepolia)
+RPC_URL_FALLBACK=https://ethereum-rpc.publicnode.com
+# Staging servers only: ALLOW_TESTNET_PAYMENTS=true
 
 # Application Domain & Allowed Frontend Origins (comma-separated)
 APP_DOMAIN=zyphra.in

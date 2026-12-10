@@ -98,19 +98,28 @@ class TestPaymentSettingsChange(_Base):
         self.assertEqual(kwargs["expected_recipient"], NEW_DESTINATION)
         self.assertIn(AUTH_DESTINATION, kwargs["allowed_recipients"])
 
-    def test_mainnet_payment_accepted_after_switch_to_sepolia_but_never_the_reverse(self):
+    def test_admin_cannot_change_the_network_so_no_network_grace_exists(self):
+        """The network is fixed by the environment: no admin change, and no "previous network" grace."""
         self._enable_paywall("0.005")
         platform_db.clear_payment_change_state()
-        # Mainnet -> Sepolia: a Mainnet payment already on its way still counts
-        platform_db.update_platform_settings({"default_balance_chain_id": 11155111}, actor_user_id="t")
-        acc, h = self._member()
-        r, _ = self._pay(h, self._tx_result(acc.address, "0.005", tx_chain=1), "c4", chain_id=1)
-        self.assertTrue(r.json()["success"], r.text)
-        # Sepolia -> Mainnet: free test ETH is refused immediately
-        platform_db.update_platform_settings({"default_balance_chain_id": 1}, actor_user_id="t")
-        acc2, h2 = self._member()
-        r2, _ = self._pay(h2, self._tx_result(acc2.address, "0.005", tx_chain=11155111), "c5", chain_id=11155111)
-        self.assertEqual(r2.status_code, 400, r2.text)
+        with self.assertRaises(ValueError):
+            platform_db.update_platform_settings({"default_balance_chain_id": 11155111}, actor_user_id="t")
+        self.assertFalse(self.client.get("/api/platform/pricing").json()["payments_updating"])
+
+    def test_an_old_network_snapshot_never_widens_the_accepted_network(self):
+        """A grace snapshot written by an older release (which still listed the previous network) must not
+        let a Mainnet payment into a Sepolia staging server, nor the reverse."""
+        from datetime import datetime, timezone
+        self._enable_paywall("0.005")
+        stale = {"changed_at": datetime.now(timezone.utc).isoformat(), "changed_keys": ["default_balance_chain_id"],
+                 "destinations": [], "chain_ids": [1, 11155111], "monthly_wei": "0", "yearly_wei": "0"}
+        platform_db.update_platform_settings({"payment_settings_previous": stale}, "t", _internal=True)
+        for server_chain, tx_chain, ref in ((11155111, 1, "c4"), (1, 11155111, "c5")):
+            with patch("eth_rpc.expected_chain_id", return_value=server_chain):
+                acc, h = self._member()
+                r, m = self._pay(h, self._tx_result(acc.address, "0.005", tx_chain=tx_chain), ref, chain_id=tx_chain)
+                self.assertEqual(r.status_code, 400, r.text)
+                m.assert_not_called()  # refused before any RPC request
 
     def test_two_quick_changes_still_accept_the_first_address(self):
         self._enable_paywall("0.005")
@@ -210,10 +219,13 @@ class TestMainnetConfirmations(unittest.TestCase):
     def _verify(self, chain_id, head, mined_in=100):
         sender = Account.create().address
         w3 = MagicMock()
+        w3.is_connected.return_value = True
+        w3.eth.chain_id = chain_id
         w3.eth.get_transaction_receipt.return_value = {"status": 1, "blockNumber": mined_in}
         w3.eth.get_transaction.return_value = {"from": sender, "to": self.DEST, "value": 10**16}
         w3.eth.block_number = head
-        with patch.object(eth_rpc, "get_w3_with_source", return_value=(w3, "test")):
+        with patch.object(eth_rpc, "_providers", return_value={"primary": w3}), \
+             patch.object(eth_rpc, "expected_chain_id", return_value=chain_id):
             return eth_rpc.verify_onchain_payment_transaction(
                 "0x" + "ab" * 32, chain_id, expected_sender=sender, expected_recipient=self.DEST,
                 allowed_chain_ids=[chain_id])

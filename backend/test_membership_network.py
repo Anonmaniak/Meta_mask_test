@@ -1,9 +1,11 @@
 """
-Membership follows the payment network the admin selected (/Admin456 -> Payment network).
+Membership follows the server's payment network, which its deployment environment fixes
+(production = Ethereum Mainnet, staging = Sepolia; RPC_URL / ALLOW_TESTNET_PAYMENTS). The admin can no
+longer switch it in /Admin456.
 
-A membership paid on Sepolia (test ETH) gives access only while Sepolia is selected. When the admin
-switches to Ethereum Mainnet, that member must pay again with real ETH; when the admin switches back,
-the Sepolia membership counts again. Each network keeps its own paid-until date.
+A membership paid on Sepolia (test ETH) gives access only on a Sepolia server. On a Mainnet server that
+member must pay again with real ETH; each network keeps its own paid-until date. The member's identity
+(wallet -> user id) is the same on both: only the membership is per network.
 """
 import os
 import secrets
@@ -35,8 +37,11 @@ class TestMembershipFollowsNetwork(_Fixtures):
     __test__ = True
 
     def _network(self, chain):
-        platform_db.update_platform_settings({"default_balance_chain_id": chain}, actor_user_id="test_admin")
-        platform_db.clear_payment_change_state("test_admin")  # skip the brief "payments updating" pause
+        """From here on, run as a server whose environment selects `chain` (a redeploy, not an admin click)."""
+        p = patch("eth_rpc.expected_chain_id", return_value=chain)
+        p.start()
+        self.addCleanup(p.stop)
+        platform_db.auth_cache.invalidate_all()
 
     def _pay(self, h, acc, chain, eth="0.002"):
         body = {"transaction_reference": "0x" + secrets.token_hex(32), "chain_id": chain,
@@ -65,7 +70,7 @@ class TestMembershipFollowsNetwork(_Fixtures):
         self.assertTrue(self._can_chat(h))
         self.assertTrue(self._status(h)["is_platform_paid"])
 
-        # Admin switches to Ethereum Mainnet -> the Sepolia membership no longer counts
+        # The server now runs on Ethereum Mainnet -> the Sepolia membership no longer counts
         self._network(MAINNET)
         self.assertFalse(self._can_chat(h))
         st = self._status(h)
@@ -81,7 +86,7 @@ class TestMembershipFollowsNetwork(_Fixtures):
         self.assertTrue(self._can_chat(h))
         self.assertTrue(self._status(h)["is_platform_paid"])
 
-        # Admin switches back to Sepolia -> the Sepolia membership counts again (kept per network)
+        # Back on a Sepolia server -> the Sepolia membership counts again (kept per network)
         self._network(SEPOLIA)
         self.assertTrue(self._can_chat(h))
 
@@ -102,7 +107,7 @@ class TestMembershipFollowsNetwork(_Fixtures):
         self.assertTrue(main["active"])
         # each network has its own 30 days; the Sepolia date did not move
         self.assertEqual(platform_db.get_subscription(uid, "platform", "platform", chain_id=SEPOLIA)["paid_until"], sep_until)
-        # with Mainnet selected, the default view is the Mainnet membership
+        # on a Mainnet server, the default view is the Mainnet membership
         self.assertEqual(platform_db.get_subscription(uid, "platform", "platform")["paid_until"], main["paid_until"])
 
 

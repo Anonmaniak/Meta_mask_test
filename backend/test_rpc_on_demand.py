@@ -70,7 +70,8 @@ class TestRpcOnDemand(_Fixtures):
         return {"h": admin_h, "dev": admin_dev}, r.json()["group"]["group_id"]
 
     def _no_rpc(self, why):
-        return patch("eth_rpc.get_w3_with_source", side_effect=AssertionError(why))
+        # _providers is where every RPC path (payment verification, get_w3, health probes) starts.
+        return patch("eth_rpc._providers", side_effect=AssertionError(why))
 
     def test_joining_a_group_never_reads_a_wallet_balance(self):
         _, gid = self._group_with_old_balance_rule()
@@ -111,8 +112,8 @@ class TestHealthNeverProbes(unittest.TestCase):
         with patch("eth_rpc.is_test_environment", return_value=False), \
              patch("eth_rpc.get_rpc_health_status", side_effect=AssertionError("probe from /api/health")):
             got = eth_rpc.peek_rpc_health_status()
-            self.assertIn("mainnet", got)
-            known = {"mainnet": {"configured": True, "connected": True}}
+            self.assertTrue(got.get("checking"))
+            known = {"network": "mainnet", "chain_id": 1, "connected": True}
             eth_rpc._rpc_health_cache.update({"at": 0.0, "value": known})  # stale on purpose
             self.assertIs(eth_rpc.peek_rpc_health_status(), known)  # reported, not refreshed
         eth_rpc._rpc_health_cache.update({"at": 0.0, "value": None})

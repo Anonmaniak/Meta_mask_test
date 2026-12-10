@@ -8,7 +8,7 @@ Architecture:
   - 1-to-1 & Multi-Device Private Chat: Olm v2 Double Ratchet (Vodozemac)
   - Encrypted Group Chat: IETF RFC 9420 Messaging Layer Security (MLS TreeKEM)
 - Open Public Chat: Readable real-time public room with configurable guest policy & moderation
-- Server-side Ethereum RPC wallet balance & on-chain payment verification
+- Server-side Ethereum RPC on-chain payment verification (RPC_URL / RPC_URL_FALLBACK)
 """
 
 import os
@@ -275,10 +275,12 @@ async def lifespan(app: FastAPI):
                   "plan includes 100 per project. On Neon Free set NEON_KEEP_ALIVE_ENABLED=false)")
 
         rpc_status = eth_rpc.get_cached_rpc_health_status(block_if_empty=True)  # one probe, seeds the cache
+        fb = rpc_status["fallback"]
         print(
             f"[OK] Zyphra Chat Platform ready | "
-            f"Mainnet RPC={rpc_status['mainnet']['connected']} | "
-            f"Sepolia RPC={rpc_status['sepolia']['connected']}"
+            f"Payment network={rpc_status['network']} (chain {rpc_status['chain_id']}) | "
+            f"RPC_URL={rpc_status['primary']['connected']} | "
+            f"RPC_URL_FALLBACK={fb['connected'] if fb.get('enabled') else 'not used'}"
         )
     else:
         try:

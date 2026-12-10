@@ -312,11 +312,12 @@ class PaymentNetworkTests(_Base):
         self.addCleanup(lambda: platform_db.update_platform_settings({platform_db.MEMBERSHIP_PRICE_KEY: "0"}, "test"))
         auth_cache.invalidate_all()
 
-    def _store_chain(self, cid):
-        """Saves the Active network while the server is still in development mode (as an older
-        release, or the Sepolia default of a fresh database, left it before going to production)."""
-        platform_db.update_platform_settings({"default_balance_chain_id": cid}, "test")
-        platform_db.clear_payment_change_state("test")
+    def _store_legacy_chain(self, cid):
+        """An "Active network" row left in the database by an older release. It is ignored now."""
+        _sql("DELETE FROM platform_settings WHERE setting_key = 'default_balance_chain_id'")
+        _sql("INSERT INTO platform_settings (setting_key, setting_value_json, updated_by, updated_at) "
+             "VALUES ('default_balance_chain_id', %s, 'old_release', '2026-01-01T00:00:00+00:00')", (str(cid),))
+        self.addCleanup(_sql, "DELETE FROM platform_settings WHERE setting_key = 'default_balance_chain_id'")
         auth_cache.invalidate_all()
 
     def _tx(self, wallet, cid):
@@ -330,25 +331,43 @@ class PaymentNetworkTests(_Base):
             return self.client.post("/api/platform/payments/verify", headers=member["h"], json={
                 "transaction_reference": ref or ("0x" + secrets.token_hex(32)), "chain_id": cid})
 
-    def test_production_refuses_sepolia_as_active_network(self):
-        with _env(RENDER="true"):
-            with self.assertRaises(ValueError) as cm:
-                platform_db.update_platform_settings({"default_balance_chain_id": 11155111}, "test")
-            self.assertIn("Mainnet only", str(cm.exception))
+    def test_network_comes_from_the_environment(self):
+        self.assertEqual(eth_rpc.expected_chain_id(), 11155111)  # development
+        for env, want in (({"RENDER": "true"}, 1), ({"ENVIRONMENT": "production"}, 1),
+                          ({"RENDER": "true", "ALLOW_TESTNET_PAYMENTS": "true"}, 11155111),
+                          ({"ENVIRONMENT": "production", "ALLOW_TESTNET_PAYMENTS": "1"}, 11155111)):
+            with _env(**env):
+                self.assertEqual(eth_rpc.expected_chain_id(), want, env)
+                self.assertEqual(platform_db.get_active_chain_id(), want, env)
+                self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [want], env)
+                self.assertEqual(platform_db.get_platform_pricing()["allowed_payment_chain_ids"], [want], env)
 
-    def test_production_uses_mainnet_even_if_sepolia_is_stored(self):
-        self._store_chain(11155111)  # also what a fresh database starts with
+    def test_admin_cannot_set_the_network_on_any_server(self):
+        for env in ({}, {"RENDER": "true"}, {"RENDER": "true", "ALLOW_TESTNET_PAYMENTS": "true"}):
+            with _env(**env):
+                for cid in (1, 11155111):
+                    with self.assertRaises(ValueError) as cm:
+                        platform_db.update_platform_settings({"default_balance_chain_id": cid}, "test")
+                    self.assertIn("server environment", str(cm.exception))
+
+    def test_production_uses_mainnet_even_if_an_old_release_stored_sepolia(self):
+        self._store_legacy_chain(11155111)  # what an old fresh database (or an admin click) left behind
         with _env(ENVIRONMENT="production"):
             auth_cache.invalidate_all()
             self.assertEqual(platform_db.get_active_chain_id(), 1)
             self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [1])
-            self.assertEqual(platform_db.get_platform_pricing()["allowed_payment_chain_ids"], [1])
-            self.assertEqual(platform_db.get_platform_settings()["default_balance_chain_id"], 1)
-            self.assertTrue(platform_db.stored_active_chain_id_differs())
-            self.assertTrue(any("Mainnet only" in n for n in startup_checks.payment_config_notes()))
+            self.assertNotIn("default_balance_chain_id", platform_db.get_platform_settings())
+            self.assertTrue(any("Ethereum Mainnet (chain 1)" in n for n in startup_checks.payment_config_notes()))
+
+    def test_staging_uses_sepolia_even_if_an_old_release_stored_mainnet(self):
+        self._store_legacy_chain(1)
+        with _env(RENDER="true", ALLOW_TESTNET_PAYMENTS="true"):
+            auth_cache.invalidate_all()
+            self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [11155111])
+            self.assertTrue(any("Sepolia" in n for n in startup_checks.payment_config_notes()))
 
     def test_production_never_credits_a_sepolia_payment(self):
-        self._store_chain(11155111)
+        self._store_legacy_chain(11155111)
         m = self._user()
         with _env(RENDER="true"):
             auth_cache.invalidate_all()
@@ -359,26 +378,29 @@ class PaymentNetworkTests(_Base):
             self.assertEqual(r.status_code, 200, r.text)
             self.assertTrue(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
 
-    def test_staging_server_may_use_sepolia(self):
+    def test_staging_server_takes_sepolia_only(self):
         with _env(RENDER="true", ALLOW_TESTNET_PAYMENTS="true"):
-            platform_db.update_platform_settings({"default_balance_chain_id": 11155111}, "test")
             auth_cache.invalidate_all()
             self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [11155111])
             m = self._user()
+            self.assertEqual(self._pay(m, 1).status_code, 400)  # Mainnet refused on staging
+            self.assertFalse(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
             self.assertEqual(self._pay(m, 11155111).status_code, 200)
             self.assertTrue(any("ALLOW_TESTNET_PAYMENTS" in w for w in startup_checks.collect_warnings()))
 
-    def test_development_is_unchanged(self):
-        platform_db.update_platform_settings({"default_balance_chain_id": 11155111}, "test")
-        auth_cache.invalidate_all()
-        self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [11155111])
-        platform_db.update_platform_settings({"default_balance_chain_id": 1}, "test")
-        auth_cache.invalidate_all()
-        self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [1])
+    def test_obsolete_rpc_variables_are_flagged(self):
+        with _env(RPC_URL_MAINNET="https://rpc.example/KEY1", RPC_URL_SEPOLIA="https://rpc.example/KEY2"):
+            text = " ".join(startup_checks.collect_warnings())
+        self.assertIn("RPC_URL_MAINNET is set but is IGNORED", text)
+        self.assertIn("RPC_URL_SEPOLIA is set but is IGNORED", text)
+        self.assertNotIn("KEY1", text)
+        self.assertNotIn("KEY2", text)
 
     def test_yearly_price_comes_from_the_server_not_the_browser(self):
         """The request carries no amount: the server requires 12 x the monthly price for a year."""
-        platform_db.update_platform_settings({"default_balance_chain_id": 1}, "test")
+        mainnet = _env(RENDER="true")
+        mainnet.start()
+        self.addCleanup(mainnet.stop)
         auth_cache.invalidate_all()
         m = self._user()
         wallet = e2ee_db.get_user_by_id(m["id"])["primary_wallet"]
@@ -391,65 +413,6 @@ class PaymentNetworkTests(_Base):
         self.assertFalse(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
         self.assertEqual(platform_db.get_platform_pricing()["plans"]["yearly"]["wei"],
                          str(12 * Web3.to_wei("0.004", "ether")))
-
-
-class _FakeEth:
-    def __init__(self, chain_id):
-        self._cid = chain_id
-
-    @property
-    def chain_id(self):
-        return self._cid
-
-
-class _FakeW3:
-    def __init__(self, chain_id, url):
-        self.eth = _FakeEth(chain_id)
-        self.provider = type("P", (), {"endpoint_uri": url})()
-
-    def is_connected(self):
-        return True
-
-
-class RpcNetworkTests(unittest.TestCase):
-    def setUp(self):
-        eth_rpc._endpoint_chain_cache.clear()
-        eth_rpc._wrong_network_logged.clear()
-
-    def _providers(self, **chains):
-        return {name: (_FakeW3(cid, f"https://rpc.example/{name}/SECRETKEY") if cid else None)
-                for name, cid in (("mainnet_primary", chains.get("mainnet_primary")),
-                                  ("mainnet_fallback", chains.get("mainnet_fallback")),
-                                  ("sepolia", chains.get("sepolia")), ("legacy", chains.get("legacy")))}
-
-    def test_wrong_network_endpoint_is_skipped(self):
-        with patch.object(eth_rpc, "_providers", return_value=self._providers(mainnet_primary=11155111, mainnet_fallback=1)):
-            with self.assertLogs("zyphra.eth_rpc", level="ERROR") as logs:
-                _, source = eth_rpc.get_w3_with_source(1)
-        self.assertEqual(source, "mainnet_fallback")
-        self.assertNotIn("SECRETKEY", "\n".join(logs.output))
-        self.assertIn("mainnet_primary", "\n".join(logs.output))
-
-    def test_sepolia_legacy_url_is_never_used_for_mainnet(self):
-        with patch.object(eth_rpc, "_providers", return_value=self._providers(legacy=11155111)):
-            with self.assertRaises(eth_rpc.EthereumRpcUnavailableError):
-                eth_rpc.get_w3_with_source(1)
-
-    def test_mainnet_endpoint_is_never_used_for_sepolia(self):
-        with patch.object(eth_rpc, "_providers", return_value=self._providers(sepolia=1, legacy=1)):
-            with self.assertRaises(eth_rpc.EthereumRpcUnavailableError):
-                eth_rpc.get_w3_with_source(11155111)
-
-    def test_correct_endpoints_still_work(self):
-        with patch.object(eth_rpc, "_providers", return_value=self._providers(mainnet_primary=1, sepolia=11155111)):
-            self.assertEqual(eth_rpc.get_w3_with_source(1)[1], "mainnet_primary")
-            self.assertEqual(eth_rpc.get_w3_with_source(11155111)[1], "sepolia_rpc")
-
-    def test_payment_verification_fails_closed_on_a_wrong_network_endpoint(self):
-        with patch.object(eth_rpc, "_providers", return_value=self._providers(mainnet_primary=11155111)):
-            with self.assertRaises(eth_rpc.EthereumRpcUnavailableError):
-                eth_rpc.verify_onchain_payment_transaction("0x" + "ab" * 32, chain_id=1, expected_recipient=DEST,
-                                                           allowed_chain_ids=[1])
 
 
 # ====================================================================================================

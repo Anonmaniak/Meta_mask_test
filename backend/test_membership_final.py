@@ -142,8 +142,11 @@ class DeviceSignOutTests(_Base):
 class ConcurrentPaymentTests(_Base):
     def setUp(self):
         super().setUp()
+        mainnet = patch("eth_rpc.expected_chain_id", return_value=1)  # production server: Mainnet
+        mainnet.start()
+        self.addCleanup(mainnet.stop)
         platform_db.update_platform_settings(
-            {"authorized_payment_destination": DEST, "default_balance_chain_id": 1,
+            {"authorized_payment_destination": DEST,
              platform_db.MEMBERSHIP_PRICE_KEY: "0.004"}, actor_user_id="test")
         platform_db.clear_payment_change_state("test")
 
@@ -279,8 +282,11 @@ class PostgresUpgradeTests(PostgresSchemaMixin, _Base):
 
     def _exercise_the_app(self):
         """Every path that used to read or write a level / balance column, through the real API."""
+        mainnet = patch("eth_rpc.expected_chain_id", return_value=1)  # production server: Mainnet
+        mainnet.start()
+        self.addCleanup(mainnet.stop)
         platform_db.update_platform_settings(
-            {"authorized_payment_destination": DEST, "default_balance_chain_id": 1,
+            {"authorized_payment_destination": DEST,
              platform_db.MEMBERSHIP_PRICE_KEY: "0.004"}, "t")
         platform_db.clear_payment_change_state("t")
         m, owner = self._login(), self._login()

@@ -962,16 +962,6 @@ select.admin-settings-input {
   gap: 18px;
 }
 
-.admin-network-toggle {
-  width: 100%;
-  min-height: 42px;
-}
-
-.admin-network-toggle .dropdown-theme-btn {
-  white-space: nowrap;
-  padding: 8px 12px;
-}
-
 .admin-settings-summary {
   padding: 11px 14px;
   background: var(--ok-soft);
@@ -2208,10 +2198,6 @@ select.admin-settings-input {
     padding: 0 9px;
     font-size: 0.78rem;
     gap: 5px;
-  }
-
-  .admin-network-toggle {
-    flex-wrap: wrap;
   }
 
   .admin-settings-panel {

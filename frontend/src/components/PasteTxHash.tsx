@@ -23,7 +23,8 @@ function explain(reason: string | undefined): string {
   if (r.includes('recipient mismatch')) return "This payment did not go to Zyphra's payment address.";
   if (r.includes('reverted')) return 'This transaction failed on the network, so no ETH was sent.';
   if (r.includes('insufficient')) return `The amount is below the membership price. ${reason}`;
-  if (r.includes('unsupported chain')) return 'This transaction is on a different network than the one Zyphra uses.';
+  if (r.includes('unsupported chain') || r.includes('payment network') || r.includes('signed for chain'))
+    return 'This transaction is on a different network than the one Zyphra uses.';
   return reason || 'This transaction could not be accepted.';
 }
 

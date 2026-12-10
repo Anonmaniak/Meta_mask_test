@@ -27,7 +27,7 @@ flowchart TB
 
     subgraph Infra["External Infrastructure & Persistence"]
         PG[("Neon PostgreSQL\n(or local_dev.sqlite3 Fallback)")]
-        ETH["Ethereum Mainnet / Sepolia\n(Read-Only JSON-RPC)"]
+        ETH["Ethereum JSON-RPC (read-only)\nRPC_URL + Mainnet RPC_URL_FALLBACK"]
     end
 
     UI --> Net
@@ -89,7 +89,7 @@ sequenceDiagram
 1. **Membership Payment (One ETH Price, Verified On-Chain)**:
    - The admin sets one monthly membership price in ETH (`membership_monthly_fee_eth`); a year costs exactly 12 x. `0` = free for everyone; no price set = payments closed and nobody gets in free. There is no USD price, exchange rate or price oracle.
    - Visitors start on `WelcomeGate` (after the one-time `WelcomeSplash`). Connected users without platform membership (`is_platform_paid == false`) are prompted with `PlatformAdmissionModal` displaying the monthly and yearly price in ETH and the authorized treasury destination (plus `"Already paid? Paste your transaction hash"` via `PasteTxHash.tsx`).
-   - Access to the chat workspace is granted strictly after verified on-chain payment confirmation: at least the exact plan price in wei (no tolerance), on the active network (Ethereum Mainnet only on a production server), to the treasury address, from one of the member's wallets.
+   - Access to the chat workspace is granted strictly after verified on-chain payment confirmation: at least the exact plan price in wei (no tolerance), on the server's environment-fixed network (Ethereum Mainnet only on production, Sepolia only on staging), to the treasury address, from one of the member's wallets.
 2. **Free Groups & Payment Settings Grace Period**:
    - All encrypted groups are free and have no level, price or minimum-balance requirement (removed fields an older app sends are ignored; legacy `group_entry` transactions can still be verified into `payment_records` for admin refund tracking and unlock nothing).
    - Changing `PAYMENT_SETTING_KEYS` pauses new payments for `PAYMENT_UPDATE_LOCK_MINUTES` (default `1` min) while accepting in-flight payments under `payment_settings_previous` for `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` (default `30` min; Sepolia test ETH is never accepted once Mainnet is active).

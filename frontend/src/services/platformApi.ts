@@ -11,6 +11,7 @@
  */
 
 import { getBaseApiUrl } from './api.ts';
+import type { RpcNetworkStatus } from '../types';
 import {
   resilientFetch,
   backoffDelay,
@@ -1071,7 +1072,7 @@ export async function fetchAdminOverview(adminToken?: string | null): Promise<{
     generated_at?: string;
   };
   online: { authenticated_users: number; public_viewers: number; admins_online?: number };
-  networks: Record<string, any>;
+  networks: RpcNetworkStatus;
 }> {
   return platformFetch('/admin/overview', undefined, adminToken);
 }
@@ -1265,15 +1266,20 @@ export async function fetchAdminSettings(
   return platformFetch('/admin/settings', undefined, adminToken);
 }
 
+/** The payment network is set by the server environment; the server refuses these keys. */
+const SERVER_OWNED_SETTING_KEYS = ['default_balance_chain_id', 'allowed_payment_chain_ids'];
+
 export async function updateAdminSettings(
   updates: Record<string, any>,
   adminToken?: string | null
 ): Promise<{ success: boolean; settings: Record<string, any> }> {
+  const body = { ...updates };
+  for (const key of SERVER_OWNED_SETTING_KEYS) delete body[key];
   return platformFetch(
     '/admin/settings',
     {
       method: 'PUT',
-      body: JSON.stringify(updates),
+      body: JSON.stringify(body),
     },
     adminToken
   );

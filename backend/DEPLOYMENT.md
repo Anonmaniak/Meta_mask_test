@@ -31,11 +31,13 @@ Keep them fully separate: a test-network payment must never be able to credit a 
 | Neon | a **separate** Neon project (or database) with its own URL; never a copy of production data | the production Neon project |
 | Frontend | Vercel Preview for branch `staging`, ideally with a fixed domain such as `staging.zyphra.in` | Vercel Production, `zyphra.in` |
 | `FRONTEND_URL` / `APP_DOMAIN` | the staging frontend origin / host | `https://zyphra.in[,https://www.zyphra.in]` / `zyphra.in` |
-| Payment network | Sepolia: set `ALLOW_TESTNET_PAYMENTS=true`, then choose Sepolia in `/Admin456` | **Ethereum Mainnet only.** Do not set `ALLOW_TESTNET_PAYMENTS` |
+| Payment network | **Sepolia only**: set `ALLOW_TESTNET_PAYMENTS=true` | **Ethereum Mainnet only.** Do not set `ALLOW_TESTNET_PAYMENTS` |
+| `RPC_URL` | a Sepolia endpoint | an Ethereum Mainnet endpoint |
+| `RPC_URL_FALLBACK` | optional; **never used** on staging (it is a Mainnet endpoint) | a second Ethereum Mainnet endpoint |
 | Treasury | a staging (test) wallet address | the real treasury wallet |
 | Admin login | its own `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` | its own, different values |
 
-**Network lock (enforced in code).** A server running in production mode takes payments on Ethereum Mainnet only: `/Admin456` refuses to select Sepolia, a stored Sepolia choice (including the Sepolia default of a fresh database) is treated as Mainnet, and a Sepolia transaction is rejected. Only a server with `ALLOW_TESTNET_PAYMENTS=true` (staging) may use Sepolia; the start-up log then prints a `[SECURITY][WARN]` line as a reminder. In addition, every RPC endpoint is asked which chain it serves (`eth_chainId`), and an endpoint that serves the wrong network (for example a Sepolia URL pasted into `RPC_URL_MAINNET`) is never used to verify a payment.
+**Network lock (enforced in code).** The payment network is decided by the server's environment only; there is no network setting in `/Admin456` and the admin API refuses one. A server in production mode (`RENDER` set, or `ENVIRONMENT=production`) takes **Ethereum Mainnet (chain 1) only**. A server with `ALLOW_TESTNET_PAYMENTS=true` (staging) takes **Sepolia (chain 11155111) only**, never Mainnet; the start-up log prints a `[SECURITY][WARN]` line as a reminder. Local development also uses Sepolia. A transaction on the other network is rejected, an old "Active network" value left in the database is ignored, and memberships are kept per network, so a Sepolia payment can never grant production membership. Every RPC endpoint is asked which chain it serves (`eth_chainId`) before it is used, and one serving the wrong chain (for example a Sepolia URL in production's `RPC_URL`) is never used: verification then fails closed.
 
 ---
 
@@ -50,13 +52,25 @@ Keep them fully separate: a test-network payment must never be able to credit a 
 
 ## 4. Ethereum RPC
 
-| Variable | Used for |
-| --- | --- |
-| `RPC_URL_MAINNET` | Mainnet (chain 1) payment checks. An Alchemy/Infura/QuickNode HTTPS URL; it contains an API key, keep it secret. |
-| `RPC_URL_MAINNET_FALLBACK` | Second Mainnet endpoint if the first fails (e.g. `https://ethereum-rpc.publicnode.com`). |
-| `RPC_URL_SEPOLIA` | Sepolia (chain 11155111) checks, **staging only**. Leave it unset on production. |
-| `RPC_URL` | Legacy fallback for either network; only used if it serves the requested chain. Leave unset. |
-| `PAYMENT_MAINNET_CONFIRMATIONS` | Blocks a Mainnet payment must be buried under before it counts (default `3`, range 1-12). |
+There are exactly **two** RPC settings. Both contain provider API keys: keep them secret (Render dashboard only). They are never written to logs or API responses; logs and errors name the setting (`RPC_URL` / `RPC_URL_FALLBACK`), not the URL.
+
+| Variable | Production (Mainnet) | Staging (Sepolia) |
+| --- | --- | --- |
+| `RPC_URL` | Primary Ethereum Mainnet endpoint (Alchemy/Infura/QuickNode HTTPS URL). Required. | Sepolia endpoint. Required. |
+| `RPC_URL_FALLBACK` | Second Ethereum Mainnet endpoint (e.g. `https://ethereum-rpc.publicnode.com`), used automatically when `RPC_URL` is unreachable, cannot report its chain, or fails during a lookup. | Optional and **ignored**: never contacted for Sepolia. |
+| `PAYMENT_MAINNET_CONFIRMATIONS` | Blocks a Mainnet payment must be buried under before it counts (default `3`, range 1-12). | not used (Sepolia needs 1) |
+
+How an endpoint is chosen for a payment check:
+
+1. The network comes from the environment (production = Mainnet, `ALLOW_TESTNET_PAYMENTS=true` = Sepolia), never from the database, `/Admin456` or the browser.
+2. `RPC_URL` is checked (reachable, and `eth_chainId` equals that network). If it passes, it is used; `RPC_URL_FALLBACK` is not contacted.
+3. **Mainnet only:** if `RPC_URL` is down, serves another chain, or fails mid-lookup, `RPC_URL_FALLBACK` is checked the same way and used. For 30 seconds after a failure the primary is tried after the fallback, so members do not wait for its timeout (10 s) on every payment.
+4. **Sepolia:** there is no fallback. If `RPC_URL` fails, the check fails.
+5. When no endpoint passes, nothing is credited: the payment stays *pending* (retryable, HTTP 503 "temporarily unavailable"), and the admin can retry it later from `/Admin456` → Payments.
+
+The chain answer of each endpoint is remembered per process, and the RPC is used only for payment checks (never on sign-in, joining a group or sending messages). `/api/health` reports the last known RPC status without a network call; the admin overview refreshes it at most every 30 seconds.
+
+**Upgrading from the old variables:** `RPC_URL_MAINNET`, `RPC_URL_MAINNET_FALLBACK` and `RPC_URL_SEPOLIA` are no longer read (the start-up log warns while they are set). Production: copy `RPC_URL_MAINNET` into `RPC_URL` and `RPC_URL_MAINNET_FALLBACK` into `RPC_URL_FALLBACK`. Staging: copy `RPC_URL_SEPOLIA` into `RPC_URL`. Then delete the three old variables.
 
 ---
 
@@ -75,7 +89,7 @@ Keep them fully separate: a test-network payment must never be able to credit a 
 | `NEON_DATABASE_URL` | production pooled Neon URL (secret) |
 | `FRONTEND_URL` | `https://zyphra.in` plus every other real site address, comma-separated (no localhost, no trailing slash) |
 | `APP_DOMAIN` | `zyphra.in` (set in `render.yaml`) |
-| `RPC_URL_MAINNET`, `RPC_URL_MAINNET_FALLBACK` | Mainnet endpoints (secret) |
+| `RPC_URL`, `RPC_URL_FALLBACK` | both Ethereum Mainnet endpoints (secret), section 4 |
 | `ADMIN_LOGIN_ID`, `ADMIN_LOGIN_PASSWORD` | from `python generate_admin_credentials.py` (secret) |
 | `ADMIN_WALLET_ADDRESSES` | optional: wallets made superadmin at sign-in |
 | `MAX_ONLINE_USERS` | `50` on Render Free (set in `render.yaml`); remove or raise after an upgrade |
@@ -83,8 +97,8 @@ Keep them fully separate: a test-network payment must never be able to credit a 
 | `NEON_KEEP_ALIVE_ENABLED`, `NEON_KEEP_ALIVE_INTERVAL_SECS` | `true` / `240` (set in `render.yaml`); **set `false` on the Neon Free plan** (section 14) |
 | optional | `DB_POOL_MIN`, `DB_POOL_MAX`, `AUTH_CACHE_TTL_SEC` (30), `PAYMENT_MAINNET_CONFIRMATIONS` |
 
-**Never set on production:** `ALLOW_TESTNET_PAYMENTS`, `ALLOW_SQLITE_FALLBACK`, `TESTING`, `ENABLE_API_DOCS`, `RPC_URL_SEPOLIA`.
-**Delete if still present** (no longer read): `PLATFORM_ENTRY_FEE_USD`, `PLATFORM_ENTRY_FEE_ETH`, `ETH_USD_PRICE`, `ETH_PRICE_CACHE_SECS`, `ETH_PRICE_STALE_OK_SECS`, `PAYMENT_PRICE_TOLERANCE_PCT`, `BALANCE_REFRESH_SECS`, `EXPECTED_CHAIN_ID`, `AUTHORIZED_PAYMENT_DESTINATION`.
+**Never set on production:** `ALLOW_TESTNET_PAYMENTS`, `ALLOW_SQLITE_FALLBACK`, `TESTING`, `ENABLE_API_DOCS`.
+**Delete if still present** (no longer read): `RPC_URL_MAINNET`, `RPC_URL_MAINNET_FALLBACK`, `RPC_URL_SEPOLIA`, `PLATFORM_ENTRY_FEE_USD`, `PLATFORM_ENTRY_FEE_ETH`, `ETH_USD_PRICE`, `ETH_PRICE_CACHE_SECS`, `ETH_PRICE_STALE_OK_SECS`, `PAYMENT_PRICE_TOLERANCE_PCT`, `BALANCE_REFRESH_SECS`, `EXPECTED_CHAIN_ID`, `AUTHORIZED_PAYMENT_DESTINATION`.
 
 Render sets `RENDER=true` itself, which switches on production mode (origin lock, Mainnet lock, no SQLite). On any other host set `ENVIRONMENT=production`.
 
@@ -130,14 +144,14 @@ Every step is done by you; nothing deploys on its own. Stop at any failed check.
 1. **Rotate credentials** that appeared in earlier ZIPs: Neon password (Neon → Roles → Reset password, then update `NEON_DATABASE_URL`), the Alchemy keys (Alchemy dashboard → app → rotate), `ADMIN_LOGIN_ID`/`ADMIN_LOGIN_PASSWORD` (`python backend/generate_admin_credentials.py`).
 2. **Neon restore window**: Neon → project → Settings → Instant restore. Free plan: 6 hours; paid plans: up to 7 days (Launch) or 30 days (Scale). Note the current time or take a snapshot before step 10.
 3. **Staging database**: create a separate Neon project `zyphra-staging` (same region); copy its pooled URL.
-4. **Deploy staging backend**: `git checkout -b staging && git push origin staging`; in Render create a web service from this repo (Root `backend`, branch `staging`, same build/start commands, Free, `MAX_ONLINE_USERS=50`, **`KEEP_ALIVE_ENABLED=false`** so the staging service does not use the workspace's free instance hours, section 14), with staging env vars (section 2) incl. `ALLOW_TESTNET_PAYMENTS=true`, `RPC_URL_SEPOLIA`, staging `FRONTEND_URL`/`APP_DOMAIN`.
-5. **Verify staging**: build log shows `[APPLIED] 001...016`, then `curl https://<staging-api>/api/health?deep=1` → `"status":"healthy"`, `"storage":"postgresql"`, `"database":"ok"`. The log shows `[SECURITY][WARN] ALLOW_TESTNET_PAYMENTS is on` (expected on staging only).
+4. **Deploy staging backend**: `git checkout -b staging && git push origin staging`; in Render create a web service from this repo (Root `backend`, branch `staging`, same build/start commands, Free, `MAX_ONLINE_USERS=50`, **`KEEP_ALIVE_ENABLED=false`** so the staging service does not use the workspace's free instance hours, section 14), with staging env vars (section 2) incl. `ALLOW_TESTNET_PAYMENTS=true`, `RPC_URL` = a Sepolia endpoint, staging `FRONTEND_URL`/`APP_DOMAIN`.
+5. **Verify staging**: build log shows `[APPLIED] 001...016`, then `curl https://<staging-api>/api/health?deep=1` → `"status":"healthy"`, `"storage":"postgresql"`, `"database":"ok"`. The log shows `[SECURITY][WARN] ALLOW_TESTNET_PAYMENTS is on` (expected on staging only), `[CONFIG] Payment network: Sepolia (chain 11155111)` and `Payment network=sepolia (chain 11155111) | RPC_URL=True | RPC_URL_FALLBACK=not used`.
 6. **Deploy staging frontend**: Vercel → Settings → Environment Variables → `VITE_BACKEND_URL` (Preview, branch `staging`) = staging API; push `staging`; assign `staging.zyphra.in` to the branch (Recommended).
 7. **Browser journey on staging**: section 9 steps A-K with a test wallet.
-8. **Sepolia payment on staging**: in staging `/Admin456` set the monthly ETH price, a staging treasury, Active network = Sepolia; pay monthly with Sepolia ETH; confirm *Active member*, the Payments page shows it confirmed, and re-submitting the same hash adds no days.
+8. **Sepolia payment on staging**: in staging `/Admin456` set the monthly ETH price and a staging treasury (Platform Settings shows *Payment network: Sepolia*, read-only); pay monthly with Sepolia ETH; confirm *Active member*, the Payments page shows it confirmed, and re-submitting the same hash adds no days.
 9. **Approve production configuration** (you): price, treasury address, `FRONTEND_URL`, plan (Free with `MAX_ONLINE_USERS=50`, or an upgrade with the variable removed), keep-alive choices (section 14). Run the staging load test (section 15) first.
 10. **Deploy production backend**: merge `staging` into `main` (`git checkout main && git merge --no-ff staging && git push origin main`). Render builds and runs migrations (016 once).
-11. **Verify production**: build log `[APPLIED] 016...` (others `[SKIP]`); `/api/health?deep=1` healthy on PostgreSQL; no `[SECURITY][WARN]` lines except ones you expect.
+11. **Verify production**: build log `[APPLIED] 016...` (others `[SKIP]`); `/api/health?deep=1` healthy on PostgreSQL with `"networks": {"network": "mainnet", "chain_id": 1, "connected": true, ...}`; the start-up log shows `Payment network=mainnet (chain 1) | RPC_URL=True | RPC_URL_FALLBACK=True`; no `[SECURITY][WARN]` lines except ones you expect.
 12. **Deploy production frontend**: Vercel Production `VITE_BACKEND_URL` = production API; redeploy.
 13. **Verify production in a browser**: wallet sign-in, live updates (a DM arrives without reload), groups, members' room, `/terms`, `/privacy`, `/refunds` open.
 14. **One small real Mainnet payment** (section 10).
@@ -153,7 +167,7 @@ A. New wallet connects; B. signs in (one MetaMask signature); C. device set up (
 
 ## 10. Treasury check and the first real payment
 
-1. In `/Admin456` → Platform Settings, read the **Treasury Destination Address** character by character against the wallet you control (open that wallet and compare all 42 characters, not just the start and end). Confirm **Active network = Ethereum Mainnet**.
+1. In `/Admin456` → Platform Settings, read the **Treasury Destination Address** character by character against the wallet you control (open that wallet and compare all 42 characters, not just the start and end). Confirm Platform Settings shows **Payment network: Ethereum Mainnet (chain 1)** (read-only; it comes from the server environment).
 2. Send yourself a tiny test amount to that address from another wallet and see it arrive in the treasury wallet.
 3. Temporarily set a small monthly price (for example `0.001`), save, wait for the "payments updating" pause to end (1 minute).
 4. From a fresh member wallet, pay the monthly plan. In MetaMask check the recipient equals the treasury address and the network is Ethereum Mainnet before confirming.

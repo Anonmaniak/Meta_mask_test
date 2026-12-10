@@ -23,7 +23,7 @@ from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger("platform_routes")
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from fastapi import (
     APIRouter,
     Depends,
@@ -354,7 +354,6 @@ class AdminSettingsUpdateRequest(BaseModel):
     public_chat_retention_days: Optional[int] = Field(None, ge=1, le=3650)
     username_cooldown_hours: Optional[int] = Field(None, ge=0, le=720)
     username_reservation_days: Optional[int] = Field(None, ge=0, le=365)
-    default_balance_chain_id: Optional[int] = Field(None, ge=1)
     authorized_payment_destination: Optional[str] = Field(None, max_length=42)
     # MONTHLY membership price in ETH; a year costs exactly 12 x this. "0" = membership is free.
     membership_monthly_fee_eth: Optional[str] = Field(None, max_length=26, pattern=ETH_AMOUNT_PATTERN)
@@ -362,6 +361,18 @@ class AdminSettingsUpdateRequest(BaseModel):
     announcement_text: Optional[str] = Field(None, max_length=280)
     announcement_level: Optional[str] = Field(None, pattern=r"^(info|warning)$")
     announcement_ends_at: Optional[str] = Field(None, max_length=40)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_network_change(cls, data: Any) -> Any:
+        """The payment network is fixed by the server environment: an attempt to set the old
+        "Active Ethereum Network" is refused, not silently ignored."""
+        if isinstance(data, dict) and any(k in data for k in platform_db.OBSOLETE_NETWORK_SETTING_KEYS):
+            raise ValueError(
+                "The payment network is set by the server environment (RPC_URL) and cannot be changed "
+                "from the admin console. Reload /Admin456."
+            )
+        return data
 
 
 class PaymentDestinationUpdateRequest(StrictModel):
@@ -1039,14 +1050,10 @@ def submit_abuse_report(
 # AUTHORITATIVE SERVER-SIDE VERIFIED PAYMENT RECORDS
 # ============================================================================
 
-def _allowed_chains_with_previous(prev: Optional[Dict[str, Any]]) -> List[int]:
-    """The active network, plus the previous one shortly after the admin switched networks."""
-    chains = list(platform_db.get_allowed_payment_chain_ids())
-    # Only real-money Mainnet is carried over. After switching FROM the Sepolia test network to Mainnet,
-    # free test ETH must never be accepted, not even for a minute.
-    if 1 in platform_db.previous_chain_ids(prev) and 1 not in chains:
-        chains.append(1)
-    return chains
+def _payment_chains() -> List[int]:
+    """The one network this server takes payments on (from its environment, never from a setting or
+    the browser). There is no grace period for another network: the network cannot change at runtime."""
+    return list(platform_db.get_allowed_payment_chain_ids())
 
 
 def _accepted_destinations(current: Optional[str], prev: Optional[Dict[str, Any]]) -> List[str]:
@@ -1104,14 +1111,13 @@ def submit_and_verify_payment(
         )
 
     clean_ref = payload.transaction_reference.strip().lower()
-    settings = platform_db.get_platform_settings()
-    cid = int(payload.chain_id or settings.get("default_balance_chain_id") or 1)
+    cid = int(payload.chain_id or platform_db.get_active_chain_id())
     # Settings in force before the admin's last change (only shortly after a change): a payment that
-    # was already on its way to the old address / network / price is still accepted.
+    # was already on its way to the old address / price is still accepted.
     prev_settings = platform_db.get_previous_payment_settings()
 
-    # 1. Enforce allowed chain / network
-    allowed_chains = _allowed_chains_with_previous(prev_settings)
+    # 1. Enforce the server's payment network (a Sepolia tx on a Mainnet server, or the reverse, stops here)
+    allowed_chains = _payment_chains()
     if cid not in allowed_chains:
         logger.warning("Payment verification rejected: chain_id %s is not in allowed chains %s", cid, allowed_chains)
         try:
@@ -1523,7 +1529,7 @@ def admin_retry_payment_verification_endpoint(
             detail="Payment has reached the maximum allowed verification retries (10). Cannot retry further.",
         )
 
-    cid = record.get("chain_id") or 1
+    cid = record.get("chain_id") or platform_db.get_active_chain_id()
     tx_ref = record["transaction_reference"]
 
     authorized_dest = platform_db.get_authorized_payment_destination()
@@ -1534,7 +1540,7 @@ def admin_retry_payment_verification_endpoint(
         )
 
     retry_prev = platform_db.get_previous_payment_settings()
-    allowed_chains = _allowed_chains_with_previous(retry_prev)
+    allowed_chains = _payment_chains()
     retry_dests = _accepted_destinations(authorized_dest, retry_prev)
     if cid not in allowed_chains:
         raise HTTPException(

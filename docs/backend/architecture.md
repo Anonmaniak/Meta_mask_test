@@ -28,7 +28,7 @@ flowchart LR
     PlatRouter --> AdminAuth["admin_auth.py\n(/Admin456 Login & Sessions)"]
     PlatRouter --> PlatDB["platform_db.py\n(Pricing, Payments, Support, RBAC)"]
     PlatRouter --> SupportDB["support_db.py\n(Talk to Admin Threads)"]
-    PlatRouter --> EthRPC["eth_rpc.py\n(Mainnet / Sepolia JSON-RPC)"]
+    PlatRouter --> EthRPC["eth_rpc.py\n(RPC_URL + Mainnet RPC_URL_FALLBACK)"]
     E2EERouter --> E2EEDB["e2ee_db.py"]
     PlatRouter --> ChatDB["chat_db.py"]
 
@@ -46,7 +46,7 @@ flowchart LR
    - Every user record in `chat_users` is keyed by immutable `usr_<24-hex>`.
    - Changing `@username` or rotating primary Ethereum wallets updates `chat_users` / `chat_user_wallets`, appends to `username_history` / `wallet_change_history`, and revokes stale wallet sessions without breaking conversation foreign keys or E2EE device identities.
 2. **Idempotent On-Chain Payment Verification & Recipient Validation**:
-   - Submitted transaction hashes (`POST /api/platform/payments/verify`) are verified via Ethereum JSON-RPC receipts (`eth_getTransactionReceipt` + `eth_getTransaction`), using Mainnet (`chain_id=1`, `RPC_URL_MAINNET`) or Sepolia (`chain_id=11155111`, `RPC_URL_SEPOLIA`) as selected by Admin `default_balance_chain_id`. Mainnet requires `PAYMENT_MAINNET_CONFIRMATIONS` (default `3`); Sepolia requires `1`.
+   - Submitted transaction hashes (`POST /api/platform/payments/verify`) are verified via Ethereum JSON-RPC receipts (`eth_getTransactionReceipt` + `eth_getTransaction`), on the one network fixed by the server environment (`eth_rpc.expected_chain_id()`: production = Mainnet `chain_id=1`, `ALLOW_TESTNET_PAYMENTS=true` staging and development = Sepolia `chain_id=11155111`; never an admin setting or browser input). `RPC_URL` is the primary endpoint; on Mainnet only, `RPC_URL_FALLBACK` is used when the primary is down. Each endpoint must answer `eth_chainId` with the expected chain before use; otherwise verification fails closed. Mainnet requires `PAYMENT_MAINNET_CONFIRMATIONS` (default `3`); Sepolia requires `1`.
    - Authoritative destination check: transaction recipient must match the server-controlled `authorized_payment_destination` setting (or prior destination during the 30-min `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` window after an admin settings change). Wrong-destination and pending contract-creation transactions (`to=None`) are rejected immediately (`failed`).
    - Sender check: transaction sender must match any active linked wallet of the authenticated user (`allowed_senders`).
    - Network check: transaction chain ID must be within the allowed payment chain IDs (Mainnet is carried over during the 30-min grace window; Sepolia is never accepted once Mainnet is active).

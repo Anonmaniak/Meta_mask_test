@@ -31,10 +31,10 @@ Copy `backend/.env.example` to `backend/.env`:
 | `NEON_DATABASE_URL` | **Yes (Prod)** | PostgreSQL TLS connection string (`postgresql://user:pass@host/dbname?sslmode=require`; also accepts `DATABASE_URL` / `POSTGRES_URL` aliases). Falls back to persistent local SQLite (`backend/local_dev.sqlite3`) for local dev when unset, and thread-safe `:memory:` SQLite during automated unit tests. |
 | `FRONTEND_URL` | **Yes (Prod)** | Comma-separated allowed CORS origins (e.g., `http://localhost:5173,https://zyphra.in`); first origin is also used as the SIWE `APP_URI`. Localhost / `127.0.0.1` / `[::1]` dev ports are also allowed automatically. |
 | `APP_DOMAIN` | No | Expected domain in EIP-4361 SIWE statements (default: `zyphra.in`; `localhost` also accepted in dev). |
-| `RPC_URL_MAINNET` | Recommended | Primary read-only Ethereum Mainnet JSON-RPC endpoint (`chain_id=1`) used to verify membership payments. |
-| `RPC_URL_MAINNET_FALLBACK` | Optional | Automatic failover Ethereum Mainnet JSON-RPC endpoint. |
-| `RPC_URL_SEPOLIA` | Recommended | Read-only Ethereum Sepolia Testnet JSON-RPC endpoint (`chain_id=11155111`). |
-| _(Admin console only)_ | - | Active network, the monthly membership price in ETH (yearly = 12 x) and the payment destination wallet are managed in `/Admin456` (Platform Settings), not by environment variables. |
+| `RPC_URL` | **Yes** | Primary read-only JSON-RPC endpoint for this server's payment network: Ethereum Mainnet (`chain_id=1`) on production, Sepolia (`chain_id=11155111`) on staging / local development. |
+| `RPC_URL_FALLBACK` | Recommended (production) | Second Ethereum **Mainnet** endpoint, used automatically when the Mainnet primary is down. Never used for Sepolia. |
+| `ALLOW_TESTNET_PAYMENTS` | Staging only | Makes a production-mode server a Sepolia (staging) server: Sepolia payments only, no Mainnet. Never on production. |
+| _(Admin console only)_ | - | The monthly membership price in ETH (yearly = 12 x) and the payment destination wallet are managed in `/Admin456` (Platform Settings). The payment network is **not** a setting: it follows the environment (see `DEPLOYMENT.md` section 4). |
 | `DB_POOL_MIN` / `DB_POOL_MAX` | Optional | PostgreSQL pool bounds (`3` / `10`) plus `DB_POOL_VALIDATE_AFTER_SECS` (`25`) and `DB_CONNECT_RETRIES` (`4`). |
 | `AUTH_CACHE_TTL_SEC` | Optional | In-memory TTL in seconds for auth/session/group/policy lookups (default: `30`). |
 | `PORT` | No | Uvicorn HTTP & WebSocket server port (default: `10000`). |

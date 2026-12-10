@@ -45,11 +45,13 @@ services:
         sync: false
       - key: NEON_DATABASE_URL
         sync: false
-      - key: RPC_URL_MAINNET
+      # Payment verification RPC: exactly two settings (secret, they contain provider API keys).
+      # Production (this service): both Ethereum Mainnet endpoints, chain 1.
+      # A staging service instead sets RPC_URL to a Sepolia endpoint and ALLOW_TESTNET_PAYMENTS=true;
+      # RPC_URL_FALLBACK is never used there. The network cannot be changed in /Admin456.
+      - key: RPC_URL
         sync: false
-      - key: RPC_URL_MAINNET_FALLBACK
-        sync: false
-      - key: RPC_URL_SEPOLIA
+      - key: RPC_URL_FALLBACK
         sync: false
       - key: ADMIN_WALLET_ADDRESSES
         sync: false

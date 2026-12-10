@@ -125,13 +125,20 @@ class LockoutDesignTests(unittest.TestCase):
 class StartupSelfCheckTests(unittest.TestCase):
     def _clean_env(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.endswith("PRIVATE_KEY") and k not in
-               ("MONGO_URL", "MONGODB_URI", "MONGO_URI", "ADMIN_LOGIN_ID", "ADMIN_LOGIN_PASSWORD", "ADMIN_TOKEN")}
+               ("MONGO_URL", "MONGODB_URI", "MONGO_URI", "ADMIN_LOGIN_ID", "ADMIN_LOGIN_PASSWORD", "ADMIN_TOKEN",
+                "RPC_URL", "RPC_URL_MAINNET", "RPC_URL_MAINNET_FALLBACK", "RPC_URL_SEPOLIA", "EXPECTED_CHAIN_ID")}
         env.update(extra)
         return patch.dict(os.environ, env, clear=True)
 
     def test_clean_environment_has_no_warnings(self):
-        with self._clean_env(ADMIN_LOGIN_ID=STRONG_ID, ADMIN_LOGIN_PASSWORD=STRONG_PW):
+        with self._clean_env(ADMIN_LOGIN_ID=STRONG_ID, ADMIN_LOGIN_PASSWORD=STRONG_PW,
+                             RPC_URL="https://rpc.example/v2/KEY"):
             self.assertEqual(startup_checks.collect_warnings(), [])
+
+    def test_missing_rpc_url_is_flagged(self):
+        with self._clean_env(ADMIN_LOGIN_ID=STRONG_ID, ADMIN_LOGIN_PASSWORD=STRONG_PW):
+            os.environ.pop("RPC_URL", None)
+            self.assertTrue(any("RPC_URL is not set" in w for w in startup_checks.collect_warnings()))
 
     def test_leftover_wallet_key_and_mongo_url_are_flagged_without_printing_values(self):
         secret_key, secret_url = "5" * 64, "mongodb+srv://user:topsecret@cluster.example/db"
