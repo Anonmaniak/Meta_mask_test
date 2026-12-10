@@ -51,7 +51,11 @@ type AdminTab = 'overview' | 'users' | 'groups' | 'payments' | 'access' | 'repor
 function paymentNetworkLabel(net?: RpcNetworkStatus | null): string {
   if (!net || !net.chain_id) return 'Loading\u2026';
   const name = net.chain_id === 1 ? 'Ethereum Mainnet' : net.chain_id === 11155111 ? 'Sepolia (test network)' : `Chain ${net.chain_id}`;
-  const state = net.checking ? 'checking RPC\u2026' : net.connected ? 'RPC connected' : 'RPC not reachable';
+  let state: string;
+  if (net.checking) state = 'checking RPC\u2026';
+  else if (net.connected) state = net.primary?.connected ? 'RPC connected' : 'RPC connected (using RPC_URL_FALLBACK)';
+  else if (!net.primary?.configured) state = 'RPC_URL is not set on the server';
+  else state = `RPC_URL ${net.primary?.issue || 'not reachable'}`; // e.g. "serves chain 1, not 11155111"
   return `${name} (chain ${net.chain_id}) \u00b7 ${state}`;
 }
 
