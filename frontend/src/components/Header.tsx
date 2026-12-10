@@ -161,7 +161,7 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Brand Monolith */}
       <div className="brand-block" onClick={() => setActiveSection('open_chat')}>
         <div className="brand-monolith" aria-hidden="true">Z</div>
-        <div className="brand-title">Zyphra</div>
+        <div className="brand-title">Zyphra.in</div>
       </div>
 
       {/* Responsive 9-Section Navigation Bar (hidden until access is granted) */}

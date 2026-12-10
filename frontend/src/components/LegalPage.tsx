@@ -45,7 +45,7 @@ export default function LegalPage({ kind }: { kind: LegalKind }) {
   const doc = LEGAL_DOCS[kind];
   useEffect(() => {
     const before = document.title;
-    document.title = `${doc.title} (draft) | Zyphra`;
+    document.title = `${doc.title} (draft) | Zyphra.in`;
     return () => {
       document.title = before;
     };
@@ -53,8 +53,8 @@ export default function LegalPage({ kind }: { kind: LegalKind }) {
   return (
     <div className="legal-page">
       <header className="legal-page__top">
-        <a className="legal-page__brand" href="/" aria-label="Zyphra home">
-          <span className="legal-page__seal" aria-hidden="true">Z</span> Zyphra
+        <a className="legal-page__brand" href="/" aria-label="Zyphra.in home">
+          <span className="legal-page__seal" aria-hidden="true">Z</span> Zyphra.in
         </a>
         <LegalLinks className="legal-page__nav" label="Policies" />
       </header>
@@ -90,7 +90,7 @@ export default function LegalPage({ kind }: { kind: LegalKind }) {
         ))}
 
         <p className="legal-page__back">
-          <a href="/">Back to Zyphra</a>
+          <a href="/">Back to Zyphra.in</a>
         </p>
       </main>
     </div>

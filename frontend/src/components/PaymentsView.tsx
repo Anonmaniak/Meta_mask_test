@@ -185,7 +185,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div className="mcard">
               <div className="mcard__top">
-                <span className="mcard__brand">Zyphra</span>
+                <span className="mcard__brand">Zyphra.in</span>
                 <span className="mcard__seal">Z</span>
               </div>
               <div className="mcard__main">

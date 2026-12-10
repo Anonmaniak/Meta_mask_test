@@ -38,7 +38,7 @@ export default function WelcomeGate({
             For the one percent of the one percent.
           </h1>
           <p className="wg__lede">
-            Zyphra is a private members&rsquo; club. Speak freely in end-to-end encrypted chats and
+            Zyphra.in is a private members&rsquo; club. Speak freely in end-to-end encrypted chats and
             groups, with a membership tied to nothing but your wallet.
           </p>
 
@@ -93,7 +93,7 @@ export default function WelcomeGate({
         <div className="wg__object" aria-hidden="true">
           <div className="mcard wg__card">
             <div className="mcard__top">
-              <span className="mcard__brand">Zyphra</span>
+              <span className="mcard__brand">Zyphra.in</span>
               <span className="mcard__seal">Z</span>
             </div>
             <div className="mcard__main">

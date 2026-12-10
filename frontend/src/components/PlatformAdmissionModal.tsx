@@ -353,7 +353,7 @@ export const PlatformAdmissionModal: React.FC<PlatformAdmissionModalProps> = ({
                 {renewing ? 'Renew your membership' : 'Payment required'}
               </h3>
               <p style={{ margin: '2px 0 0', fontSize: '0.92rem', color: 'var(--text-secondary)' }}>
-                {renewing ? 'Membership paid in ETH: monthly or yearly' : 'Complete your membership payment in ETH to enter Zyphra'}
+                {renewing ? 'Membership paid in ETH: monthly or yearly' : 'Complete your membership payment in ETH to enter Zyphra.in'}
               </p>
             </div>
           </div>
