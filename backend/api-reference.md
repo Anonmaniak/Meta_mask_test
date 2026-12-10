@@ -3,7 +3,7 @@
 Base Local URL: `http://localhost:10000/api`  
 WebSocket Endpoints:
 - `ws://localhost:10000/ws/e2ee` (Encrypted DM & MLS notification stream)
-- `ws://localhost:10000/ws/public-chat` (Open Public Chat feed & `Watching` viewer count)
+- `ws://localhost:10000/ws/public-chat` (Open Public Chat feed for authenticated Paid Members)
 - `ws://localhost:10000/ws/member-presence` (Connected member heartbeat & `Active Live` counter)
 
 ---
@@ -14,7 +14,7 @@ WebSocket Endpoints:
 Ultra-lightweight liveness endpoint (`{"status": "ok", "pong": true, "service": "zyphra-chat-platform", "timestamp": ...}`) with zero database or RPC calls, used by Render self-pings (`KEEP_ALIVE_INTERVAL_SECS=600`).
 
 ### `GET /api/health`
-Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` (`postgresql` or `sqlite_fallback`), and the last known Ethereum RPC network status (`eth_rpc.peek_rpc_health_status()`) without triggering live RPC network calls (probing happens at startup and on the `/Admin456` overview via `get_cached_rpc_health_status()`, `RPC_HEALTH_TTL_SECS = 30.0`). Passing `?deep=1` also runs `chat_db.ping_pg_health()` (`database: "ok" | "unavailable"`) to wake a suspended Neon compute and refresh pooled connections on initial app load.
+Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` (`postgresql` or `sqlite_fallback`), and the last known Ethereum RPC network status (`networks`: `{network, chain_id, configured, connected, primary, fallback}`, via `eth_rpc.peek_rpc_health_status()` without URLs or live RPC network calls; probing happens at startup and on the `/Admin456` overview via `get_cached_rpc_health_status()`, `RPC_HEALTH_TTL_SECS = 30.0`). Passing `?deep=1` also runs `chat_db.ping_pg_health()` (`database: "ok" | "unavailable"`) to wake a suspended Neon compute and refresh pooled connections on initial app load.
 
 ### Request-Body Size Limits (`RequestBodyLimitMiddleware`)
 Enforced across all HTTP requests before JSON parsing, authentication, or database work (for both declared `Content-Length` and chunked/streaming bodies; oversized payloads return `413 Payload Too Large`, invalid `Content-Length` returns `400 Bad Request`):
@@ -54,7 +54,7 @@ Enforced across all HTTP requests before JSON parsing, authentication, or databa
 | `POST /api/e2ee/groups/{group_id}/commits` | Session | Submits an atomic MLS Commit. For member additions or removals, strictly enforces `is_group_admin`, verifies committer device is active, validates active device ownership for added members, and checks non-blocked status. Added members who did not ask to join (no pending join request, not already in the group) are saved as `invited` and get a `group_invitation` realtime event; their Welcome is held until they accept. Returns `HTTP 409` on stale epoch. |
 | `GET /api/e2ee/groups/{group_id}/sync` | Session | Retrieves ordered MLS Commits (`after_epoch`) and pending `Welcome` envelopes for an active device. |
 | `POST /api/e2ee/groups/{group_id}/welcomes/{welcome_id}/ack` | Session | Acknowledges receipt of a pending MLS welcome, returning `{"success": true, "acknowledged": true, "consumed": true}`. |
-| `POST /api/e2ee/groups/{group_id}/messages` | Session | Relays an MLS `PrivateMessage` ciphertext (enforcing active device status, membership, and ETH group access policy). Returns `409` `{code: "epoch_conflict", current_epoch, expected_epoch}` on stale epoch, `409` `{code: "message_id_conflict"}` on cross-chat/sender/table `message_id` reuse, and `{success: true, message, replayed: true}` on same-sender same-group `message_id` retries (without re-sending WS or `@mention` events). |
+| `POST /api/e2ee/groups/{group_id}/messages` | Session | Relays an MLS `PrivateMessage` ciphertext (enforcing active device status and active group membership; all groups are free). Returns `409` `{code: "epoch_conflict", current_epoch, expected_epoch}` on stale epoch, `409` `{code: "message_id_conflict"}` on cross-chat/sender/table `message_id` reuse, and `{success: true, message, replayed: true}` on same-sender same-group `message_id` retries (without re-sending WS or `@mention` events). |
 | `GET /api/e2ee/groups/{group_id}/messages` | Session | Returns MLS group ciphertexts strictly for `epoch >= joined_epoch` (pre-join secrecy) with `after_seq` and `limit` support. |
 | `POST /api/e2ee/attachments` | Session | Uploads `AES-256-GCM` ciphertext blob (up to 14 MB) after rejecting muted accounts (`403`), validating uploader device & scope via `_resolve_upload_attachment_scope` (active membership for `group`; existing non-blocked peer for `dm` `usr_...`; active participant & non-blocked peer for `dm` `conv_...`; self-target rejected with `400`), and verifying constant-time `SHA-256` digest. |
 | `GET /api/e2ee/attachments/{id}` | Session | Downloads authorized attachment ciphertext (`410 Gone` if revoked, `403` if unauthorized/blocked). |
@@ -86,15 +86,15 @@ Enforced across all HTTP requests before JSON parsing, authentication, or databa
 | `GET /api/platform/groups/{group_id}/policy` & `PUT ...` | Session / Admin | Reads or updates a group's `description`, `visibility` and `require_invitation`. Removed fields an older app still sends are ignored. |
 | `POST /api/platform/groups/{group_id}/invites`, `GET ...` & `DELETE .../{invite_code}` | Group Admin | **410 Gone**: invite links were removed. |
 | `POST /api/platform/groups/join-by-invite/{invite_code}` | Session | **410 Gone**: invite links were removed. |
-| `POST /api/platform/groups/{group_id}/join-request` | Session | Submits a join request for a `public` group (verifies minimum-ETH eligibility and `require_invitation` policy). |
+| `POST /api/platform/groups/{group_id}/join-request` | Session | Submits a join request for a `public` group (verifies account standing and `require_invitation` policy). |
 | `GET /api/platform/groups/{group_id}/join-requests` | Group Admin | Lists pending join requests with applicant public device status for 1-click MLS `Approve & Add`. |
 | `POST /api/platform/groups/{group_id}/leave` | Session | Self-service **Leave Group** for active group members, cleanly purging unconsumed welcomes. |
 | `POST /api/platform/groups/{group_id}/members/{target_user_id}/role` | Group Admin | Promotes/demotes group members (`admin` / `member`). |
 | `POST /api/platform/reports` | Session | Submits an abuse report (`public_chat`, `dm`, `group`, or `user` scope). |
-| `POST /api/platform/admin/login` | Public (Slowdown-Guarded) | Authenticates `/Admin456` console login (`login_id`, `password`, `extra="forbid"`) against server-only `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD`; returns `{ token, expires_in_seconds, idle_timeout_seconds }` (`401` invalid credentials, `429` locked out, `503` unconfigured). Failed attempts slow every later attempt (up to 8 s); no IP is read and nobody is locked out. |
+| `POST /api/platform/admin/login` | Public (Slowdown-Guarded) | Authenticates `/Admin456` console login (`login_id`, `password`, `extra="forbid"`) against server-only `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD`; returns `{ token, expires_in_seconds, idle_timeout_seconds }` (`401` invalid credentials, `503` unconfigured). Failed attempts slow every later attempt (up to 8 s); no IP is read and nobody is locked out. |
 | `GET /api/platform/admin/session` | `X-Admin-Token` | Validates an active `/Admin456` session token and refreshes its 30-minute idle timer (`401` if invalid/expired). |
 | `POST /api/platform/admin/logout` | `X-Admin-Token` | Immediately revokes the `/Admin456` session token in server memory. |
-| `GET /api/platform/admin/overview` | Mod / Admin | Returns aggregate platform health, RPC network status, and activity counters (accepts `/Admin456` `X-Admin-Token`, RBAC wallet session, or `>= 24`-char `ADMIN_TOKEN`). |
+| `GET /api/platform/admin/overview` | Mod / Admin | Returns aggregate platform health, `networks` RPC status (`{network, chain_id, configured, connected, primary, fallback}` without URLs), and activity counters (accepts `/Admin456` `X-Admin-Token`, RBAC wallet session, or `>= 24`-char `ADMIN_TOKEN`). |
 | `GET /api/platform/admin/users` & `.../{target_user_id}/inspect` | Mod / Admin | Single-query user search (`admin_list_users`) and detailed account inspection (wallet/username/membership/payment/device history). |
 | `POST /api/platform/admin/users/{target_user_id}/moderate` | Mod / Admin | Mutes (`duration_hours`), suspends, or restores an account and writes `moderation_actions` + `audit_logs`. Automatic expiration unblocks expired actions. |
 | `POST /api/platform/admin/users/{target_user_id}/role` | Superadmin | Grants or revokes `superadmin` / `moderator` RBAC roles. |

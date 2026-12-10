@@ -10,7 +10,7 @@ This document details the technical and user-facing workflows across **Zyphra.in
 sequenceDiagram
     autonumber
     actor User as User + MetaMask
-    participant UI as Zyphra SPA (WelcomeGate / App.tsx)
+    participant UI as Zyphra.in SPA (WelcomeGate / App.tsx)
     participant Vault as IndexedDB AES-256-GCM Vault
     participant API as FastAPI (/api/e2ee & /api/platform)
     participant PG as Neon PostgreSQL
@@ -51,7 +51,7 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     actor Member as Connected Member
-    participant UI as Zyphra SPA (PasteTxHash)
+    participant UI as Zyphra.in SPA (PasteTxHash)
     participant API as FastAPI (/api/platform)
     participant RPC as Ethereum RPC Node
     participant PG as Neon PostgreSQL

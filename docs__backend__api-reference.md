@@ -3,7 +3,7 @@
 Base Local URL: `http://localhost:10000/api`  
 WebSocket Endpoints:
 - `ws://localhost:10000/ws/e2ee` (Encrypted DM & MLS notification stream)
-- `ws://localhost:10000/ws/public-chat` (Open Public Chat feed & `Watching` viewer count)
+- `ws://localhost:10000/ws/public-chat` (Open Public Chat feed for authenticated Paid Members)
 - `ws://localhost:10000/ws/member-presence` (Connected member heartbeat & `Active Live` counter)
 
 ---
@@ -11,7 +11,7 @@ WebSocket Endpoints:
 ## 1. System & Health
 
 ### `GET /api/health`
-Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` (`postgresql` or `sqlite_fallback`), and cached Ethereum RPC network status (`_RPC_HEALTH_TTL_SECS = 30.0`). Passing `?deep=1` also runs `chat_db.ping_pg_health()` (`database: "ok" | "unavailable"`) to wake a suspended Neon compute and refresh pooled connections on initial app load.
+Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` (`postgresql` or `sqlite_fallback`), and cached Ethereum RPC network status (`networks`: `{network, chain_id, configured, connected, primary, fallback}`, via `eth_rpc.peek_rpc_health_status()` without URLs; `_RPC_HEALTH_TTL_SECS = 30.0`). Passing `?deep=1` also runs `chat_db.ping_pg_health()` (`database: "ok" | "unavailable"`) to wake a suspended Neon compute and refresh pooled connections on initial app load.
 
 ---
 
@@ -37,17 +37,17 @@ Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` 
 | `GET /api/e2ee/dm/messages` | Session | Fetches DM ciphertexts for a `peer_user_id` supporting `after_seq` and `limit` (default 100) for infinite cursor pagination. |
 | `POST /api/e2ee/mls/key-packages` | Session | Uploads RFC 9420 MLS `KeyPackage`s for a registered device. |
 | `POST /api/e2ee/mls/key-packages/claim` | Session | Atomically claims one MLS `KeyPackage` per active device of an invited user (rejects if blocked). |
-| `POST /api/e2ee/groups` | Session | Creates an RFC 9420 MLS encrypted group (`epoch = 0`) with `description`, `visibility`, `is_paid`/`entry_fee_usd`, and `min_eth_balance_wei`. |
+| `POST /api/e2ee/groups` | Session | Creates an RFC 9420 MLS encrypted group (`epoch = 0`) with `description`, `visibility`, and `require_invitation`. Groups are free and have no level or balance requirement; legacy fields (`min_eth_balance_wei`, `is_paid`, `entry_fee_usd`, `min_level`) are ignored. |
 | `GET /api/e2ee/groups` | Session | Lists MLS groups where `user_id` has active membership, including access policy metadata. Groups the user was invited to but has not accepted are not listed. |
 | `GET /api/e2ee/unread` | Session | Unread messages from other people per private chat and group: `{ dm: [{ conversation_id, peer_user_id, peer_username, unread, last_seq }], groups: [{ group_id, name, unread, last_seq }], total }`. The first call marks the member's existing history as read. Group counts only cover active membership and messages from the member's join epoch on. |
 | `POST /api/e2ee/read-markers` | Session | Moves the member's own read position forward: `{ scope_type: "dm", peer_user_id, last_read_seq }` or `{ scope_type: "group", group_id, last_read_seq }`. Never moves backwards. `404` unknown member, `403` not in the group. Only the member sees it (separate from opt-in read receipts). |
 | `GET /api/e2ee/groups/invitations` | Session | Groups an admin added the user to that wait for Accept / Reject: `{ invitations: [{ group_id, group_name, description, is_paid, member_count, invited_by_user_id, invited_by_username, creator_username, invited_at }] }`. |
-| `POST /api/e2ee/groups/{group_id}/invitation/accept` | Session | Accepts an invitation: membership becomes `active` and the waiting Welcome is released. `404` when there is no open invitation, `402` (`group_payment_required`) for an unpaid paid group, `403` when the group's access rules are not met. |
+| `POST /api/e2ee/groups/{group_id}/invitation/accept` | Session | Accepts an invitation: membership becomes `active` and the waiting Welcome is released. `404` when there is no open invitation, `403` when the member's account is suspended (groups have no balance or price rule). |
 | `POST /api/e2ee/groups/{group_id}/invitation/decline` | Session | Rejects an invitation: membership becomes `declined`, the Welcome is deleted and the user never receives the group keys. `404` when there is no open invitation. |
 | `POST /api/e2ee/groups/{group_id}/commits` | Session | Submits an atomic MLS Commit. For member additions or removals, strictly enforces `is_group_admin`, verifies committer device is active, validates active device ownership for added members, and checks non-blocked status. Added members who did not ask to join (no pending join request / invite code, not already in the group) are saved as `invited` and get a `group_invitation` realtime event; their Welcome is held until they accept. Returns `HTTP 409` on stale epoch. |
 | `GET /api/e2ee/groups/{group_id}/sync` | Session | Retrieves ordered MLS Commits (`after_epoch`) and pending `Welcome` envelopes for an active device. |
 | `POST /api/e2ee/groups/{group_id}/welcomes/{welcome_id}/ack` | Session | Acknowledges receipt of a pending MLS welcome, returning `{"success": true, "acknowledged": true, "consumed": true}`. |
-| `POST /api/e2ee/groups/{group_id}/messages` | Session | Relays an MLS `PrivateMessage` ciphertext (enforcing active device status, membership, and Paid / ETH group access policy). The `group_ciphertext` realtime event includes `sender_user_id`. |
+| `POST /api/e2ee/groups/{group_id}/messages` | Session | Relays an MLS `PrivateMessage` ciphertext (enforcing active device status and active group membership; all groups are free). The `group_ciphertext` realtime event includes `sender_user_id`. |
 | `GET /api/e2ee/groups/{group_id}/messages` | Session | Returns MLS group ciphertexts strictly for `epoch >= joined_epoch` (pre-join secrecy) with `after_seq` and `limit` support. |
 | `POST /api/e2ee/attachments` | Session | Uploads `AES-256-GCM` ciphertext blob (up to 14 MB) after constant-time `SHA-256` digest verification and scope authorization. |
 | `GET /api/e2ee/attachments/{id}` | Session | Downloads authorized attachment ciphertext (`410 Gone` if revoked, `403` if unauthorized/blocked). |
@@ -55,17 +55,16 @@ Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` 
 
 ---
 
-## 3. Platform Features, Admission Pricing, Paid Groups, Verified Payments & RBAC Admin (`/api/platform/*`)
+## 3. Platform Features, Membership Pricing, Verified Payments & RBAC Admin (`/api/platform/*`)
 
 | Method & Path | Auth | Purpose |
 | :--- | :---: | :--- |
-| `GET /api/platform/pricing` | Public | Returns public platform admission pricing: `platform_entry_fee_usd`, `platform_entry_fee_eth`, `platform_entry_fee_wei`, `eth_usd_price`, `rate_source` (`live` / `live_cached` / `live_stale` / `admin_fixed`), `use_live_eth_price`, `authorized_payment_destination`, `allowed_payment_chain_ids`, and `quoted_at`. |
-| `GET /api/platform/membership/status` | Session | Returns caller's platform membership status: `{ user_id, wallet_address, is_platform_paid, platform_paid_at, pricing }`. |
-| `GET /api/platform/groups/{group_id}/pricing` | Optional / Session | Returns group admission pricing: `{ group_id, name, is_paid, entry_fee_eth, entry_fee_wei, entry_fee_usd, eth_usd_price, rate_source, has_paid, authorized_payment_destination, allowed_payment_chain_ids }`. |
-| `PUT /api/platform/admin/pricing` | Superadmin | Updates USD admission fee (`platform_entry_fee_usd`), live price toggle (`use_live_eth_price`), fallback/fixed ETH/USD rate (`eth_usd_price`), legacy ETH fee (`platform_entry_fee_eth`), and/or `authorized_payment_destination`. Records audit log with actor, timestamp, previous value, and new value. |
-| `POST /api/platform/payments/verify` | Session | Submits an on-chain transaction reference (`transaction_reference`, `purpose` e.g. `platform_entry` or `group_entry`, optional `group_id`). Verifies on-chain: receipt status == 1, sender matches user's wallet, recipient matches `authorized_payment_destination`, chain is allowed, and transaction is unique (never counted twice). Marks `is_platform_paid = True` on platform entry. |
+| `GET /api/platform/pricing` | Public | The membership price: `price_configured` (false = no price set yet, payments closed), `membership_free` (price 0), `currency: "ETH"`, `plans: { monthly: {eth, wei, days: 30}, yearly: {eth, wei, days: 365} }` (yearly = exactly 12 x monthly), `platform_entry_fee_eth` / `_wei` (= monthly, for older clients), `authorized_payment_destination`, `allowed_payment_chain_ids`, `payments_updating` / `payments_updating_until`. |
+| `GET /api/platform/membership/status` | Session | Returns caller's platform membership status: `{ user_id, wallet_address, is_platform_paid, platform_paid_at, platform_paid_until, platform_period, membership_is_free, platform_free_access, total_verified_wei, total_verified_eth, group_free_access: [], group_subscriptions: [], pricing }`. |
+| `PUT /api/platform/admin/pricing` | Superadmin | Sets `membership_monthly_fee_eth` (decimal ETH, up to 18 decimals, 0 to 1000; `0` = free) and/or `authorized_payment_destination`. Old USD fields are refused (`422`). |
+| `POST /api/platform/payments/verify` | Session | Submits an on-chain transaction reference (`transaction_reference`, `purpose="platform_entry"` or legacy in-flight `group_entry`, `billing_period="monthly"\|"yearly"\|"auto"`). Verifies on-chain: receipt status == 1 (`PAYMENT_MAINNET_CONFIRMATIONS=3` on Mainnet, `1` on Sepolia), sender matches any active linked wallet (`allowed_senders`), recipient matches `authorized_payment_destination` (+ 30-min prior destination grace), chain matches `eth_rpc.expected_chain_id()`, the amount is at least the chosen plan's fixed ETH price (no tolerance), and the transaction is unique (`409` if claimed by another account). Marks `is_platform_paid = True` on platform entry. |
 | `GET /api/platform/payments/history` | Session | Returns user's authoritative payment history (`payment_records`) and total verified payment amount. |
-| `POST /api/platform/wallet/verify-balance` | Session | Triggers server-side Ethereum RPC balance verification (`RPC_URL`, plus the Mainnet-only `RPC_URL_FALLBACK`, on the server's environment-fixed network) for the authenticated user's wallet. |
+| `GET /api/platform/admin/payments` | Mod / Admin | Lists payments (up to 300) with `member_username`, payer wallet, status, and optional `?status=` and `?q=` search (`@username`, wallet/linked wallet, tx hash, or `user_id`). |
 | `GET /api/platform/public-chat/messages` | Paid Member | Lists Open Public Chat messages (`before_seq` cursor pagination, filtered by caller's block list) + online viewer metrics (`_require_paid_member_ctx`; returns `"guest_read_enabled": false`, `"guest_posting_enabled": false`). |
 | `POST /api/platform/public-chat/messages` | Paid Member | Posts to Open Public Chat as verified `@username • VERIFIED` (`_require_paid_member_ctx`; legacy guest posting removed). |
 | `PATCH /api/platform/public-chat/messages/{message_id}` | Session | Edits caller's own public message within the 10-minute edit window (rejects if account is muted). |
@@ -76,25 +75,24 @@ Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` 
 | `GET /api/platform/blocks` | Session | Lists users blocked by the caller, returning detailed `{ blocked_user_id, username, reason, created_at }` records for one-click unblocking. |
 | `POST /api/platform/blocks` & `DELETE .../blocks/{target_user_id}` | Session | Blocks or unblocks a `user_id` (enforced across DMs, prekey claims, group commits, and Open Chat). |
 | `POST /api/platform/dm/read-receipt` & `GET .../dm/read-receipts/{peer_user_id}` | Session | Records or retrieves opt-in DM read receipt watermarks (`last_read_seq`). Rejects if caller and peer are mutually blocked. |
-| `GET /api/platform/groups/discover` | Optional | Lists discoverable encrypted groups with member counts, paid group status (`is_paid`, `entry_fee_eth`), and whether caller has paid. |
-| `GET /api/platform/groups/{group_id}/policy` & `PUT ...` | Session / Admin | Reads or updates group policy including `is_paid`, `entry_fee_eth`, `visibility`, `min_eth_balance_wei`, and `description` (accepts `/Admin456` session token). |
-| `POST /api/platform/groups/{group_id}/invites`, `GET ...` & `DELETE .../{invite_code}` | Group Admin | Creates, lists, or revokes expiring / max-use group invite codes. |
-| `POST /api/platform/groups/join-by-invite/{invite_code}` | Session | Validates invite code + Paid/ETH eligibility and queues join request for MLS `Welcome` onboarding. |
-| `POST /api/platform/groups/{group_id}/join-request` | Session | Submits a join request for a `public` group (verifies Paid/ETH eligibility and `require_invitation` policy). |
+| `GET /api/platform/groups/discover` | Optional | Lists public groups with member counts, `is_member`, and `eligible` (any member whose account is not suspended). |
+| `GET /api/platform/groups/{group_id}/policy` & `PUT ...` | Session / Admin | Reads or updates a group's `description`, `visibility`, and `require_invitation` (accepts `/Admin456` session token). Legacy paid-group/balance fields are ignored. |
+| `POST /api/platform/groups/{group_id}/invites`, `GET ...` & `DELETE .../{invite_code}` | Group Admin | **410 Gone**: invite links were removed. |
+| `POST /api/platform/groups/join-by-invite/{invite_code}` | Session | **410 Gone**: invite links were removed. |
+| `POST /api/platform/groups/{group_id}/join-request` | Session | Submits a join request for a `public` group (verifies account standing and `require_invitation` policy). |
 | `GET /api/platform/groups/{group_id}/join-requests` | Group Admin | Lists pending join requests with applicant public device status for 1-click MLS `Approve & Add`. |
 | `POST /api/platform/groups/{group_id}/leave` | Session | Self-service **Leave Group** for active group members, cleanly purging unconsumed welcomes. |
 | `POST /api/platform/groups/{group_id}/members/{target_user_id}/role` | Group Admin | Promotes/demotes group members (`admin` / `member`). |
 | `POST /api/platform/reports` | Session | Submits an abuse report (`public_chat`, `dm`, `group`, or `user` scope). |
-| `POST /api/platform/admin/login` | Public (Slowdown-Guarded) | Authenticates `/Admin456` console login (`login_id`, `password`, `extra="forbid"`) against server-only `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD`; returns `{ token, expires_in_seconds, idle_timeout_seconds }` (`401` invalid credentials, `429` locked out, `503` unconfigured). Failed attempts slow every later attempt (up to 8 s); no IP is read and nobody is locked out. |
+| `POST /api/platform/admin/login` | Public (Slowdown-Guarded) | Authenticates `/Admin456` console login (`login_id`, `password`, `extra="forbid"`) against server-only `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD`; returns `{ token, expires_in_seconds, idle_timeout_seconds }` (`401` invalid credentials, `503` unconfigured). Failed attempts slow every later attempt (up to 8 s); no IP is read and nobody is locked out. |
 | `GET /api/platform/admin/session` | `X-Admin-Token` | Validates an active `/Admin456` session token and refreshes its 30-minute idle timer (`401` if invalid/expired). |
 | `POST /api/platform/admin/logout` | `X-Admin-Token` | Immediately revokes the `/Admin456` session token in server memory. |
-| `GET /api/platform/admin/overview` | Mod / Admin | Returns aggregate platform health, RPC network status, and activity counters (accepts `/Admin456` `X-Admin-Token`, RBAC wallet session, or `>= 24`-char `ADMIN_TOKEN`). |
-| `GET /api/platform/admin/users` & `.../{target_user_id}/inspect` | Mod / Admin | Single-query user search (`admin_list_users`) and detailed account inspection (wallet/username/balance/payment/device history). |
-| `POST /api/platform/admin/users/{target_user_id}/verify-balance` | Mod / Admin | Triggers server-side Ethereum RPC balance verification for a user's primary wallet (on the server's environment-fixed network). |
+| `GET /api/platform/admin/overview` | Mod / Admin | Returns aggregate platform health, `networks` RPC status (`{network, chain_id, configured, connected, primary, fallback}` without URLs), and activity counters (accepts `/Admin456` `X-Admin-Token`, RBAC wallet session, or `>= 24`-char `ADMIN_TOKEN`). |
+| `GET /api/platform/admin/users` & `.../{target_user_id}/inspect` | Mod / Admin | Single-query user search (`admin_list_users`) and detailed account inspection (wallet/username/membership/payment/device history). |
 | `POST /api/platform/admin/users/{target_user_id}/moderate` | Mod / Admin | Mutes (`duration_hours`), suspends, or restores an account and writes `moderation_actions` + `audit_logs`. Automatic expiration unblocks expired actions. |
 | `POST /api/platform/admin/users/{target_user_id}/role` | Superadmin | Grants or revokes `superadmin` / `moderator` RBAC roles. |
 | `GET /api/platform/admin/access-grants` | Mod / Admin | Members given free access. Filters: `scope_type`, `group_id`, `user_id`, `include_inactive`, `limit`. Each row has the member's `username`, the `group_name`, `granted_by`, `note`, `expires_at`, `lifetime`, `revoked_at`, `active`. |
-| `POST /api/platform/admin/access-grants` | Superadmin | Free access without payment. Body `{user_id, scope_type: "platform"\|"group", group_id?, days: 1..3650 \| null, note?}`; `days: null` = no end date. Granting again replaces the old grant. Audited (`access_granted`); sends `access_changed` to the member. |
+| `POST /api/platform/admin/access-grants` | Superadmin | Free membership access without payment. Body `{user_id, scope_type: "platform", days: 1..3650 \| null, note?}`; `days: null` = no end date (`scope_type="group"` is rejected with `400` because all groups are free). Audited (`access_granted`); sends `access_changed` to the member. |
 | `POST /api/platform/admin/access-grants/revoke` | Superadmin | Body `{user_id, scope_type, group_id?}`. Switches the grant off at once (404 when nothing is active). Audited (`access_revoked`). |
 | `GET /api/platform/admin/groups` & `PUT /api/platform/groups/{group_id}/policy` | Mod / Admin | Audits group metadata and updates group access policies. |
 | `GET /api/platform/admin/reports` & `POST .../{report_id}/resolve` | Mod / Admin | Reviews and resolves/dismisses abuse reports. |
@@ -111,14 +109,14 @@ Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` 
 ## 4. Real-Time WebSockets Architecture
 
 ### `ws://localhost:10000/ws/public-chat`
-- **Authentication**: Public (anonymous or connected).
-- **Function**: Streams real-time messages, edits, and deletions in the Open Public Chat room. Broadcasts live `watching` viewer count changes.
-- **Client Inbound Actions**: Optional heartbeat ping; incoming chat broadcast subscription.
+- **Authentication**: Authenticated, non-suspended **Paid Member** (`zyphra_session` cookie, `Authorization: Bearer`, or first-frame `{ type: "auth", token }` within `10 s`). Enforces `10` sockets per user per instance (`4429`), `60 s` session/membership re-checks, and `120 s` idle close (`4408`).
+- **Function**: Streams real-time messages, edits, deletions, and `public_policy_updated` broadcasts in the Open Public Chat room.
+- **Client Inbound Actions**: `{ type: "ping" }`, `{ type: "presence_status" }`.
 
 ### `ws://localhost:10000/ws/member-presence`
-- **Authentication**: Connected MetaMask wallet address (`?wallet=0x...` or initial `{ type: "init", wallet_address: "0x..." }`).
-- **Function**: Tracks connected MetaMask members active in the system. Maintains the `Active Live` presence counter, filtering users who have disabled `show_online_presence` and **always excluding Administrators** (`superadmin`, `moderator`, `ADMIN_WALLET_ADDRESSES`).
-- **Client Inbound Actions**: `{ type: "ping" }`, `{ type: "update_wallet", wallet_address: "0x..." }`.
+- **Authentication**: Authenticated, non-suspended **Paid Member** (`zyphra_session` cookie, `Authorization: Bearer`, or first-frame `{ type: "member_online" | "auth", token }` within `10 s`).
+- **Function**: Tracks signed-in Paid Members active in the system using strictly the session's `user:<user_id>` identity (any `wallet_address` in frames is ignored). Maintains the `Active Live` presence counter, filtering users who have disabled `show_online_presence` and **always excluding Administrators** (`superadmin`, `moderator`, `ADMIN_WALLET_ADDRESSES`).
+- **Client Inbound Actions**: `{ type: "ping" }`, `{ type: "member_online", token?: string }`.
 
 ### `ws://localhost:10000/ws/e2ee`
 - **Authentication**: Authenticated user session (`zyphra_session` cookie or first-frame `{ type: "auth", token }`).
@@ -128,33 +126,30 @@ Returns service health (`status: "healthy"`), `timestamp`, `service`, `storage` 
 
 ## 5. Subscriptions: monthly & yearly billing
 
-Platform membership and every paid group are **subscriptions**. A member chooses a plan when paying:
+Only **platform membership** is a paid subscription (all groups are free). A member chooses a plan when paying:
 
 | Plan | Access added | Price |
 | :--- | :---: | :--- |
-| `monthly` | 30 days | `platform_entry_fee_usd` (membership) / `entry_fee_usd` (group), set by the admin in USD |
-| `yearly` | 365 days | `platform_yearly_fee_usd` / `entry_fee_yearly_usd`; **0 = automatic, 12 x monthly** |
+| `monthly` | 30 days | `membership_monthly_fee_eth`, set by the admin in ETH |
+| `yearly` | 365 days | exactly **12 x** the monthly ETH price (no separate setting) |
 
-- `GET /api/platform/pricing` and `GET /api/platform/groups/{id}/pricing` return `plans: { monthly: {usd, eth, wei, days}, yearly: {...} }`. (The older `*_fee_usd/eth/wei` keys describe the monthly plan.)
-- `POST /api/platform/payments/verify` takes `billing_period` (`monthly` | `yearly`, default `monthly`). The paid amount must cover that plan (minus the ETH-price tolerance). The response includes `subscription: { paid_until, last_period, active }`.
+- `GET /api/platform/pricing` returns `plans: { monthly: {eth, wei, days}, yearly: {...} }`, plus `payments_updating` and `payments_updating_until` during the 1-minute pause after price/treasury changes.
+- `POST /api/platform/payments/verify` takes `billing_period` (`monthly` | `yearly` | `auto`, default `monthly`). With `auto` (used by `PasteTxHash`), an amount covering the yearly plan grants `yearly`, otherwise `monthly`. Concurrent verifications are serialized via `pg_advisory_xact_lock`, and `ETH` from any active linked wallet (`allowed_senders`) is accepted.
 - Paying again **adds** time on top of what is left; after expiry it starts from the payment time.
-- `GET /api/platform/membership/status` returns `platform_paid_until`, `platform_period`, `membership_is_free` and `group_subscriptions[]`.
-- When a subscription expires the API answers **402** (platform routes, paid-group send/read). Joining a paid group needs an active group subscription. Platform/group admins are exempt.
+- `GET /api/platform/membership/status` returns `platform_paid_until`, `platform_period`, `membership_is_free`, `total_verified_wei`, `total_verified_eth`, `latest_payment`, and empty `group_free_access: []` / `group_subscriptions: []`.
+- When a subscription expires the API answers **402** (platform/chat routes). Platform admins are exempt.
 - Existing payers were given 30 days to renew by the one-time migration `010_subscription_grandfather.sql`.
 - PostgreSQL: text settings (the payout address) are read correctly now; they used to read as empty, so verification always failed closed. `audit_logs.entity_id` is now `VARCHAR(128)` (migration 015) so audit entries keyed by a transaction hash no longer fail.
-- A paid-group refusal on **send** is now a 402 with `detail: {code: "group_payment_required", group_id, group_name, message}` (it was a 403), like read and Accept.
 
 ## 6. Free access granted by an admin
 
 A superadmin can let a member in without paying (table `access_grants`, migration `014_access_grants.sql`).
 
-- `scope_type: "platform"` opens the membership. `scope_type: "group"` opens one group: its fee **and** its minimum-balance rule are waived for that member, and the member may send a join request even if the group is invite-only. A suspended account is always blocked.
-- A group grant does not include the membership, and a membership grant does not pay for groups.
+- `scope_type: "platform"` opens the membership. `scope_type: "group"` is rejected (`400`) on new grants because all groups are free (legacy group grants remain visible and revocable). A suspended account is always blocked.
 - Grants are separate from `member_subscriptions`, so they never count as paid members, never create payment records, and the admin's `note` is never shown to the member.
 - Revoking takes effect immediately (the server clears its short "paid" cache). With several server processes, others notice within `AUTH_CACHE_TTL_SEC` (30 s).
-- `GET /api/platform/membership/status` adds `platform_free_access: {expires_at, lifetime} | null` and `group_free_access: [{group_id, group_name, expires_at, lifetime}]`.
-- Encrypted groups: the server cannot add anyone to an encrypted group. A grant removes the payment and balance obstacles; a group admin then adds the member from the app, and the member accepts the invitation as usual. Deleting a group deletes its grants.
-- The admin payment **retry** now enforces the amount stored on the payment record (it used to credit any amount).
+- `GET /api/platform/membership/status` adds `platform_free_access: {expires_at, lifetime} | null` and `group_free_access: []`.
+- The admin payment **retry** enforces the amount stored on the payment record and honors the settings-change grace window.
 
 ## Files in chats (Nov 2026)
 
@@ -172,8 +167,8 @@ Feed `policy` now includes `max_file_bytes` and `max_files_per_message`. Storage
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /api/platform/admin/overview` | Moderator+ | `stats` now has: `total_users` (registered wallets), `paid_members` (active platform subscriptions), `membership_free` (monthly price is $0), `active_sessions` (DISTINCT people with a valid 24 h login), `public_messages` (only messages inside the retention window), `total_groups` (groups that exist AND have at least one active member), `generated_at`. `online` counts admin wallets too (`admins_online` says how many); members never see admins in their own "online" count. |
-| `DELETE /api/platform/groups/{group_id}` | Group admin | Deletes the group for good: members, messages, encrypted files, invites, join requests, policy and group subscriptions, in one transaction (payment records are kept). Online members get a `group_deleted` event. **Paid groups: platform superadmin only** (403 otherwise), because members paid for access. 404 if the group does not exist. |
+| `GET /api/platform/admin/overview` | Moderator+ | `stats` now has: `total_users` (registered wallets), `paid_members` (active platform subscriptions on the current payment network), `membership_free` (monthly price is `0`), `active_sessions` (DISTINCT people with a valid 24 h login), `public_messages` (only messages inside the retention window), `total_groups` (groups that exist AND have at least one active member), `generated_at`. `networks` reports `{network, chain_id, configured, connected, primary, fallback}` without URLs. `online` counts admin wallets too (`admins_online` says how many); members never see admins in their own "online" count. |
+| `DELETE /api/platform/groups/{group_id}` | Group admin | Deletes the group for good: members, messages, encrypted files, invites, join requests, and policy in one transaction (payment records are kept). Online members get a `group_deleted` event. `404` if the group does not exist. |
 | `DELETE /api/platform/admin/groups/{group_id}` | Superadmin | Admin456: delete any group (free or paid). Audit-logged as `group_deleted`. |
 | `GET /api/platform/admin/groups` | Moderator+ | Each group now has `active_member_count` (the Groups tab read this name but the server sent `member_count`, so it showed blank) and `empty` (no active members left). |
 

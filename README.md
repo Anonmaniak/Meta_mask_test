@@ -90,15 +90,15 @@ MetaMask_chatonly/
 │   ├── platform_routes.py       # /api/platform/* REST endpoints + authenticated paid-member /ws/public-chat & /ws/member-presence
 │   ├── support_db.py            # "Talk to admin" support threads & messages persistence
 │   ├── chat_db.py               # Database connection pool (PostgreSQL / SQLite fallback)
-│   ├── migrations/              # Versioned PostgreSQL SQL migrations (001 through 016; deferred/ is never auto-applied)
+│   ├── migrations/              # Versioned PostgreSQL SQL migrations (001 through 016, plus 019; deferred/ is never auto-applied)
 │   ├── run_migrations.py        # Idempotent PostgreSQL migration runner, CACHE 1 seq guard & default settings seeder
-│   └── test_*.py                # 455 automated backend unit, security & PostgreSQL cursor integration tests (+1 live Neon test)
+│   └── test_*.py                # Automated backend unit, security & PostgreSQL cursor integration tests (553 SQLite / 688 PostgreSQL + 1 live Neon test)
 ├── frontend/                    # React 19 + TypeScript + Tailwind CSS v4 + Vite 8 SPA
 │   ├── public/favicon.svg       # Circular brass "Z" browser tab favicon
 │   ├── src/components/          # Responsive UI: WelcomeGate/Splash, Header, Messages, Membership, PasteTxHash, Contact Admin, Settings & /Admin456
 │   ├── src/services/            # SIWE, Web3, Payments, Pricing, Olm v2, RFC 9420 MLS, Vault (shared IDB), chatSync, deviceProvisioning/Revocation, chatEvents, e2eeRealtime & resilientFetch
 │   ├── vercel.json              # SPA route rewrite rules (/, /settings, /payments, /support, /Admin456)
-│   └── tests/                   # 73 automated Node.js cryptographic, vault, CSP, notification, chat-event, revocation & sync tests
+│   └── tests/                   # 102 automated Node.js cryptographic, vault, CSP, notification, chat-event, revocation & sync tests (24 suites)
 └── docs/                        # Threat model, system architecture, API reference, and workflows
 ```
 
@@ -111,7 +111,7 @@ The backend features an automated single-command entrypoint that loads `backend/
 
 ```bash
 cd backend
-# Copy .env.example to .env and configure NEON_DATABASE_URL, RPC URLs, and ADMIN_LOGIN_ID / ADMIN_LOGIN_PASSWORD
+# Copy .env.example to .env and configure NEON_DATABASE_URL, RPC_URL (and RPC_URL_FALLBACK on production), and ADMIN_LOGIN_ID / ADMIN_LOGIN_PASSWORD
 python app.py
 ```
 *(Supports `python App.py` or running `python app.py` directly from project root.)*
@@ -128,10 +128,10 @@ npm run dev
 
 ### 3. Run All Automated Tests
 ```bash
-# Backend (455 unit/integration tests across permanent identity, SIWE, verified payments, payment settings grace, free groups, payload limits, idempotency, DM device ownership, presence security, sync cursor ordering, RPC on-demand, data isolation, chat features, Olm v2, MLS, /Admin456 login & RBAC)
+# Backend (unit/integration tests across permanent identity, SIWE, verified payments, RPC network config, payment settings grace, free groups, payload limits, idempotency, DM device ownership, presence security, sync cursor ordering, RPC on-demand, data isolation, chat features, Olm v2, MLS, /Admin456 login & RBAC)
 TESTING=1 python -m pytest backend -k "not test_neon_conn" -q
 
-# Frontend (73 cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event tests + linter + production build)
+# Frontend (102 cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event tests across 24 suites + linter + production build)
 npm --prefix frontend test
 npm --prefix frontend run lint
 npm --prefix frontend run build

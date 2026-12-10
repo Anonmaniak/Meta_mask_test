@@ -18,7 +18,7 @@
 ```mermaid
 flowchart LR
     Client["Browser SPA"] -- "HTTPS REST" --> SecurityMW["RequestBodyLimit + Security Headers & Scrubbed Logger\n(app.py)"]
-    Client -- "WSS /ws/public-chat" --> PubHub["PublicChatHub\n(platform_routes.py - Watching)"]
+    Client -- "WSS /ws/public-chat" --> PubHub["PublicChatHub\n(platform_routes.py - Paid Members)"]
     Client -- "WSS /ws/member-presence" --> PresHub["MemberPresenceHub\n(platform_routes.py - Active Live, Excl. Admins)"]
     Client -- "WSS /ws/e2ee" --> E2EEHub["E2EERealtimeHub\n(e2ee_routes.py - DMs & MLS)"]
 
@@ -49,7 +49,7 @@ flowchart LR
    - Submitted transaction hashes (`POST /api/platform/payments/verify`) are verified via Ethereum JSON-RPC receipts (`eth_getTransactionReceipt` + `eth_getTransaction`), on the one network fixed by the server environment (`eth_rpc.expected_chain_id()`: production = Mainnet `chain_id=1`, `ALLOW_TESTNET_PAYMENTS=true` staging and development = Sepolia `chain_id=11155111`; never an admin setting or browser input). `RPC_URL` is the primary endpoint; on Mainnet only, `RPC_URL_FALLBACK` is used when the primary is down. Each endpoint must answer `eth_chainId` with the expected chain before use; otherwise verification fails closed. Mainnet requires `PAYMENT_MAINNET_CONFIRMATIONS` (default `3`); Sepolia requires `1`.
    - Authoritative destination check: transaction recipient must match the server-controlled `authorized_payment_destination` setting (or prior destination during the 30-min `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` window after an admin settings change). Wrong-destination and pending contract-creation transactions (`to=None`) are rejected immediately (`failed`).
    - Sender check: transaction sender must match any active linked wallet of the authenticated user (`allowed_senders`).
-   - Network check: transaction chain ID must be within the allowed payment chain IDs (Mainnet is carried over during the 30-min grace window; Sepolia is never accepted once Mainnet is active).
+   - Network check: transaction chain ID must match `eth_rpc.expected_chain_id()` (`1` on production, `11155111` on staging/local dev); there is no runtime network switch or previous-network grace.
    - Unique constraints on `transaction_reference` ensure transactions cannot be processed twice or replayed, and concurrent subscription extensions are serialized via `pg_advisory_xact_lock`.
    - Purpose handling: `platform_entry` sets `chat_users.is_platform_paid = True` and grants monthly (`30` d) or yearly (`365` d) membership (with `billing_period="auto"` selecting yearly when covered). Groups are free; legacy in-flight `group_entry` payments still record into `payment_records` without granting paid-group access.
    - Pending, failed, or reversed transactions are strictly rejected.
@@ -94,7 +94,7 @@ python app.py
 
 ### Automated Startup Lifecycle:
 1. **Dependency Auto-Detection (`_ensure_backend_dependencies`)**: Scans installed Python modules against `requirements.txt`. If any package is missing, it automatically installs dependencies via `pip` before starting the server.
-2. **Automated Migration Runner (`run_all_migrations`)**: Applies each versioned migration in `migrations/` once (`001` through `016`; `016` ties logins to devices and carries the membership price over to ETH), tracked in `schema_migrations` under a PostgreSQL advisory lock so concurrent starts cannot double-apply. Each file runs in its own transaction, so a failing migration is rolled back completely and not recorded. `migrations/deferred/017_drop_legacy_levels.sql` (drop of the removed level / balance schema) and `deferred/018_clear_legacy_group_prices.sql` (old paid groups marked free) are deliberately not applied automatically.
+2. **Automated Migration Runner (`run_all_migrations`)**: Applies each versioned migration in `migrations/` once (`001` through `016`, plus `019_subscriptions_per_network.sql`; `016` ties logins to devices and carries the membership price over to ETH, and `019` keys `member_subscriptions` per `chain_id`), tracked in `schema_migrations` under a PostgreSQL advisory lock so concurrent starts cannot double-apply. Each file runs in its own transaction, so a failing migration is rolled back completely and not recorded. `migrations/deferred/017_drop_legacy_levels.sql` (drop of the removed level / balance schema) and `deferred/018_clear_legacy_group_prices.sql` (old paid groups marked free) are deliberately not applied automatically.
 3. **ASGI Server Launch**: Starts Uvicorn on `http://localhost:10000` with hot-reload enabled.
 4. **Hermetic Test Optimization**: When running under `pytest`, `unittest`, or `TESTING=1` (`_is_test_env()` / `eth_rpc.is_test_environment()`), startup automatically isolates into in-memory SQLite and skips live RPC calls to guarantee fast execution without network blocking.
 5. **Cross-Platform Case-Insensitive Trampoline**: Works identically when invoked as `python app.py` or `python App.py` from either the repository root or the `backend/` directory.

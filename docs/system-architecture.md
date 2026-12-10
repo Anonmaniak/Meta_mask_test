@@ -20,7 +20,7 @@ flowchart TB
     subgraph Backend["FastAPI + WebSockets Service (Python)"]
         Auth["SIWE Verifier & Admin Guard\n(HttpOnly Cookie + SHA-256 Token Store + admin_auth.py)"]
         Plat["Platform Service\n(Pricing, Payments, Open Chat, Support, Blocks, RBAC)"]
-        Pres["Presence Hub\n(/ws/member-presence [Active Live, Excl. Admins] + /ws/public-chat [Watching])"]
+        Pres["Presence Hub\n(/ws/member-presence [Active Live, Excl. Admins] + /ws/public-chat [Paid Members])"]
         Relay["Zero-Plaintext E2EE Relay\n(/api/e2ee/* + /ws/e2ee)"]
         RPC["Ethereum RPC Verifier\n(eth_getTransactionReceipt + eth_getTransaction)"]
     end
@@ -38,7 +38,7 @@ flowchart TB
     MLS <--> Vault
 
     MM -- "Signed SIWE Challenge" --> Auth
-    Net -- "HTTPS + /ws/public-chat (Watching)" --> Plat
+    Net -- "HTTPS + /ws/public-chat (Paid Members)" --> Plat
     UI -- "WSS /ws/member-presence (Active Live)" --> Pres
     Olm -- "Ciphertext Envelopes (/ws/e2ee)" --> Relay
     MLS -- "MLS Commits, Welcomes & Ciphertexts" --> Relay
@@ -92,7 +92,7 @@ sequenceDiagram
    - Access to the chat workspace is granted strictly after verified on-chain payment confirmation: at least the exact plan price in wei (no tolerance), on the server's environment-fixed network (Ethereum Mainnet only on production, Sepolia only on staging), to the treasury address, from one of the member's wallets.
 2. **Free Groups & Payment Settings Grace Period**:
    - All encrypted groups are free and have no level, price or minimum-balance requirement (removed fields an older app sends are ignored; legacy `group_entry` transactions can still be verified into `payment_records` for admin refund tracking and unlock nothing).
-   - Changing `PAYMENT_SETTING_KEYS` pauses new payments for `PAYMENT_UPDATE_LOCK_MINUTES` (default `1` min) while accepting in-flight payments under `payment_settings_previous` for `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` (default `30` min; Sepolia test ETH is never accepted once Mainnet is active).
+   - Changing `PAYMENT_SETTING_KEYS` (monthly ETH price or treasury destination) pauses new payments for `PAYMENT_UPDATE_LOCK_MINUTES` (default `1` min) while accepting in-flight payments under `payment_settings_previous` for `PAYMENT_PREVIOUS_SETTINGS_GRACE_MINUTES` (default `30` min). The payment network is fixed by the server environment (`eth_rpc.expected_chain_id()`).
 3. **Authoritative On-Chain Payment Verification**:
    - `eth_rpc.py` queries Ethereum Mainnet (`1`) or Sepolia (`11155111`) via JSON-RPC (`eth_getTransactionReceipt` + `eth_getTransaction`).
    - **Verification Rules**:
@@ -129,10 +129,10 @@ sequenceDiagram
 
 ---
 
-## 6. Relational Database Schema Summary (`migrations/` 001 through 016)
+## 6. Relational Database Schema Summary (`migrations/` 001 through 016, plus 019)
 
 - **Identity & Auth**: `chat_users` (`is_platform_paid`, `platform_paid_at`), `username_history`, `chat_user_wallets`, `wallet_change_history`, `chat_auth_challenges`, `chat_auth_sessions`
 - **E2EE Key Material & Envelopes**: `chat_devices`, `chat_one_time_prekeys`, `chat_mls_key_packages`, `chat_dm_messages` (with `idx_dm_sender_seq` and `idx_dm_recipient_seq`), `chat_dm_receipts`, `chat_groups`, `chat_group_members`, `chat_group_commits`, `chat_group_welcomes`, `chat_group_messages`, `chat_attachments`, `chat_identity_events`
-- **Admission, Subscriptions & Grants**: `payment_records` (authoritative verified on-chain payments with `purpose` and `target_id`), `member_subscriptions` (`009`–`010`), `access_grants` (`014`), `platform_settings` (including `payments_updating_until` and `payment_settings_previous`), `group_access_policies` (`visibility`, `require_invitation`; legacy fee, level and minimum-balance columns unused), `wallet_balance_snapshots` (legacy, unused; dropped by deferred migration `017`)
+- **Admission, Subscriptions & Grants**: `payment_records` (authoritative verified on-chain payments with `purpose` and `target_id`), `member_subscriptions` (`009`–`010`, `019` per-network key), `access_grants` (`014`), `platform_settings` (including `payments_updating_until` and `payment_settings_previous`), `group_access_policies` (`visibility`, `require_invitation`; legacy fee, level and minimum-balance columns unused), `wallet_balance_snapshots` (legacy, unused; dropped by deferred migration `017`)
 - **Public Chat, Chat Features, Support & Read Markers**: `public_chat_messages`, `public_chat_attachments` (`011`), `public_chat_replies` (`013`), `chat_read_markers` (`012`), `chat_message_pins`, `chat_disappearing`, `chat_group_settings`, `chat_conversation_prefs`, `public_chat_reactions`, `user_blocks`, `group_join_requests`, `support_threads`, `support_messages` (`008`)
 - **Governance & Moderation**: `admin_roles`, `message_reports`, `moderation_actions`, `audit_logs` (`entity_id` widened to `VARCHAR(128)` in `015`)
