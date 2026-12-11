@@ -106,11 +106,12 @@ def _tx_hash():
 
 @contextmanager
 def server(chain):
-    """Runs as a real deployment would: production (Mainnet) or staging (Sepolia), from the environment."""
+    """Runs as a real deployment would: production (Mainnet) or staging (Sepolia, flag on), with RPC_URL
+    reporting that chain. (RpcNetworkDetectionTests covers the real eth_chainId detection.)"""
     env = {"ENVIRONMENT": "production"}
     if chain == SEPOLIA:
         env["ALLOW_TESTNET_PAYMENTS"] = "true"
-    with patch.dict(os.environ, env):
+    with patch.dict(os.environ, env), patch.object(eth_rpc, "detected_rpc_chain_id", return_value=chain):
         if chain == MAINNET:
             os.environ.pop("ALLOW_TESTNET_PAYMENTS", None)
         yield
@@ -131,6 +132,7 @@ def endpoints(primary=None, fallback=None):
 
 
 def _reset_rpc_state():
+    eth_rpc.reset_network_detection()
     eth_rpc._endpoint_chain_cache.clear()
     eth_rpc._wrong_network_logged.clear()
     eth_rpc._endpoint_down_until.clear()
@@ -533,6 +535,82 @@ class PaymentNetworkApiTests(_Fixtures):
         self.assertIn(dev, [d["device_id"] for d in me["devices"]])
         _, created = e2ee_db.get_or_create_user_for_wallet(acc.address)
         self.assertFalse(created)  # no new account for a network change
+
+class RpcNetworkDetectionTests(unittest.TestCase):
+    """The network is what RPC_URL answers to eth_chainId (no patching of the decision itself)."""
+
+    def setUp(self):
+        _reset_rpc_state()
+        self.addCleanup(_reset_rpc_state)
+
+    def _prod(self, flag):
+        env = {"RENDER": "true"}
+        if flag:
+            env["ALLOW_TESTNET_PAYMENTS"] = "true"
+        p = patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        if not flag:
+            os.environ.pop("ALLOW_TESTNET_PAYMENTS", None)
+
+    def test_mainnet_rpc_with_testnet_flag_is_mainnet(self):
+        self._prod(flag=True)
+        with endpoints(primary=FakeNode("mainnet", MAINNET)):
+            self.assertEqual(eth_rpc.detected_rpc_chain_id(wait=True), MAINNET)
+            self.assertEqual(eth_rpc.expected_chain_id(), MAINNET)
+            self.assertTrue(any("IGNORED" in w for w in eth_rpc.payment_network_problems()))
+
+    def test_sepolia_rpc_with_flag_is_sepolia(self):
+        self._prod(flag=True)
+        with endpoints(primary=FakeNode("sepolia", SEPOLIA)):
+            self.assertEqual(eth_rpc.detected_rpc_chain_id(wait=True), SEPOLIA)
+            self.assertEqual(eth_rpc.expected_chain_id(), SEPOLIA)
+
+    def test_sepolia_rpc_without_flag_on_production_is_refused(self):
+        self._prod(flag=False)
+        primary = FakeNode("sepolia", SEPOLIA)
+        sender = Account.create().address
+        tx = _tx_hash()
+        primary.add_payment(tx, sender, 10**16, signed_chain=SEPOLIA)
+        with endpoints(primary=primary, fallback=FakeNode("mainnet-fb", MAINNET)):
+            eth_rpc.detected_rpc_chain_id(wait=True)
+            self.assertEqual(eth_rpc.expected_chain_id(), MAINNET)
+            res = eth_rpc.verify_onchain_payment_transaction(tx, SEPOLIA, expected_sender=sender,
+                                                             expected_recipient=DEST)
+            self.assertFalse(res["verified"])
+            self.assertEqual(res["status"], "failed")
+            # Even asked as Mainnet, the Sepolia endpoint is never used and the tx is not on Mainnet.
+            res = eth_rpc.verify_onchain_payment_transaction(tx, MAINNET, expected_sender=sender,
+                                                             expected_recipient=DEST)
+            self.assertFalse(res["verified"])
+
+    def test_unreachable_rpc_fails_closed_to_mainnet_and_never_blocks(self):
+        self._prod(flag=True)
+        with endpoints(primary=FakeNode("sepolia", SEPOLIA, fail=("chain",))):
+            self.assertIsNone(eth_rpc.detected_rpc_chain_id(wait=True))
+            self.assertEqual(eth_rpc.expected_chain_id(), MAINNET)
+
+    def test_request_path_probes_in_the_background(self):
+        self._prod(flag=True)
+        with endpoints(primary=FakeNode("sepolia", SEPOLIA)):
+            first = eth_rpc.detected_rpc_chain_id()  # non-blocking: unknown on the very first call
+            self.assertIn(first, (None, SEPOLIA))
+            for _ in range(200):
+                if eth_rpc.detected_rpc_chain_id() == SEPOLIA:
+                    break
+                import time as _t
+                _t.sleep(0.01)
+            self.assertEqual(eth_rpc.expected_chain_id(), SEPOLIA)
+
+    def test_changing_rpc_url_forgets_the_old_chain(self):
+        self._prod(flag=True)
+        with patch.dict(os.environ, {"RPC_URL": "https://a.example/K"}), \
+                endpoints(primary=FakeNode("sepolia", SEPOLIA)):
+            self.assertEqual(eth_rpc.detected_rpc_chain_id(wait=True), SEPOLIA)
+        with patch.dict(os.environ, {"RPC_URL": "https://b.example/K"}), \
+                endpoints(primary=FakeNode("mainnet", MAINNET)):
+            self.assertEqual(eth_rpc.detected_rpc_chain_id(wait=True), MAINNET)
+            self.assertEqual(eth_rpc.expected_chain_id(), MAINNET)
 
 
 if __name__ == "__main__":

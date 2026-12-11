@@ -300,6 +300,11 @@ def _env(**values):
     return p
 
 
+def _rpc_serves(chain):
+    """RPC_URL answers eth_chainId with `chain` (None: it could not be reached)."""
+    return patch("eth_rpc.detected_rpc_chain_id", return_value=chain)
+
+
 class PaymentNetworkTests(_Base):
     def setUp(self):
         super().setUp()
@@ -331,16 +336,25 @@ class PaymentNetworkTests(_Base):
             return self.client.post("/api/platform/payments/verify", headers=member["h"], json={
                 "transaction_reference": ref or ("0x" + secrets.token_hex(32)), "chain_id": cid})
 
-    def test_network_comes_from_the_environment(self):
-        self.assertEqual(eth_rpc.expected_chain_id(), 11155111)  # development
-        for env, want in (({"RENDER": "true"}, 1), ({"ENVIRONMENT": "production"}, 1),
-                          ({"RENDER": "true", "ALLOW_TESTNET_PAYMENTS": "true"}, 11155111),
-                          ({"ENVIRONMENT": "production", "ALLOW_TESTNET_PAYMENTS": "1"}, 11155111)):
-            with _env(**env):
-                self.assertEqual(eth_rpc.expected_chain_id(), want, env)
-                self.assertEqual(platform_db.get_active_chain_id(), want, env)
-                self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [want], env)
-                self.assertEqual(platform_db.get_platform_pricing()["allowed_payment_chain_ids"], [want], env)
+    def test_network_comes_from_the_chain_rpc_url_serves(self):
+        S, M = 11155111, 1
+        # (chain RPC_URL serves, environment, network the server must use)
+        cases = (
+            (M, {}, M), (S, {}, S),                                   # development follows RPC_URL
+            (M, {"RENDER": "true"}, M), (M, {"ENVIRONMENT": "production"}, M),
+            (S, {"RENDER": "true"}, M),                               # Sepolia RPC on production, no flag: refused
+            (M, {"RENDER": "true", "ALLOW_TESTNET_PAYMENTS": "true"}, M),  # the reported bug: flag + Mainnet RPC
+            (S, {"RENDER": "true", "ALLOW_TESTNET_PAYMENTS": "true"}, S),  # real staging: both keys agree
+            (S, {"ENVIRONMENT": "production", "ALLOW_TESTNET_PAYMENTS": "1"}, S),
+            (None, {}, M), (None, {"RENDER": "true", "ALLOW_TESTNET_PAYMENTS": "true"}, M),  # unknown: fail closed
+            (17000, {}, M), (17000, {"RENDER": "true", "ALLOW_TESTNET_PAYMENTS": "true"}, M),  # other chain
+        )
+        for served, env, want in cases:
+            with _env(**env), _rpc_serves(served):
+                self.assertEqual(eth_rpc.expected_chain_id(), want, (served, env))
+                self.assertEqual(platform_db.get_active_chain_id(), want, (served, env))
+                self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [want], (served, env))
+                self.assertEqual(platform_db.get_platform_pricing()["allowed_payment_chain_ids"], [want], (served, env))
 
     def test_admin_cannot_set_the_network_on_any_server(self):
         for env in ({}, {"RENDER": "true"}, {"RENDER": "true", "ALLOW_TESTNET_PAYMENTS": "true"}):
@@ -361,7 +375,7 @@ class PaymentNetworkTests(_Base):
 
     def test_staging_uses_sepolia_even_if_an_old_release_stored_mainnet(self):
         self._store_legacy_chain(1)
-        with _env(RENDER="true", ALLOW_TESTNET_PAYMENTS="true"):
+        with _env(RENDER="true", ALLOW_TESTNET_PAYMENTS="true"), _rpc_serves(11155111):
             auth_cache.invalidate_all()
             self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [11155111])
             self.assertTrue(any("Sepolia" in n for n in startup_checks.payment_config_notes()))
@@ -379,7 +393,7 @@ class PaymentNetworkTests(_Base):
             self.assertTrue(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
 
     def test_staging_server_takes_sepolia_only(self):
-        with _env(RENDER="true", ALLOW_TESTNET_PAYMENTS="true"):
+        with _env(RENDER="true", ALLOW_TESTNET_PAYMENTS="true"), _rpc_serves(11155111):
             auth_cache.invalidate_all()
             self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [11155111])
             m = self._user()
@@ -387,6 +401,38 @@ class PaymentNetworkTests(_Base):
             self.assertFalse(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
             self.assertEqual(self._pay(m, 11155111).status_code, 200)
             self.assertTrue(any("ALLOW_TESTNET_PAYMENTS" in w for w in startup_checks.collect_warnings()))
+
+    def test_testnet_flag_with_a_mainnet_rpc_never_lets_sepolia_in(self):
+        """The reported bug: production with ALLOW_TESTNET_PAYMENTS=true but RPC_URL on Mainnet. A member who
+        paid with Sepolia test ETH (e.g. from a local test against the same database) must stay locked out,
+        and a new Sepolia payment must be refused."""
+        m = self._user()
+        with _env(RENDER="true", ALLOW_TESTNET_PAYMENTS="true"), _rpc_serves(11155111):
+            auth_cache.invalidate_all()
+            self.assertEqual(self._pay(m, 11155111).status_code, 200)  # paid with test ETH on a Sepolia server
+            self.assertTrue(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
+        with _env(RENDER="true", ALLOW_TESTNET_PAYMENTS="true"), _rpc_serves(1):
+            auth_cache.invalidate_all()
+            self.assertFalse(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
+            r = self.client.get("/api/platform/membership/status", headers=m["h"])
+            if r.status_code == 200:
+                self.assertFalse(r.json().get("has_paid", r.json().get("paid", False)), r.text)
+            self.assertEqual(self._pay(m, 11155111).status_code, 400)  # a Sepolia tx is refused outright
+            self.assertFalse(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
+            text = " ".join(startup_checks.collect_warnings())
+            self.assertIn("flag is IGNORED", text)
+            self.assertTrue(any("Ethereum Mainnet (chain 1)" in n for n in startup_checks.payment_config_notes()))
+            self.assertEqual(self._pay(m, 1).status_code, 200)  # real Mainnet ETH works
+            self.assertTrue(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
+
+    def test_sepolia_rpc_on_production_without_the_flag_is_refused(self):
+        m = self._user()
+        with _env(RENDER="true"), _rpc_serves(11155111):
+            auth_cache.invalidate_all()
+            self.assertEqual(platform_db.get_allowed_payment_chain_ids(), [1])
+            self.assertEqual(self._pay(m, 11155111).status_code, 400)
+            self.assertFalse(platform_db.has_user_paid_platform_entry(m["id"], fresh=True))
+            self.assertIn("test payments are REFUSED", " ".join(startup_checks.collect_warnings()))
 
     def test_obsolete_rpc_variables_are_flagged(self):
         with _env(RPC_URL_MAINNET="https://rpc.example/KEY1", RPC_URL_SEPOLIA="https://rpc.example/KEY2"):

@@ -132,7 +132,8 @@ class StartupSelfCheckTests(unittest.TestCase):
 
     def test_clean_environment_has_no_warnings(self):
         with self._clean_env(ADMIN_LOGIN_ID=STRONG_ID, ADMIN_LOGIN_PASSWORD=STRONG_PW,
-                             RPC_URL="https://rpc.example/v2/KEY"):
+                             RPC_URL="https://rpc.example/v2/KEY"), \
+                patch("eth_rpc.detected_rpc_chain_id", return_value=1):  # RPC_URL answers: Ethereum Mainnet
             self.assertEqual(startup_checks.collect_warnings(), [])
 
     def test_missing_rpc_url_is_flagged(self):

@@ -37,7 +37,7 @@ Keep them fully separate: a test-network payment must never be able to credit a 
 | Treasury | a staging (test) wallet address | the real treasury wallet |
 | Admin login | its own `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` | its own, different values |
 
-**Network lock (enforced in code).** The payment network is decided by the server's environment only; there is no network setting in `/Admin456` and the admin API refuses one. A server in production mode (`RENDER` set, or `ENVIRONMENT=production`) takes **Ethereum Mainnet (chain 1) only**. A server with `ALLOW_TESTNET_PAYMENTS=true` (staging) takes **Sepolia (chain 11155111) only**, never Mainnet; the start-up log prints a `[SECURITY][WARN]` line as a reminder. Local development also uses Sepolia. A transaction on the other network is rejected, an old "Active network" value left in the database is ignored, and memberships are kept per network, so a Sepolia payment can never grant production membership. Every RPC endpoint is asked which chain it serves (`eth_chainId`) before it is used, and one serving the wrong chain (for example a Sepolia URL in production's `RPC_URL`) is never used: verification then fails closed.
+**Network lock (enforced in code).** The payment network is the chain `RPC_URL` really serves, as answered by `eth_chainId` at start-up; there is no network setting in `/Admin456` and the admin API refuses one. `RPC_URL` on Mainnet → **Ethereum Mainnet (chain 1) only**, even if `ALLOW_TESTNET_PAYMENTS` is set (the flag is then ignored and the log warns). `RPC_URL` on Sepolia → **Sepolia (chain 11155111) only**, but on a production-mode server (`RENDER` set, or `ENVIRONMENT=production`) only when `ALLOW_TESTNET_PAYMENTS=true` is ALSO set; without it every payment is refused. Local development follows `RPC_URL`. If `RPC_URL` cannot be reached, Mainnet is assumed (fail closed). A transaction on the other network is rejected, an old "Active network" value left in the database is ignored, and memberships are kept per network, so a Sepolia payment can never grant production membership. Every RPC endpoint is asked which chain it serves (`eth_chainId`) before it is used, and one serving the wrong chain (for example a Sepolia URL in production's `RPC_URL`) is never used: verification then fails closed.
 
 ---
 
@@ -62,7 +62,7 @@ There are exactly **two** RPC settings. Both contain provider API keys: keep the
 
 How an endpoint is chosen for a payment check:
 
-1. The network comes from the environment (production = Mainnet, `ALLOW_TESTNET_PAYMENTS=true` = Sepolia), never from the database, `/Admin456` or the browser.
+1. The network is the chain `RPC_URL` serves (Sepolia additionally needs `ALLOW_TESTNET_PAYMENTS=true` on a production-mode server), never the database, `/Admin456` or the browser.
 2. `RPC_URL` is checked (reachable, and `eth_chainId` equals that network). If it passes, it is used; `RPC_URL_FALLBACK` is not contacted.
 3. **Mainnet only:** if `RPC_URL` is down, serves another chain, or fails mid-lookup, `RPC_URL_FALLBACK` is checked the same way and used. For 30 seconds after a failure the primary is tried after the fallback, so members do not wait for its timeout (10 s) on every payment.
 4. **Sepolia:** there is no fallback. If `RPC_URL` fails, the check fails.

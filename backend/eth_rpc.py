@@ -3,12 +3,17 @@ Read-Only Ethereum RPC Payment Verification Service.
 
 Payment network
 ---------------
-This server takes payments on exactly ONE network, fixed by its trusted deployment environment.
-It never comes from an admin setting, the database or the browser:
+This server takes payments on exactly ONE network: the chain its ``RPC_URL`` really serves, as answered by
+``eth_chainId``. It never comes from an admin setting, the database or the browser:
 
-- Production (``RENDER`` set, or ``ENVIRONMENT=production``), without ``ALLOW_TESTNET_PAYMENTS``:
-  Ethereum Mainnet, chain id 1.
-- Staging (``ALLOW_TESTNET_PAYMENTS=true``) and local development: Sepolia, chain id 11155111.
+- ``RPC_URL`` serves Ethereum Mainnet (chain 1): Mainnet. ``ALLOW_TESTNET_PAYMENTS`` is ignored.
+- ``RPC_URL`` serves Sepolia (chain 11155111): Sepolia, but only in local development or where the server
+  also sets ``ALLOW_TESTNET_PAYMENTS=true``. A production server (``RENDER`` / ``ENVIRONMENT=production``)
+  with a Sepolia ``RPC_URL`` and no flag refuses every payment instead.
+- Anything else (unset, unreachable, another chain): Mainnet is assumed and nothing verifies (fail closed).
+
+Memberships are stored per chain, so a membership bought with Sepolia test ETH never counts on a Mainnet
+server, even when both servers share one database.
 
 RPC endpoints (exactly two settings)
 ------------------------------------
@@ -77,26 +82,133 @@ class _EndpointQueryError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# The payment network: from the deployment environment only
+# The payment network: decided by the chain RPC_URL really serves
 # ---------------------------------------------------------------------------
-def testnet_payments_allowed() -> bool:
-    """Does this server take Sepolia (free test ETH) payments instead of Mainnet?
+# Rule (fail closed, Mainnet by default):
+#   - RPC_URL answers eth_chainId = 1 (Mainnet)  -> Mainnet. ALLOW_TESTNET_PAYMENTS is ignored, so a
+#     Sepolia payment or a Sepolia membership can NEVER unlock a server whose RPC is Mainnet.
+#   - RPC_URL answers eth_chainId = 11155111      -> Sepolia, but only where test payments are permitted:
+#     development, or a production/staging server that ALSO sets ALLOW_TESTNET_PAYMENTS=true.
+#     A production server with a Sepolia RPC_URL and no flag takes NO payments (Mainnet expected, the
+#     endpoint is refused) instead of silently accepting free test ETH.
+#   - RPC_URL missing, unreachable, or serving any other chain -> Mainnet (nothing verifies; the check
+#     fails closed and is retried in the background).
+# The browser, the database and admin settings never take part in this decision.
 
-    Development: yes. Production (RENDER, or ENVIRONMENT=production): no, unless it is a staging server
-    that says so with ALLOW_TESTNET_PAYMENTS=true."""
+RPC_NETWORK_RETRY_SECS = 15.0
+_rpc_chain_state: Dict[str, Any] = {"setting": None, "chain": None, "retry_at": 0.0}
+_rpc_chain_lock = threading.Lock()
+_rpc_chain_probing = threading.Event()
+
+
+def _testnet_flag_on() -> bool:
+    return os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes")
+
+
+def testnet_payments_allowed() -> bool:
+    """MAY this server take Sepolia (free test ETH) payments, if its RPC_URL is a Sepolia endpoint?
+
+    Development: yes. Production (RENDER, or ENVIRONMENT=production): only with ALLOW_TESTNET_PAYMENTS=true.
+    This is a permission, not the decision: the network actually used also requires RPC_URL to serve
+    Sepolia (see expected_chain_id)."""
     import origin_policy  # same production rule as CORS / WebSockets (RENDER or ENVIRONMENT)
 
     if not origin_policy.is_production_env():
         return True
-    return os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes")
+    return _testnet_flag_on()
+
+
+def reset_network_detection() -> None:
+    """Forget the detected RPC_URL chain (tests; RPC_URL itself only changes with a restart)."""
+    with _rpc_chain_lock:
+        _rpc_chain_state.update(setting=None, chain=None, retry_at=0.0)
+
+
+def _probe_rpc_url_chain(setting: str) -> Optional[int]:
+    """Asks RPC_URL which chain it serves (eth_chainId). Never raises; None when it cannot tell."""
+    chain: Optional[int] = None
+    try:
+        w3 = _providers(("primary",)).get("primary")
+        if w3 is not None:
+            chain = _endpoint_chain_id("primary", w3)
+    except Exception:
+        chain = None
+    with _rpc_chain_lock:
+        if _rpc_chain_state["setting"] == setting:
+            if chain is None:
+                _rpc_chain_state["retry_at"] = time.monotonic() + RPC_NETWORK_RETRY_SECS
+            else:
+                _rpc_chain_state["chain"] = chain
+    return chain
+
+
+def _background_probe(setting: str) -> None:
+    try:
+        _probe_rpc_url_chain(setting)
+    finally:
+        _rpc_chain_probing.clear()
+
+
+def detected_rpc_chain_id(wait: bool = False) -> Optional[int]:
+    """The chain RPC_URL really serves (from eth_chainId), remembered for the current RPC_URL value.
+
+    None while unknown. With `wait=False` (request handlers) it never blocks: an unknown chain is probed
+    in the background and the caller treats it as Mainnet meanwhile. `wait=True` (startup) probes now."""
+    setting = (os.getenv("RPC_URL") or "").strip()
+    with _rpc_chain_lock:
+        if _rpc_chain_state["setting"] != setting:
+            _rpc_chain_state.update(setting=setting, chain=None, retry_at=0.0)
+        known = _rpc_chain_state["chain"]
+        if known is not None:
+            return int(known)
+        if not wait:
+            if time.monotonic() < _rpc_chain_state["retry_at"] or _rpc_chain_probing.is_set():
+                return None
+            _rpc_chain_probing.set()
+    if wait:
+        return _probe_rpc_url_chain(setting)
+    threading.Thread(target=_background_probe, args=(setting,), name="rpc-network-detect", daemon=True).start()
+    return None
 
 
 def expected_chain_id() -> int:
-    """The one chain id this server verifies payments on (1 = Mainnet, 11155111 = Sepolia).
+    """The one chain id this server verifies payments on and counts memberships for
+    (1 = Mainnet, 11155111 = Sepolia).
 
-    Read from the server's environment on every call (cheap, no I/O). Never from the database, an admin
-    setting or anything the browser sends."""
-    return SEPOLIA_CHAIN_ID if testnet_payments_allowed() else MAINNET_CHAIN_ID
+    Sepolia ONLY when RPC_URL really serves Sepolia AND test payments are permitted here; Mainnet in every
+    other case (fail closed). Cheap: no network I/O once RPC_URL's chain is known. Never from the
+    database, an admin setting or anything the browser sends."""
+    if detected_rpc_chain_id() == SEPOLIA_CHAIN_ID and testnet_payments_allowed():
+        return SEPOLIA_CHAIN_ID
+    return MAINNET_CHAIN_ID
+
+
+def payment_network_problems() -> List[str]:
+    """Plain-English warnings about a payment-network setup that is inconsistent or unsafe (no URLs)."""
+    import origin_policy
+
+    served = detected_rpc_chain_id()
+    production = origin_policy.is_production_env()
+    out: List[str] = []
+    if served is None:
+        if (os.getenv("RPC_URL") or "").strip():
+            out.append("RPC_URL did not answer eth_chainId yet: until it does, the server assumes Ethereum Mainnet "
+                       "and no payment can be verified.")
+        return out
+    if served == MAINNET_CHAIN_ID and _testnet_flag_on():
+        out.append("ALLOW_TESTNET_PAYMENTS is set but RPC_URL is an Ethereum Mainnet endpoint: the flag is IGNORED. "
+                   "Only real Mainnet ETH payments are accepted and Sepolia memberships do not count. Remove the flag.")
+    elif served == SEPOLIA_CHAIN_ID and production and not _testnet_flag_on():
+        out.append("RPC_URL is a Sepolia (test network) endpoint on a production server without "
+                   "ALLOW_TESTNET_PAYMENTS: test payments are REFUSED and no payment can be verified. Set RPC_URL to an "
+                   "Ethereum Mainnet endpoint (or, on a staging server only, set ALLOW_TESTNET_PAYMENTS=true).")
+    elif served == SEPOLIA_CHAIN_ID and production:
+        out.append("ALLOW_TESTNET_PAYMENTS is on and RPC_URL is Sepolia: this server takes Sepolia (free test ETH) "
+                   "payments ONLY. Use this ONLY on a staging server with its own database; never on production.")
+    elif served not in (MAINNET_CHAIN_ID, SEPOLIA_CHAIN_ID):
+        out.append(f"RPC_URL serves chain {served}, which is neither Ethereum Mainnet nor Sepolia: no payment can be "
+                   "verified.")
+    return out
 
 
 def network_name(chain_id: int) -> str:

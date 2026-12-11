@@ -238,6 +238,13 @@ async def lifespan(app: FastAPI):
                 pass
 
         try:
+            # Learn which chain RPC_URL really serves before taking traffic: that (not a flag) decides
+            # whether this server is Mainnet or Sepolia. If it cannot answer, Mainnet is assumed (fail closed).
+            eth_rpc.detected_rpc_chain_id(wait=True)
+        except Exception as exc:
+            print(f"[WARN] Could not detect the RPC_URL network ({type(exc).__name__}); assuming Ethereum Mainnet.")
+
+        try:
             from startup_checks import log_security_report
             log_security_report()
         except Exception as exc:  # never block startup on the self-check

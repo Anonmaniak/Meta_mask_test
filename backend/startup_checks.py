@@ -23,7 +23,7 @@ _PRIVATE_KEY_NAME = re.compile(r"(^|_)PRIVATE_KEY$", re.IGNORECASE)
 _ADMIN_CONSOLE_ONLY_VARS = ("AUTHORIZED_PAYMENT_DESTINATION", "PLATFORM_ENTRY_FEE_USD")
 
 # Old RPC / network settings. Replaced by exactly two variables, RPC_URL and RPC_URL_FALLBACK; the payment
-# network itself comes from the deployment environment (production = Mainnet, ALLOW_TESTNET_PAYMENTS = Sepolia).
+# network itself is the chain RPC_URL really serves (Sepolia only where ALLOW_TESTNET_PAYMENTS also permits it).
 _OBSOLETE_RPC_VARS = ("RPC_URL_MAINNET", "RPC_URL_MAINNET_FALLBACK", "RPC_URL_SEPOLIA", "EXPECTED_CHAIN_ID")
 
 
@@ -82,10 +82,15 @@ def collect_warnings() -> List[str]:
 
     import origin_policy
 
-    if origin_policy.is_production_env() and os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes"):
+    import eth_rpc
+
+    # The network is decided by the chain RPC_URL really serves; flag the setups that are inconsistent.
+    warnings.extend(eth_rpc.payment_network_problems())
+    if origin_policy.is_production_env() and os.getenv("ALLOW_TESTNET_PAYMENTS", "").strip().lower() in ("1", "true", "yes") \
+            and eth_rpc.detected_rpc_chain_id() is None:
         warnings.append(
-            "ALLOW_TESTNET_PAYMENTS is on: this server takes Sepolia (free test ETH) payments ONLY and no Mainnet "
-            "payments. Use it ONLY on a staging server with its own database; remove it on production."
+            "ALLOW_TESTNET_PAYMENTS is on. It has an effect only if RPC_URL is a Sepolia endpoint, and then this server "
+            "takes Sepolia (free test ETH) payments ONLY. Use it ONLY on a staging server with its own database."
         )
     return warnings
 
@@ -102,16 +107,21 @@ def payment_config_notes() -> List[str]:
                 "No payment destination wallet is set, so paid membership/groups cannot be paid. "
                 "Open /Admin456 -> Platform Settings and set the Treasury Destination Address."
             )
+        import eth_rpc
+
         cid = platform_db.get_active_chain_id()
+        served = eth_rpc.detected_rpc_chain_id()
+        served_txt = f"RPC_URL serves chain {served}" if served is not None else "RPC_URL chain not known yet"
         if cid == platform_db.SEPOLIA_CHAIN_ID:
             notes.append(
-                "Payment network: Sepolia (chain 11155111, test network) from the server environment. RPC_URL must "
-                "be a Sepolia endpoint; RPC_URL_FALLBACK is never used here."
+                f"Payment network: Sepolia (chain 11155111, test network) because {served_txt} and test payments "
+                "are permitted here. Real-ETH (Mainnet) payments are NOT accepted. RPC_URL_FALLBACK is never used."
             )
         else:
             notes.append(
-                "Payment network: Ethereum Mainnet (chain 1) from the server environment. RPC_URL and "
-                "RPC_URL_FALLBACK must both be Mainnet endpoints."
+                f"Payment network: Ethereum Mainnet (chain 1); {served_txt}. Only real Mainnet ETH payments are "
+                "accepted; Sepolia payments and Sepolia memberships never count. RPC_URL and RPC_URL_FALLBACK must "
+                "both be Mainnet endpoints."
             )
     except Exception as exc:  # never block startup
         notes.append(f"Could not read payment settings: {exc}")

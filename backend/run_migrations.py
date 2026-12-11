@@ -14,7 +14,10 @@ import glob
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    # Never under a test runner: tests must not pick up a developer's real .env (its NEON_DATABASE_URL,
+    # RPC_URL or ALLOW_TESTNET_PAYMENTS), which could point a test run at the live database.
+    if not (os.getenv("TESTING") == "1" or "pytest" in sys.modules or "unittest" in sys.modules):
+        load_dotenv()
 except Exception:
     pass
 

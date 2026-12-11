@@ -3,6 +3,13 @@
 File names in this folder use `__` for `/` (e.g. `backend__platform_db.py` -> `backend/platform_db.py`).
 Copy each file to its path, and DELETE the files listed under "Delete".
 
+## Latest: payment network follows RPC_URL (security fix)
+- **Bug**: a production server with `ALLOW_TESTNET_PAYMENTS=true` treated Sepolia as its network even when `RPC_URL` was Ethereum Mainnet, so a membership paid with free Sepolia ETH (for example from local testing against the same database) unlocked the live site.
+- **Fix** (`backend/eth_rpc.py`): the network is the chain `RPC_URL` answers to `eth_chainId` (probed at start-up, cached, re-probed in the background if it fails). Sepolia only when `RPC_URL` serves Sepolia AND test payments are permitted (local dev, or `ALLOW_TESTNET_PAYMENTS=true`); Mainnet in every other case, including an unreachable RPC (fail closed). Memberships remain per chain, so Sepolia memberships never count on a Mainnet server.
+- `app.py` probes `RPC_URL` before taking traffic; `startup_checks.py` warns when the flag is set with a Mainnet RPC (flag ignored) or a Sepolia RPC runs on production without it (payments refused).
+- `run_migrations.py` no longer loads `backend/.env` under a test runner (tests could otherwise reach the live database).
+- Tests: `test_phase3_release.py`, `test_rpc_network_config.py`, `test_admin_hardening.py` updated; new regression tests for the reported case.
+
 ## Delete these (legacy, nothing uses them)
 backend/chat_keys.py, backend/chat_routes.py, backend/send-speedup.patch,
 backend/test_chat_e2ee.py, backend/test_chat_keys.py,

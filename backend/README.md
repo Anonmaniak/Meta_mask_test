@@ -33,7 +33,7 @@ Copy `backend/.env.example` to `backend/.env`:
 | `APP_DOMAIN` | No | Expected domain in EIP-4361 SIWE statements (default: `zyphra.in`; `localhost` also accepted in dev). |
 | `RPC_URL` | **Yes** | Primary read-only JSON-RPC endpoint for this server's payment network: Ethereum Mainnet (`chain_id=1`) on production, Sepolia (`chain_id=11155111`) on staging / local development. |
 | `RPC_URL_FALLBACK` | Recommended (production) | Second Ethereum **Mainnet** endpoint, used automatically when the Mainnet primary is down. Never used for Sepolia. |
-| `ALLOW_TESTNET_PAYMENTS` | Staging only | Makes a production-mode server a Sepolia (staging) server: Sepolia payments only, no Mainnet. Never on production. |
+| `ALLOW_TESTNET_PAYMENTS` | Staging only | Permits a production-mode server to take Sepolia payments **when `RPC_URL` is a Sepolia endpoint**. Ignored when `RPC_URL` is Mainnet. Never on production. |
 | _(Admin console only)_ | - | The monthly membership price in ETH (yearly = 12 x) and the payment destination wallet are managed in `/Admin456` (Platform Settings). The payment network is **not** a setting: it follows the environment (see `DEPLOYMENT.md` section 4). |
 | `DB_POOL_MIN` / `DB_POOL_MAX` | Optional | PostgreSQL pool bounds (`3` / `10`) plus `DB_POOL_VALIDATE_AFTER_SECS` (`25`) and `DB_CONNECT_RETRIES` (`4`). |
 | `AUTH_CACHE_TTL_SEC` | Optional | In-memory TTL in seconds for auth/session/group/policy lookups (default: `30`). |
