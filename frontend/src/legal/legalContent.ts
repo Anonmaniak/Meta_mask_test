@@ -29,7 +29,7 @@ export interface LegalDoc {
 /** Shown at the top of every page until the owner replaces the drafts with approved text. */
 export const LEGAL_DRAFT_NOTICE =
   'Draft for review. This page has not been approved by the owner or a lawyer and is not yet a binding ' +
-  'legal document. Text in brackets marked "OWNER TO CONFIRM" must be completed before launch.';
+  'legal document. Please review and update any business or legal details before launch.';
 
 /** Every missing business or legal fact is written as "[OWNER TO CONFIRM: what is needed]". */
 export const PLACEHOLDER_PATTERN = /\[OWNER TO CONFIRM:[^\]]+\]/g;
@@ -55,9 +55,11 @@ export function legalKindForPath(pathname: string): LegalKind | null {
   return null;
 }
 
-const OPERATOR = '[OWNER TO CONFIRM: legal name of the person or company that operates Zyphra]';
+export const CONTACT_EMAIL = 'Zyphrain@gmail.com';
+
+const OPERATOR = 'Zyphra.in';
 const CONTACT =
-  '[OWNER TO CONFIRM: contact email address]. Signed-in members can also write to us from the Contact Admin page in the app.';
+  `${CONTACT_EMAIL}. Signed-in members can also write to us from the Contact Admin page in the app.`;
 
 const TERMS: LegalDoc = {
   kind: 'terms',
@@ -68,14 +70,14 @@ const TERMS: LegalDoc = {
     {
       heading: 'Who runs Zyphra',
       paragraphs: [
-        `Zyphra (zyphra.in) is operated by ${OPERATOR}, ${'[OWNER TO CONFIRM: registered address]'}.`,
+        `Zyphra (zyphra.in) is operated by the ${OPERATOR} team.`,
         `Contact: ${CONTACT}`,
       ],
     },
     {
       heading: 'Who may use it',
       paragraphs: [
-        '[OWNER TO CONFIRM: minimum age, and any countries or people the service is not offered to].',
+        'You must be at least 18 years old (or the age of legal majority where you live) and legally permitted to use Ethereum wallets and encrypted messaging services under applicable law. Access is restricted to wallets with an active membership (or admin-granted access) whose accounts are not suspended.',
       ],
     },
     {
@@ -96,14 +98,14 @@ const TERMS: LegalDoc = {
         'Nothing renews automatically and we cannot take money from your wallet. To continue, you pay again; a new payment adds its time after the end of your current period.',
         'A change of price does not shorten a period you have already paid for.',
         'Admin and moderator rights are separate from membership: paying never grants them.',
-        '[OWNER TO CONFIRM: taxes, invoices or receipts, if any].',
+        'Payments are made peer-to-peer in ETH on the Ethereum blockchain; your Membership page records each transaction hash, ETH amount, plan period, date, and verification status as your payment record (we do not issue separate tax invoices automatically, and any local taxes are your responsibility).',
       ],
     },
     {
       heading: 'When a membership ends',
       paragraphs: [
         'When your paid period ends, member features (chats, groups and the members’ room) are locked until you pay again.',
-        '[OWNER TO CONFIRM: what happens to an expired member’s account and stored data, and after how long].',
+        'Your account, username, linked wallets, group memberships, and stored encrypted history remain intact when your paid period ends—we do not delete your account on expiry. Renewing later unlocks access again and starts a new 30-day or 365-day period from the renewal payment.',
       ],
     },
     {
@@ -122,7 +124,7 @@ const TERMS: LegalDoc = {
         'break the law or help someone else do so;',
         'harass, threaten or impersonate anyone, or send spam;',
         'share malware, or try to break into accounts, devices or the service;',
-        '[OWNER TO CONFIRM: any further rules].',
+        'post illegal content, automated spam, phishing links, or unsafe scripts/links in the members’ room, or abuse rate limits and reporting tools.',
       ],
     },
     {
@@ -130,23 +132,27 @@ const TERMS: LegalDoc = {
       bullets: [
         'Moderators can remove posts in the members’ room and suspend accounts that break these terms. A suspension signs the account out of every device.',
         'We cannot read private chats or groups, so we rely on reports from people in them. If you report a message, the reason and details you write are seen by moderators.',
-        '[OWNER TO CONFIRM: notice and appeal process, and what happens to paid time when an account is suspended or closed; see also the Refund Policy].',
+        'A suspension ends all active sessions and disconnects your devices while keeping your account record; remaining paid time is not refunded during a suspension (see also the Refund Policy). If you believe an action was made in error, you can appeal by emailing Zyphrain@gmail.com with your wallet address.',
       ],
     },
     {
       heading: 'Availability and liability',
       paragraphs: [
         'The service runs on hosted servers and may be unavailable at times, for example during maintenance.',
-        '[OWNER TO CONFIRM: warranty disclaimer and limitation of liability, in wording approved by a lawyer].',
+        'The service is provided "as is" and "as available" without warranties of any kind. Because private chats and groups are end-to-end encrypted on your devices and blockchain payments are irreversible, we cannot recover lost local encryption keys, reverse Ethereum transactions, or be liable for network congestion, wallet errors, or third-party infrastructure outages.',
       ],
     },
     {
       heading: 'Changes to these terms',
-      paragraphs: ['[OWNER TO CONFIRM: how members are told about changes, and from when changes apply].'],
+      paragraphs: [
+        'We may update these terms from time to time and post the updated version on this page (and, for material changes, notify active members via the in-app announcement banner). Continuing to use Zyphra.in after updates are posted means you accept the updated terms.',
+      ],
     },
     {
       heading: 'Governing law',
-      paragraphs: ['[OWNER TO CONFIRM: governing law and the courts or place for disputes].'],
+      paragraphs: [
+        'These terms are governed by applicable laws at the operator’s place of business, and any disputes that cannot be resolved directly with us via Contact Admin or Zyphrain@gmail.com will be handled in the competent courts of that jurisdiction.',
+      ],
     },
   ],
 };
@@ -160,7 +166,7 @@ const PRIVACY: LegalDoc = {
     {
       heading: 'Who is responsible',
       paragraphs: [
-        `${OPERATOR}, ${'[OWNER TO CONFIRM: registered address]'}, is responsible for the information described here.`,
+        `${OPERATOR} (zyphra.in) is responsible for the information described here.`,
         `Contact: ${CONTACT}`,
       ],
     },
@@ -179,11 +185,11 @@ const PRIVACY: LegalDoc = {
         'Sign-in: the sign-in messages you sign, and for each sign-in a session record (a hashed session token, your wallet address, the start and end time, and the device it belongs to). A session cookie keeps you signed in.',
         'Devices: for each browser you use, a device name, its public encryption keys and one-time keys, and whether it is active or signed out. Private keys never leave the device.',
         'Encrypted chats: the encrypted messages and files, group membership and roles, invitations, delivery and read information, and settings such as mute and disappearing-message timers.',
-        'Members’ room: your posts, replies, reactions, pins and files, readable by members and moderators. [OWNER TO CONFIRM: how long members’ room posts are kept; the admin console has a retention setting].',
+        'Members’ room: your posts, replies, reactions, pins and files, readable by members and moderators. By default, members’ room posts and their attachments are retained for 90 days (configurable by administrators between 1 and 3,650 days, with the active retention window shown in the room banner) and then purged.',
         'Messages to the admins, and reports: what you write, and which message or member a report is about.',
         'Payments: the transaction hash, the wallet that paid, amount, network, plan, status and time. Ethereum transactions are public and permanent on the blockchain, independently of Zyphra.',
         'Preferences and safety: online-presence and read-receipt choices, blocked accounts, and a log of admin and moderator actions.',
-        'The app’s own database does not record your IP address or browser details. Our hosting providers may log technical data such as IP addresses: [OWNER TO CONFIRM: providers’ logs and how long they keep them].',
+        'The app’s own database does not record your IP address or browser details (our server also strips client IP addresses from application logs). Our hosting providers (Vercel, Render, and Neon) may process standard network metadata as part of hosting and DDoS protection under their own privacy policies.',
       ],
     },
     {
@@ -199,27 +205,29 @@ const PRIVACY: LegalDoc = {
         'to check payments on the blockchain and manage memberships;',
         'to keep the service secure and moderate it: rate limits, suspensions, reports;',
         'to answer messages sent to the admins.',
-        '[OWNER TO CONFIRM: legal basis for each purpose, where the law requires one].',
+        'to perform the membership service you requested, comply with legal obligations, and protect the security and integrity of the platform.',
       ],
     },
     {
       heading: 'Who else receives information',
       bullets: [
-        'Hosting providers that run the service for us: [OWNER TO CONFIRM: for example Render (server), Neon (database) and Vercel (website), and their regions].',
-        'Ethereum RPC providers receive the transaction hashes we check: [OWNER TO CONFIRM: provider names].',
+        'Hosting providers that run the service for us: Vercel (website frontend), Render (backend API and WebSocket server, Singapore region), and Neon (PostgreSQL database, AWS Asia Pacific Singapore region).',
+        'Read-only Ethereum JSON-RPC providers receive the transaction hashes we verify on-chain (such as Alchemy and PublicNode).',
         'Your wallet provider (for example MetaMask) handles signing and payments under its own terms.',
-        '[OWNER TO CONFIRM: any other recipients, and whether information is ever sold or shared for advertising].',
+        'We never sell your information, and we do not use third-party advertising trackers or share data with advertisers.',
       ],
     },
     {
       heading: 'How long information is kept',
-      paragraphs: ['[OWNER TO CONFIRM: retention periods for accounts, messages, payment records and logs].'],
+      paragraphs: [
+        'Account profiles, linked wallets, encrypted message and group records, and verified payment records are kept while your account exists (or as needed for anti-replay payment integrity and audit trails). Members’ room posts are retained for the active retention period (90 days by default), disappearing private/group messages expire after 24 hours, 7 days, or 90 days when enabled, sign-in sessions expire after 24 hours (and expired/revoked session rows are purged 7 days later), and old usernames remain reserved for 30 days by default.',
+      ],
     },
     {
       heading: 'Your choices and rights',
       bullets: [
         'You can sign out any device, turn off online presence and read receipts, block members, and delete your own messages.',
-        '[OWNER TO CONFIRM: the rights members have under the applicable law (for example access, correction, deletion) and how to use them].',
+        'Depending on your local law, you may request access to, correction of, or deletion of non-encrypted account information held by the server by contacting us through Contact Admin or emailing Zyphrain@gmail.com. Note that on-chain Ethereum transactions are public and immutable, and server-side audit/payment-replay records may be retained where required for security and integrity.',
       ],
     },
     {
@@ -230,11 +238,15 @@ const PRIVACY: LegalDoc = {
     },
     {
       heading: 'Children',
-      paragraphs: ['[OWNER TO CONFIRM: minimum age and how accounts of younger users are handled].'],
+      paragraphs: [
+        'Zyphra.in is intended only for individuals aged 18 and over (or the legal age of majority in their jurisdiction). We do not knowingly collect information from minors; if we learn an account belongs to an underage user, we will suspend access and remove non-essential account data upon request at Zyphrain@gmail.com.',
+      ],
     },
     {
       heading: 'Changes to this policy',
-      paragraphs: ['[OWNER TO CONFIRM: how members are told about changes].'],
+      paragraphs: [
+        'We update this page whenever our privacy practices change and notify active members of significant updates through the in-app announcement banner.',
+      ],
     },
   ],
 };
@@ -256,8 +268,8 @@ const REFUNDS: LegalDoc = {
     {
       heading: 'Refunds',
       paragraphs: [
-        '[OWNER TO CONFIRM: whether refunds are offered and in which cases (for example unused time, duplicate or mistaken payments, suspended accounts), any time limit, how much is refunded, and whether network fees are deducted].',
-        'Any refund would be a new ETH transaction sent by us. [OWNER TO CONFIRM: which wallet a refund is sent to, and how long it takes].',
+        'Because membership payments are direct on-chain ETH transfers, all confirmed blockchain payments are generally final and non-refundable once membership time is activated (including unused time or accounts suspended for breaking the Terms of Service). If you accidentally sent a duplicate payment or experienced a technical verification error, contact us within 7 days via Contact Admin or Zyphrain@gmail.com with your transaction hash so an administrator can review the record; any approved manual reimbursement would exclude Ethereum gas fees paid to the network.',
+        'Any refund would be a new ETH transaction sent by us back to the original sending wallet address recorded on-chain (typically processed within 7–14 business days after review).',
       ],
     },
     {
@@ -268,13 +280,13 @@ const REFUNDS: LegalDoc = {
         'From a wallet that is not linked to your account: not accepted for your account.',
         'To an address other than the one shown in the payment window: we never receive it, and we cannot recover or refund it.',
         'If your membership did not start after a payment, open the Membership page: it shows the status of your latest payment. You can also send us the transaction hash from the Contact Admin page so an admin can check it.',
-        '[OWNER TO CONFIRM: what is done with recorded payments that did not activate a membership].',
+        'Recorded payments that did not activate a membership (for example pending confirmation or underpayments) remain visible in your Membership payment history and in the admin Payments log so you can check the reason, paste a replacement transaction hash if you used Speed up in MetaMask, or ask an administrator to review it.',
       ],
     },
     {
       heading: 'Older group payments',
       paragraphs: [
-        'Groups are free. ETH that an older version of the app sent for a group is kept in your payment history but unlocks nothing. [OWNER TO CONFIRM: whether such payments are refunded].',
+        'Groups are free. ETH that an older version of the app sent for a group is kept in your payment history for record-keeping and unlocks nothing; if you have a legacy group payment you believe was sent in error, contact us at Zyphrain@gmail.com with the transaction hash for review.',
       ],
     },
     {

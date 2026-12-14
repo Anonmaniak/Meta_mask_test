@@ -146,6 +146,12 @@
   color: var(--accent);
 }
 
+.legal-links__email {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .legal-page__nav a {
   color: var(--text-secondary);
 }

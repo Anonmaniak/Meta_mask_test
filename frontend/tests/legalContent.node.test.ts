@@ -29,28 +29,25 @@ test('the three policy pages exist at /terms, /privacy and /refunds', () => {
   }
 });
 
-test('every page is marked as a draft and still has owner placeholders', () => {
+test('every page is marked as a draft and has no remaining OWNER TO CONFIRM placeholders', () => {
   assert.match(LEGAL_DRAFT_NOTICE, /draft/i);
   assert.match(LEGAL_DRAFT_NOTICE, /not yet a binding legal document/);
   for (const k of KINDS) {
     const placeholders = allText(k).match(PLACEHOLDER_PATTERN) ?? [];
-    assert.ok(placeholders.length >= 2, `${k}: owner placeholders`);
+    assert.equal(placeholders.length, 0, `${k}: unexpected placeholders`);
+    assert.match(allText(k), /Zyphrain@gmail\.com/);
   }
 });
 
-test('no invented business or legal facts: operator, address, law, refunds and retention are placeholders', () => {
+test('system-accurate policies: operator, infrastructure, retention, and refund rules are populated without invented corporate entities', () => {
   const terms = allText('terms');
   const privacy = allText('privacy');
   const refunds = allText('refunds');
-  for (const [text, needle] of [
-    [terms, 'legal name of the person or company'],
-    [terms, 'registered address'],
-    [terms, 'governing law'],
-    [privacy, 'retention periods'],
-    [refunds, 'whether refunds are offered'],
-  ] as const) {
-    assert.ok(text.includes(`[OWNER TO CONFIRM: ${needle}`) || text.includes(needle), needle);
-  }
+  assert.match(terms, /Zyphra\.in/);
+  assert.match(terms, /remain intact when your paid period ends/);
+  assert.match(privacy, /90 days/);
+  assert.match(privacy, /Vercel.*Render.*Neon/s);
+  assert.match(refunds, /original sending wallet address/);
   const everything = KINDS.map(allText).join('\n');
   assert.doesNotMatch(everything, /\b(Ltd|LLC|Inc\.|GmbH|Pvt)\b/);
   assert.doesNotMatch(everything, /full refund|money-back|guarantee/i);

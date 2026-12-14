@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
-import { FileText } from 'lucide-react';
+import { FileText, Mail } from 'lucide-react';
 import {
+  CONTACT_EMAIL,
   LEGAL_DOCS,
   LEGAL_DRAFT_NOTICE,
   LEGAL_LINK_LABELS,
@@ -9,6 +10,21 @@ import {
   type LegalKind,
 } from '../legal/legalContent';
 import './LegalPage.css';
+
+function TextWithEmail({ text }: { text: string }) {
+  const parts = text.split(CONTACT_EMAIL);
+  if (parts.length === 1) return <>{text}</>;
+  return (
+    <>
+      {parts.map((part, i) => (
+        <span key={i}>
+          {i > 0 && <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>}
+          {part}
+        </span>
+      ))}
+    </>
+  );
+}
 
 /** Text with every "[OWNER TO CONFIRM: ...]" highlighted, so missing facts are impossible to miss. */
 function WithPlaceholders({ text }: { text: string }) {
@@ -20,14 +36,14 @@ function WithPlaceholders({ text }: { text: string }) {
             {part.text}
           </mark>
         ) : (
-          <span key={i}>{part.text}</span>
+          <TextWithEmail key={i} text={part.text} />
         ),
       )}
     </>
   );
 }
 
-/** Links to the three policy pages. They open in a new tab so a payment or sign-in in progress is kept. */
+/** Links to the three policy pages and contact email. Policy links open in a new tab so a payment or sign-in in progress is kept. */
 export function LegalLinks({ className = '', label = 'Legal' }: { className?: string; label?: string }) {
   return (
     <nav className={`legal-links ${className}`.trim()} aria-label={label}>
@@ -36,6 +52,10 @@ export function LegalLinks({ className = '', label = 'Legal' }: { className?: st
           {LEGAL_LINK_LABELS[kind]}
         </a>
       ))}
+      <a className="legal-links__email" href={`mailto:${CONTACT_EMAIL}`}>
+        <Mail size={14} aria-hidden="true" />
+        <span>{CONTACT_EMAIL}</span>
+      </a>
     </nav>
   );
 }
