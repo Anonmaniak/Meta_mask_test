@@ -10,9 +10,9 @@ Work top to bottom; **(B)** = blocker. Details and exact steps: `backend/DEPLOYM
 - [ ] Region: Render service in Singapore and Neon project in `ap-southeast-1`, both confirmed in the dashboards [14].
 - [ ] (B) Neon history window checked; restore point noted or snapshot taken [8.2, 11].
 - [ ] (B) Read-only checks run in Neon: `schema_migrations` list and the legacy paid-group count [7].
-- [ ] `migrations/` holds `001`-`016` only; `017` and `018` stay in `migrations/deferred/` [7].
+- [ ] `migrations/` holds `001`–`016` and `019` only; `017` and `018` stay in `migrations/deferred/` [7].
 - [ ] Production env: `FRONTEND_URL` lists every real site address (no localhost); `APP_DOMAIN=zyphra.in`; `RPC_URL` and `RPC_URL_FALLBACK` set to two Ethereum Mainnet endpoints [4]; **no** `ALLOW_TESTNET_PAYMENTS`, `ALLOW_SQLITE_FALLBACK`, `TESTING`, `ENABLE_API_DOCS`; old `RPC_URL_MAINNET` / `RPC_URL_MAINNET_FALLBACK` / `RPC_URL_SEPOLIA` and USD variables deleted [5].
-- [ ] (B) Draft Terms, Privacy and Refund pages completed and approved by you / a lawyer; every `[OWNER TO CONFIRM: ...]` filled in, and the "Draft for review" notice removed (`frontend/src/legal/legalContent.ts`).
+- [ ] (B) Terms, Privacy and Refund pages (`frontend/src/legal/legalContent.ts`) reviewed and approved by you / a lawyer before launch (all system defaults and `Zyphrain@gmail.com` are populated and the draft banner is removed).
 
 ## Staging
 - [ ] Separate Neon project; staging Render service from branch `staging` with `ALLOW_TESTNET_PAYMENTS=true` and `RPC_URL` = a Sepolia endpoint; Vercel Preview with the staging API [2, 8.3-8.6].
