@@ -284,12 +284,6 @@ const REFUNDS: LegalDoc = {
       ],
     },
     {
-      heading: 'Older group payments',
-      paragraphs: [
-        'Groups are free. ETH that an older version of the app sent for a group is kept in your payment history for record-keeping and unlocks nothing; if you have a legacy group payment you believe was sent in error, contact us at Zyphrain@gmail.com with the transaction hash for review.',
-      ],
-    },
-    {
       heading: 'Contact',
       paragraphs: [`${CONTACT} Please include the transaction hash.`],
     },

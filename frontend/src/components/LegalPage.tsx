@@ -1,9 +1,8 @@
 import { useEffect } from 'react';
-import { FileText, Mail } from 'lucide-react';
+import { Mail } from 'lucide-react';
 import {
   CONTACT_EMAIL,
   LEGAL_DOCS,
-  LEGAL_DRAFT_NOTICE,
   LEGAL_LINK_LABELS,
   LEGAL_PATHS,
   splitPlaceholders,
@@ -65,7 +64,7 @@ export default function LegalPage({ kind }: { kind: LegalKind }) {
   const doc = LEGAL_DOCS[kind];
   useEffect(() => {
     const before = document.title;
-    document.title = `${doc.title} (draft) | Zyphra.in`;
+    document.title = `${doc.title} | Zyphra.in`;
     return () => {
       document.title = before;
     };
@@ -80,10 +79,6 @@ export default function LegalPage({ kind }: { kind: LegalKind }) {
       </header>
 
       <main className="legal-page__main" aria-labelledby="legal-title">
-        <p className="legal-page__draft" role="note">
-          <FileText size={16} aria-hidden="true" />
-          <span>{LEGAL_DRAFT_NOTICE}</span>
-        </p>
         <h1 id="legal-title" className="legal-page__title">
           {doc.title}
         </h1>
