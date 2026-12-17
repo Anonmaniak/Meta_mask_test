@@ -37,6 +37,30 @@
   margin-top: 4px;
 }
 
+/* Long chats: older messages are drawn when the reader scrolls up (or presses this). */
+.ig-older {
+  align-self: center;
+  margin: 6px 0 2px;
+}
+
+.ig-older-btn {
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.ig-older-btn:hover,
+.ig-older-btn:focus-visible {
+  color: var(--text-main);
+  border-color: var(--accent-line);
+}
+
 /* ---- Rows --------------------------------------------------------------- */
 .ig-row {
   display: flex;

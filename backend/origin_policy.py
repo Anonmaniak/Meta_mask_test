@@ -195,21 +195,80 @@ _LOG_MAX_PER_WINDOW = 20
 _log_state = {"window_start": 0.0, "logged": 0, "suppressed": 0}
 
 
-def _log_refusal(path: str, origin: Optional[str]) -> None:
-    """Logs a refused handshake: the path and the origin only (never cookies, tokens or other headers).
-    At most 20 lines a minute, so a hostile page cannot flood the log."""
+def _log_refusal(path: str, origin: Optional[str], kind: str = "WebSocket") -> None:
+    """Logs a refused handshake or request: the path and the origin only (never cookies, tokens or other
+    headers). At most 20 lines a minute, so a hostile page cannot flood the log."""
     now = time.monotonic()
     st = _log_state
     if now - st["window_start"] > _LOG_WINDOW_SECS:
         if st["suppressed"]:
-            logger.warning("WebSocket origin refusals: %d more in the last minute (not logged)", st["suppressed"])
+            logger.warning("Origin refusals: %d more in the last minute (not logged)", st["suppressed"])
         st.update(window_start=now, logged=0, suppressed=0)
     if st["logged"] >= _LOG_MAX_PER_WINDOW:
         st["suppressed"] += 1
         return
     st["logged"] += 1
     shown = "(none)" if origin is None else repr("".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in origin[:100]))
-    logger.warning("WebSocket refused: origin %s not allowed on %s", shown, path[:64])
+    logger.warning("%s refused: origin %s not allowed on %s", kind, shown, path[:64])
+
+
+class CrossSiteRequestGuard:
+    """Refuses state-changing HTTP requests (POST, PUT, PATCH, DELETE) that a browser sent from a page on
+    an origin the policy does not allow, before the route runs.
+
+    Why: sign-in also sets a session cookie, and a browser attaches it to requests another website makes
+    (an HTML form or a plain fetch). CORS only stops that website from READING the answer; a request
+    that needs no preflight (a POST with no JSON body, e.g. "leave group" or "sign out this device") would
+    still be carried out. Every browser sends an `Origin` header with such requests, so checking it here
+    blocks them. The allowlist is the same one CORS and the WebSocket guard use.
+
+    Requests with no `Origin` and no `Sec-Fetch-Site: cross-site` come from programs (curl, health checks,
+    server-to-server), which cannot ride a member's browser cookie, and pass. `Origin: null` (sandboxed
+    frames, some redirects) is refused. GET, HEAD and OPTIONS (CORS preflight) are never touched."""
+
+    UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and str(scope.get("method") or "").upper() in self.UNSAFE_METHODS:
+            headers = scope.get("headers") or []
+            origins = [v for k, v in headers if k.lower() == b"origin"]
+            fetch_site = next((v for k, v in headers if k.lower() == b"sec-fetch-site"), b"").decode("latin-1")
+            if origins:
+                origin = origins[0].decode("latin-1")
+                allowed = len(origins) == 1 and current().allows(origin)
+            else:
+                origin = None
+                allowed = fetch_site.strip().lower() != "cross-site"
+            if not allowed:
+                _log_refusal(str(scope.get("path") or ""), origin, kind="Cross-site request")
+                await _send_json(send, 403, {
+                    "error": "Forbidden",
+                    "status_code": 403,
+                    "detail": "Cross-site request refused: this page is not allowed to change data on this server.",
+                    "path": str(scope.get("path") or "")[:200],
+                })
+                return
+        await self.app(scope, receive, send)
+
+
+async def _send_json(send, status_code: int, payload: dict) -> None:
+    import json
+
+    body = json.dumps(payload).encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": status_code,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"x-content-type-options", b"nosniff"),
+            (b"cache-control", b"no-store"),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
 
 
 class WebSocketOriginGuard:

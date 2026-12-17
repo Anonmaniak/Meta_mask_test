@@ -2,8 +2,12 @@
  * Authenticated REST + Secure WebSocket (`wss://` / `ws://`) Client for `/api/e2ee/*`.
  *
  * Security Controls:
- * - Keeps wallet session tokens strictly in memory (plus `HttpOnly` cookie when same-site),
- *   never persisting raw session tokens or keys in `localStorage`.
+ * - The session token (a sign-in, not a wallet key or an encryption key) is kept in memory and
+ *   in `sessionStorage` / `localStorage`, so a member stays signed in across tabs and reloads. The
+ *   site and the API are on different domains, so the `HttpOnly` cookie cannot be relied on (browsers
+ *   increasingly block cross-site cookies). What keeps it safe is the page's Content-Security-Policy
+ *   (only this site's own scripts may run) and that chat text is never rendered as HTML. Encryption
+ *   keys live in the encrypted vault (IndexedDB), never in `localStorage`.
  * - Authenticates WebSockets via first-frame JSON (`{ type: 'auth', token }`) rather than
  *   URL query parameters so bearer tokens never leak into proxy or server URL logs.
  */

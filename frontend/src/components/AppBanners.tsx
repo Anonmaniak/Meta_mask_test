@@ -85,19 +85,40 @@ export const AppBanners: React.FC<{ signedIn: boolean; onOpenPayments: () => voi
   useEffect(() => {
     loadAnnouncement();
     loadReminders();
-    const a = window.setInterval(loadAnnouncement, 3 * 60_000);
-    const r = window.setInterval(loadReminders, 30 * 60_000);
-    const onFocus = () => {
+    // A tab in the background does not ask the server at all; it catches up when it is shown again
+    // (and on focus, below).
+    const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
+    let missedWhileHidden = false;
+    let lastCatchUp = 0;
+    // Showing a tab fires both "visible" and "focus": answer only the first of the two.
+    const catchUp = () => {
+      if (Date.now() - lastCatchUp < 5000) return;
+      lastCatchUp = Date.now();
+      missedWhileHidden = false;
       loadAnnouncement();
       loadReminders();
     };
+    const a = window.setInterval(() => {
+      if (visible()) loadAnnouncement();
+      else missedWhileHidden = true;
+    }, 3 * 60_000);
+    const r = window.setInterval(() => {
+      if (visible()) loadReminders();
+      else missedWhileHidden = true;
+    }, 30 * 60_000);
+    const onFocus = catchUp;
+    const onVisibility = () => {
+      if (visible() && missedWhileHidden) catchUp();
+    };
     window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
     // A payment or renewal elsewhere in the app refreshes the reminder straight away.
     window.addEventListener('zyphra:groups-changed', loadReminders);
     return () => {
       window.clearInterval(a);
       window.clearInterval(r);
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('zyphra:groups-changed', loadReminders);
     };
   }, [loadAnnouncement, loadReminders]);

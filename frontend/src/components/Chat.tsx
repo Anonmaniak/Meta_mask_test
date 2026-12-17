@@ -159,6 +159,7 @@ import {
 } from '../services/chatSync';
 import { ChatTimeline, TextBubble, initialsFor, QuotedReply } from './chat/ChatTimeline';
 import { jumpToMessage } from './chat/jumpToMessage';
+import { DEFAULT_WINDOW_SIZE } from '../services/timelineWindow';
 import {
   foldChatEvents,
   searchMessages,
@@ -1243,21 +1244,29 @@ export const Chat: React.FC<ChatProps> = ({
           dmPreloaded = await preloadVaultPlaintexts(myUserId, newDmMessages);
 
           let changed = false;
+          // Replacements are collected and applied in ONE pass over the list (a long chat opened on a
+          // new device can have thousands; replacing them one by one re-copied the list each time).
+          const dmReplaced = new Map<string, RichDisplayMessage>();
           for (const [mid, rec] of Object.entries(dmEntry.retry)) {
             const cached = await resolveDm(rec);
             if (cached) {
               delete dmEntry.retry[mid];
-              dmEntry.msgs = dmEntry.msgs.map((m) => (m.id === mid ? dmToDisplay(rec, cached) : m));
-              changed = true;
+              dmReplaced.set(mid, dmToDisplay(rec, cached));
             }
+          }
+          if (dmReplaced.size) {
+            dmEntry.msgs = dmEntry.msgs.map((m) => dmReplaced.get(m.id) || m);
+            changed = true;
           }
 
           let maxSeq = dmEntry.lastSeq;
+          const dmKnownIds = new Set(dmEntry.msgs.map((m) => m.id));
           for (const rec of newDmMessages) {
             if (rec.seq > maxSeq) maxSeq = rec.seq;
             const cached = await resolveDm(rec);
             if (!cached && !rec.deleted && !rec.expired) dmEntry.retry[rec.message_id] = rec;
-            if (!dmEntry.msgs.some((m) => m.id === rec.message_id)) {
+            if (!dmKnownIds.has(rec.message_id)) {
+              dmKnownIds.add(rec.message_id);
               dmEntry.msgs.push(dmToDisplay(rec, cached));
               changed = true;
             }
@@ -1267,12 +1276,16 @@ export const Chat: React.FC<ChatProps> = ({
           const dmMissing = Object.keys(dmEntry.retry);
           if (dmMissing.length) {
             const restored = await restoreFromHistory<E2EEPlaintextEnvelope>(myUserId, dmMissing);
+            const dmRestored = new Map<string, RichDisplayMessage>();
             for (const [mid, env] of restored) {
               const rec = dmEntry.retry[mid];
               if (!rec) continue;
               await saveVaultDecryptedMessage(myUserId, mid, env).catch(() => { });
               delete dmEntry.retry[mid];
-              dmEntry.msgs = dmEntry.msgs.map((m) => (m.id === mid ? dmToDisplay(rec, env) : m));
+              dmRestored.set(mid, dmToDisplay(rec, env));
+            }
+            if (dmRestored.size) {
+              dmEntry.msgs = dmEntry.msgs.map((m) => dmRestored.get(m.id) || m);
               changed = true;
             }
           }
@@ -1413,21 +1426,27 @@ export const Chat: React.FC<ChatProps> = ({
           });
 
           let changed = false;
+          const grpReplaced = new Map<string, RichDisplayMessage>(); // applied in one pass (see the DM case)
           for (const [mid, gm] of Object.entries(grpEntry.retry)) {
             const cached = await resolveGrp(gm);
             if (cached) {
               delete grpEntry.retry[mid];
-              grpEntry.msgs = grpEntry.msgs.map((m) => (m.id === mid ? grpToDisplay(gm, cached) : m));
-              changed = true;
+              grpReplaced.set(mid, grpToDisplay(gm, cached));
             }
+          }
+          if (grpReplaced.size) {
+            grpEntry.msgs = grpEntry.msgs.map((m) => grpReplaced.get(m.id) || m);
+            changed = true;
           }
 
           let grpMaxSeq = grpEntry.lastSeq;
+          const grpKnownIds = new Set(grpEntry.msgs.map((m) => m.id));
           for (const gm of newGrpMessages) {
             if (gm.seq > grpMaxSeq) grpMaxSeq = gm.seq;
             const cached = await resolveGrp(gm);
             if (!cached && !gm.deleted) grpEntry.retry[gm.message_id] = gm;
-            if (!grpEntry.msgs.some((m) => m.id === gm.message_id)) {
+            if (!grpKnownIds.has(gm.message_id)) {
+              grpKnownIds.add(gm.message_id);
               grpEntry.msgs.push(grpToDisplay(gm, cached));
               changed = true;
             }
@@ -1435,12 +1454,16 @@ export const Chat: React.FC<ChatProps> = ({
           const grpMissing = Object.keys(grpEntry.retry);
           if (grpMissing.length) {
             const restored = await restoreFromHistory<E2EEPlaintextEnvelope>(myUserId, grpMissing);
+            const grpRestored = new Map<string, RichDisplayMessage>();
             for (const [mid, env] of restored) {
               const gm = grpEntry.retry[mid];
               if (!gm) continue;
               await saveVaultDecryptedMessage(myUserId, mid, env).catch(() => { });
               delete grpEntry.retry[mid];
-              grpEntry.msgs = grpEntry.msgs.map((m) => (m.id === mid ? grpToDisplay(gm, env) : m));
+              grpRestored.set(mid, grpToDisplay(gm, env));
+            }
+            if (grpRestored.size) {
+              grpEntry.msgs = grpEntry.msgs.map((m) => grpRestored.get(m.id) || m);
               changed = true;
             }
           }
@@ -3901,6 +3924,8 @@ export const Chat: React.FC<ChatProps> = ({
                       return (
                         <ChatTimeline<DisplayMsg>
                           items={displayMessages}
+                          windowSize={DEFAULT_WINDOW_SIZE}
+                          windowResetKey={activeScope}
                           getKey={(msg, index) => msg.id || `idx_${index}`}
                           getTime={(msg) => msg.timestamp}
                           getSender={(msg) => msg.sender}

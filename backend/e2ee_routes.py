@@ -20,6 +20,7 @@ import hashlib
 import secrets
 import asyncio
 import logging
+import threading
 from datetime import datetime, timezone, timedelta
 from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
 
@@ -82,23 +83,30 @@ _RATE_SALT = secrets.token_bytes(32)
 _rate_buckets: Dict[str, List[float]] = {}
 
 
+# Route handlers run in many worker threads at once. Without this lock, two requests of one member could
+# both pass the limit, and the clean-up below could crash with "dictionary changed size during
+# iteration" (an HTTP 500) while another thread adds a bucket.
+_rate_lock = threading.Lock()
+
+
 def _check_rate_limit(scope: str, identifier: str, max_hits: int, window_sec: float = 60.0) -> None:
     digest = hashlib.blake2b(
         f"{scope}:{identifier}".encode("utf-8"), key=_RATE_SALT, digest_size=16
     ).hexdigest()
-    now = time.monotonic()
-    if len(_rate_buckets) > 5000:
-        stale_keys = [k for k, v in _rate_buckets.items() if not v or (now - v[-1] >= 300.0)]
-        for k in stale_keys:
-            _rate_buckets.pop(k, None)
-    hits = [t for t in _rate_buckets.get(digest, []) if now - t < window_sec]
-    if len(hits) >= max_hits:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Rate limit exceeded; please retry shortly.",
-        )
-    hits.append(now)
-    _rate_buckets[digest] = hits
+    with _rate_lock:
+        now = time.monotonic()
+        if len(_rate_buckets) > 5000:
+            stale_keys = [k for k, v in _rate_buckets.items() if not v or (now - v[-1] >= 300.0)]
+            for k in stale_keys:
+                _rate_buckets.pop(k, None)
+        hits = [t for t in _rate_buckets.get(digest, []) if now - t < window_sec]
+        if len(hits) >= max_hits:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded; please retry shortly.",
+            )
+        hits.append(now)
+        _rate_buckets[digest] = hits
 
 
 # ============================================================================
@@ -369,16 +377,32 @@ class E2EERealtimeHub:
             return raw.lower() in self._configured_admin_wallets()
         return False
 
+    # --- reads from worker threads -----------------------------------------------------------------
+    # The socket collections below are changed only by the event loop (people connecting and leaving),
+    # but REST handlers (members' room feed, member search, admin overview) read them from worker threads
+    # at the same time. A Python loop over a set or dict that another thread changes meanwhile raises
+    # "changed size during iteration" and the request fails with HTTP 500. So every read from a thread
+    # first takes a copy: list()/dict() of a set or dict copies in one step that no other Python thread
+    # can interrupt, and the copy is then read at leisure.
+
+    @staticmethod
+    def _copy(make):
+        for _ in range(5):
+            try:
+                return make()
+            except RuntimeError:  # changed while copying (only possible without the GIL): try again
+                continue
+        return make()
+
     def is_user_online(self, user_id: str) -> bool:
         if self._is_admin_user_id(user_id):
             return False
         if self._connections.get(user_id):
             return True
         target_key = f"user:{user_id}"
-        return (
-            target_key in self._member_presence_sockets.values()
-            or target_key in self._public_member_wallets.values()
-        )
+        presence = self._copy(lambda: list(self._member_presence_sockets.values()))
+        public = self._copy(lambda: list(self._public_member_wallets.values()))
+        return target_key in presence or target_key in public
 
     def get_online_stats(self, include_active_live: bool = True, include_admins: bool = False) -> Dict[str, int]:
         # Exact for small servers; with many sockets the counts may be up to _STATS_TTL_SECS old,
@@ -395,10 +419,14 @@ class E2EERealtimeHub:
         return self._compute_online_stats(include_active_live, include_admins)
 
     def _compute_online_stats(self, include_active_live: bool = True, include_admins: bool = False) -> Dict[str, int]:
+        # Snapshots: this also runs in worker threads while the event loop adds and removes sockets.
+        public_sockets = self._copy(lambda: list(self._public_connections))
+        public_members = self._copy(lambda: dict(self._public_member_wallets))
+        presence_idents = self._copy(lambda: list(self._member_presence_sockets.values()))
+        e2ee_users = self._copy(lambda: [(uid, len(c)) for uid, c in list(self._connections.items())])
+
         # Watching = non-connected people currently watching Open Public Chat
-        watching_count = sum(
-            1 for ws in self._public_connections if ws not in self._public_member_wallets
-        )
+        watching_count = sum(1 for ws in public_sockets if ws not in public_members)
         if not include_active_live:
             return {
                 "watching": watching_count,
@@ -411,18 +439,16 @@ class E2EERealtimeHub:
         # passes include_admins=True so an admin using the chat is counted, and `admins_online` says how many.
         active_identities: Set[str] = set()
         admin_identities: Set[str] = set()
-        for uid, conns in self._connections.items():
-            if not conns:
+        for uid, n_conns in e2ee_users:
+            if not n_conns:
                 continue
             (admin_identities if self._is_admin_user_id(uid) else active_identities).add(f"user:{uid}")
-        for ident in list(self._public_member_wallets.values()) + list(
-            self._member_presence_sockets.values()
-        ):
+        for ident in list(public_members.values()) + presence_idents:
             if not ident or ident == "pending_member":
                 continue
             resolved = (
                 self._resolve_wallet_identity(ident[len("wallet:") :], allow_db=False)
-                if ident.startswith("wallet:") and self._connections
+                if ident.startswith("wallet:") and e2ee_users
                 else ident
             )
             if self._is_admin_identity(resolved):
@@ -944,7 +970,8 @@ def request_e2ee_auth_challenge(
 
     statement = (
         f"Authenticate with {APP_DOMAIN} Chat Platform ({payload.purpose}). "
-        f"Wallet signatures authenticate your session only and are never used as encryption keys."
+        f"This signature only signs you in. It is not a transaction, costs no gas, "
+        f"and is never used to encrypt your chats."
     )
     resources_lines = [f"- urn:zyphra:purpose:{payload.purpose}"]
     if bound_user_id:

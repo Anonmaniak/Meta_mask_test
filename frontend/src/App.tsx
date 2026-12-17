@@ -1,11 +1,8 @@
+import React, { Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { AppBanners } from './components/AppBanners';
-import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { friendlyError } from './services/friendlyError';
 import { Header, type PlatformSection } from './components/Header';
 import { Chat } from './components/Chat';
-import { AdminPortal } from './components/AdminPortal';
-import { PaymentsView } from './components/PaymentsView';
-import { SupportView } from './components/SupportView';
 import {
   MyProfileView,
   SettingsView,
@@ -40,10 +37,80 @@ import {
 } from './services/platformApi';
 import { PlatformAdmissionModal } from './components/PlatformAdmissionModal';
 import { UsernamePromptModal } from './components/UsernamePromptModal';
-import { AppResumeSkeleton } from './components/Skeleton';
+import { AppResumeSkeleton, ListRowsSkeleton } from './components/Skeleton';
 import WelcomeGate from './components/WelcomeGate';
 import LegalPage from './components/LegalPage';
 import { legalKindForPath } from './legal/legalContent';
+
+// Screens most members rarely open are downloaded only when first shown (separate files in the build):
+// the admin console (/Admin456) never reaches members' browsers, Payments and Support load on demand.
+//
+// After a new release, a tab that is still open asks for the OLD file name, which the new deployment no
+// longer has. Then the page is reloaded once to pick up the new release, instead of showing an error.
+const RELOADED_FOR_UPDATE = 'zyphra_reloaded_for_update';
+function lazyScreen<T extends React.ComponentType<any>>(load: () => Promise<{ default: T }>) {
+  return React.lazy(async () => {
+    try {
+      const mod = await load();
+      try {
+        sessionStorage.removeItem(RELOADED_FOR_UPDATE);
+      } catch {
+        // storage unavailable: nothing to clear
+      }
+      return mod;
+    } catch (err) {
+      let alreadyReloaded = true;
+      try {
+        alreadyReloaded = sessionStorage.getItem(RELOADED_FOR_UPDATE) === '1';
+        if (!alreadyReloaded) sessionStorage.setItem(RELOADED_FOR_UPDATE, '1');
+      } catch {
+        // storage unavailable: do not risk a reload loop
+      }
+      if (!alreadyReloaded) {
+        window.location.reload();
+        return new Promise<{ default: T }>(() => { }); // the page is reloading
+      }
+      throw err;
+    }
+  });
+}
+
+const AdminPortal = lazyScreen(() => import('./components/AdminPortal').then((m) => ({ default: m.AdminPortal })));
+const PaymentsView = lazyScreen(() => import('./components/PaymentsView'));
+const SupportView = lazyScreen(() => import('./components/SupportView').then((m) => ({ default: m.SupportView })));
+
+/** If a screen's file cannot be downloaded (offline), only that screen shows a retry, not a blank app. */
+class ScreenBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div role="alert" style={{ padding: 24, textAlign: 'center' }}>
+        <p>This screen could not be loaded. Check your connection and try again.</p>
+        <button type="button" className="btn-outline" onClick={() => window.location.reload()}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+}
+
+/** A screen loaded on demand: placeholder while it downloads, retry if it cannot. */
+const OnDemand: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <ScreenBoundary>
+    <Suspense fallback={<ScreenLoading />}>{children}</Suspense>
+  </ScreenBoundary>
+);
+
+/** Shown for the moment a screen's file is being downloaded (first visit only; cached afterwards). */
+const ScreenLoading: React.FC = () => (
+  <div style={{ padding: 24 }}>
+    <ListRowsSkeleton count={4} />
+  </div>
+);
 
 export const MainApp: React.FC = () => {
   const isInitialSettings =
@@ -1033,15 +1100,21 @@ export const MainApp: React.FC = () => {
           )}
 
           {resolvedSection === 'payments' && (
-            <PaymentsView
-              account={account}
-              username={e2eeProfile?.username}
-              signedIn={Boolean(e2eeProfile)}
-              onRenewMembership={() => setIsRenewingMembership(true)}
-            />
+            <OnDemand>
+              <PaymentsView
+                account={account}
+                username={e2eeProfile?.username}
+                signedIn={Boolean(e2eeProfile)}
+                onRenewMembership={() => setIsRenewingMembership(true)}
+              />
+            </OnDemand>
           )}
 
-          {resolvedSection === 'support' && <SupportView onUnreadChange={setSupportUnread} />}
+          {resolvedSection === 'support' && (
+            <OnDemand>
+              <SupportView onUnreadChange={setSupportUnread} />
+            </OnDemand>
+          )}
         </main>
       )}
 
@@ -1103,7 +1176,13 @@ export const MainApp: React.FC = () => {
 export const App: React.FC = () => {
   const path = typeof window !== 'undefined' ? window.location.pathname : '/';
   const isAdminRoute = path.replace(/\/+$/, '').toLowerCase() === '/admin456';
-  if (isAdminRoute) return <AdminPortal />;
+  if (isAdminRoute) {
+    return (
+      <OnDemand>
+        <AdminPortal />
+      </OnDemand>
+    );
+  }
   const legal = legalKindForPath(path);
   if (legal) return <LegalPage kind={legal} />;
   return <MainApp />;

@@ -569,6 +569,11 @@ class RequestBodyLimitMiddleware:
 
 app.add_middleware(RequestBodyLimitMiddleware)
 
+# State-changing requests (POST/PUT/PATCH/DELETE) that a browser sends from a site outside the origin
+# allowlist are refused before any route runs (see origin_policy.CrossSiteRequestGuard). Registered after
+# the body limit so it runs first, and before CORS so CORS still wraps every answer.
+app.add_middleware(origin_policy.CrossSiteRequestGuard)
+
 
 class PolicyCORSMiddleware(CORSMiddleware):
     """CORS with the allowlist of origin_policy.py (exact scheme + host + port; no localhost in
