@@ -96,9 +96,9 @@ MetaMask_chatonly/
 ├── frontend/                    # React 19 + TypeScript + Tailwind CSS v4 + Vite 8 SPA
 │   ├── public/favicon.svg       # Circular brass "Z" browser tab favicon
 │   ├── src/components/          # Responsive UI: WelcomeGate/Splash, Header, Messages, Membership, PasteTxHash, Contact Admin, Settings & /Admin456
-│   ├── src/services/            # SIWE, Web3, Payments, Pricing, Olm v2, RFC 9420 MLS, Vault (shared IDB), chatSync, deviceProvisioning/Revocation, chatEvents, e2eeRealtime & resilientFetch
+│   ├── src/services/            # SIWE, Web3, Payments, Pricing, Olm v2, RFC 9420 MLS, Vault (shared IDB), chatSync, timelineWindow, deviceProvisioning/Revocation, chatEvents, e2eeRealtime & resilientFetch
 │   ├── vercel.json              # SPA route rewrite rules (/, /settings, /payments, /support, /Admin456)
-│   └── tests/                   # 102 automated Node.js cryptographic, vault, CSP, notification, chat-event, revocation & sync tests (24 suites)
+│   └── tests/                   # 110 automated Node.js cryptographic, vault, timeline, CSP, notification, chat-event, revocation & sync tests (25 suites)
 └── docs/                        # Threat model, system architecture, API reference, and workflows
 ```
 
@@ -131,7 +131,7 @@ npm run dev
 # Backend (unit/integration tests across permanent identity, SIWE, verified payments, RPC network config, payment settings grace, free groups, payload limits, idempotency, DM device ownership, presence security, sync cursor ordering, RPC on-demand, data isolation, chat features, Olm v2, MLS, /Admin456 login & RBAC)
 TESTING=1 python -m pytest backend -k "not test_neon_conn" -q
 
-# Frontend (102 cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event tests across 24 suites + linter + production build)
+# Frontend (110 cryptographic, vault, revocation, MLS, timeline, sync, queue, CSP, notification & chat-event tests across 25 suites + linter + production build)
 npm --prefix frontend test
 npm --prefix frontend run lint
 npm --prefix frontend run build

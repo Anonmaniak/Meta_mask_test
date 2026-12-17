@@ -17,14 +17,14 @@ The top command bar (`Header.tsx`) presents a `[Z] Zyphra.in` brand monolith (ma
 | **Account Pill → Profile** | `MyProfileView` (`PlatformViews.tsx`) | Shown in the top-right connected pill (initial badge, `@username`, `Active member` / `Member`) once MetaMask is connected. Its streamlined dropdown contains only the clickable profile header (`View & Edit Profile →`) and `Disconnect Wallet`: immutable `user_id` badge, `@username` editor with debounced real-time availability indicator (`GET /account/username/check`), cooldown feedback, bio editor (Display Name removed to prevent impersonation), username audit log, and multi-wallet link/replace history. |
 | **`/Admin456` — Admin** | `AdminPortal` (`AdminPortal.tsx`) → `AdminDashboard` (`AdminDashboard.tsx`) | Standalone page (titled **`Admin`** in the tab and **`Zyphra.in Admin`** in the topbar, unlinked from the public header, marked `noindex, nofollow`). Renders strictly a login form until the backend verifies `ADMIN_LOGIN_ID` / `ADMIN_LOGIN_PASSWORD` (`POST /api/platform/admin/login`); stores the session token in `sessionStorage` (`X-Admin-Token`), supports server-side Sign Out revocation, and mounts the RBAC console (`Overview`, `Users & Wallets`, `Groups & Policies`, `Payments` with search by `@username`/wallet/tx hash + Retry, `Free access` for membership, `Moderation & Reports`, `Support Inbox` via `AdminSupportInbox.tsx`, `Platform Settings` with 3 cards, read-only Payment network / RPC status, and live WebSocket retention broadcast, and `Activity log`) with **automatic 5-second background polling**. |
 
-`App.tsx` keeps `/`, `/settings`, `/payments`, and `/support` synchronized with browser history (`pushState` + `popstate` Back/Forward support), `LegalPage.tsx` (`legalContent.ts`) serves public `/terms`, `/privacy`, and `/refunds` pages alongside the clickable `zyphra@atomicmail.io` contact link (`LegalLinks`), and `frontend/vercel.json` rewrites SPA paths to `/index.html` for direct loads/refreshes in production.
+`App.tsx` keeps `/`, `/settings`, `/payments`, and `/support` synchronized with browser history (`pushState` + `popstate` Back/Forward support), loads `AdminPortal`, `PaymentsView`, and `SupportView` on demand (`lazyScreen` + `OnDemand` with one-time release-mismatch reload), `AppBanners.tsx` skips announcement/reminder polls while the tab is hidden, `LegalPage.tsx` (`legalContent.ts`) serves public `/terms`, `/privacy`, and `/refunds` pages alongside the clickable `zyphra@atomicmail.io` contact link (`LegalLinks`), and `frontend/vercel.json` rewrites SPA paths to `/index.html` for direct loads/refreshes in production.
 
 ---
 
 ## Cryptographic & Storage Services (`src/services/`)
 
 - **`e2eeVault.ts`**: Generates a **non-extractable** (`extractable: false`) 256-bit `AES-256-GCM` WebCrypto master key in IndexedDB (`zyphra_e2ee_vault_v2`) using a single shared tab `IDBDatabase` connection (`vaultTransaction` with `onversionchange`/`onclose` recovery), in-memory `CryptoKey` caching, and `add()` key creation to prevent cross-tab overwrites. Encrypts all Vodozemac pickles, Olm sessions, MLS `PrivateKeyPackage`s, MLS `GroupState`s, and cached envelopes at rest. Never stores private keys or plaintext messages in `localStorage`.
-- **`chatSync.ts`**: Optimistic local-entry merging (`mergeLocalEntries`), idempotent retry ID reuse (`retryMessageId`), conflict classification (`isEpochConflictError`, `isMessageIdConflictError`, `isDeviceListChangedError`), and one-shot DM device-list refresh retry (`sendWithDeviceRefresh`).
+- **`chatSync.ts` & `timelineWindow.ts`**: Optimistic local-entry merging (`mergeLocalEntries`), idempotent retry ID reuse (`retryMessageId`), conflict classification (`isEpochConflictError`, `isMessageIdConflictError`, `isDeviceListChangedError`), one-shot DM device-list refresh retry (`sendWithDeviceRefresh`), and `60`-message sliding-window helpers (`ChatTimeline.tsx`, `jumpToMessage.ts`).
 - **`olmService.ts`**: Matrix Foundation `@towns-protocol/vodozemac@0.1.0` WASM wrapper for Olm v2 3DH + Double Ratchet, Ed25519 device bundle signing, OTK replenishment, and 60-digit Safety Numbers.
 - **`mlsGroupService.ts`**: `ts-mls@1.6.4` (`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`) wrapper for signed `KeyPackage`s, `Create` / `Add` / `Remove` / `Update` Commits, `Welcome` onboarding, `PrivateMessage` encryption, and `epochAuthenticator` verification.
 - **`e2eeAttachmentCrypto.ts`**: Per-file ephemeral 256-bit `AES-256-GCM` encryption + constant-time `SHA-256` digest verification before decryption.
@@ -57,7 +57,7 @@ npm install
 # Start Vite development server (http://localhost:5173)
 npm run dev
 
-# Run all 102 Node.js cryptographic, vault, revocation, MLS, sync, queue, CSP, notification & chat-event unit tests across 24 suites
+# Run all 110 Node.js cryptographic, vault, revocation, MLS, timeline, sync, queue, CSP, notification & chat-event unit tests across 25 suites
 npm test
 
 # Run Oxlint static analysis

@@ -3,7 +3,20 @@
 File names in this folder use `__` for `/` (e.g. `backend__platform_db.py` -> `backend/platform_db.py`).
 Copy each file to its path, and DELETE the files listed under "Delete".
 
-## Latest: payment network follows RPC_URL (security fix)
+## Latest: cross-site request guard, windowed timeline, on-demand routes & legal updates (Dec 2026)
+- **Cross-site request guard & thread-safe concurrency** (`backend/origin_policy.py`, `backend/app.py`, `backend/e2ee_routes.py`, `backend/test_cross_site_requests.py`):
+  - `CrossSiteRequestGuard` ASGI middleware refuses state-changing HTTP requests (`POST`, `PUT`, `PATCH`, `DELETE`) from disallowed origins (`Origin` outside the policy allowlist, `Origin: null`, multiple `Origin` headers, or `Sec-Fetch-Site: cross-site` without an `Origin`) with `403` before any route runs; `GET`/`HEAD`/`OPTIONS` and programmatic requests without browser cross-site headers pass. Covered by `backend/test_cross_site_requests.py` (7 tests).
+  - `e2ee_routes.py` protects `_rate_buckets` with `_rate_lock` (`threading.Lock`) and snapshots `E2EERealtimeHub` socket collections via `_copy(...)` before worker-thread reads so concurrent requests cannot raise `changed size during iteration`.
+- **Windowed chat timeline & history batching** (`frontend/src/services/timelineWindow.ts`, `components/chat/ChatTimeline.tsx`, `components/chat/jumpToMessage.ts`, `components/chat/chatIg.css`, `components/Chat.tsx`, `tests/timelineWindow.node.test.ts`):
+  - Long conversations initially draw the latest `DEFAULT_WINDOW_SIZE` (`60`) messages, load older blocks on scroll-up or **Show earlier messages**, stay pinned while scrolled up, return to the latest window when back near the bottom (`shownCount > size * 2`), and reveal off-window messages on reply/pin/search jumps via `zyphra:reveal-message` (`REVEAL_MESSAGE_EVENT`). `Chat.tsx` applies decrypted/restored DM and group batches in a single `Map`/`Set` pass.
+- **On-demand screens & visibility-aware banners** (`frontend/src/App.tsx`, `components/AppBanners.tsx`):
+  - `AdminPortal`, `PaymentsView`, and `SupportView` load on demand via `lazyScreen` + `OnDemand` (`Suspense` + `ScreenBoundary`), reloading the page once (`zyphra_reloaded_for_update`) if a chunk fails after a new deploy.
+  - `AppBanners.tsx` skips announcement/reminder polls while the tab is hidden and catches up once on focus/visibility return.
+- **Legal pages & contact email** (`frontend/src/legal/legalContent.ts`, `components/LegalPage.tsx`, `components/LegalPage.css`):
+  - Added clickable `zyphra@atomicmail.io` (`mailto:`) link alongside policy links (`LegalLinks`) and inside policy text; populated system-accurate Terms, Privacy, and Refund Policy content and removed the draft banner, `(draft)` title suffix, and "Older group payments" section.
+- **Verification**: `backend/test_cross_site_requests.py` (7/7), frontend `110/110` tests (`25` suites), `oxlint` 0 errors, `tsc --noEmit` 0 errors, `vite build` OK.
+
+## Earlier: payment network follows RPC_URL (security fix)
 - **Bug**: a production server with `ALLOW_TESTNET_PAYMENTS=true` treated Sepolia as its network even when `RPC_URL` was Ethereum Mainnet, so a membership paid with free Sepolia ETH (for example from local testing against the same database) unlocked the live site.
 - **Fix** (`backend/eth_rpc.py`): the network is the chain `RPC_URL` answers to `eth_chainId` (probed at start-up, cached, re-probed in the background if it fails). Sepolia only when `RPC_URL` serves Sepolia AND test payments are permitted (local dev, or `ALLOW_TESTNET_PAYMENTS=true`); Mainnet in every other case, including an unreachable RPC (fail closed). Memberships remain per chain, so Sepolia memberships never count on a Mainnet server.
 - `app.py` probes `RPC_URL` before taking traffic; `startup_checks.py` warns when the flag is set with a Mainnet RPC (flag ignored) or a Sepolia RPC runs on production without it (payments refused).
