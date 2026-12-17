@@ -29,7 +29,7 @@
   3. The authorized platform treasury destination address and the server's payment network (from its environment).
 - **Fail-Closed Access Gating**: Access remains gated until the member signs the on-chain transfer to the authorized treasury and passes server verification (`POST /api/platform/payments/verify`), authoritatively marking `chat_users.is_platform_paid = True`.
 
-- **Policy pages & contact email**: `/terms`, `/privacy`, and `/refunds` (`LegalPage.tsx` / `legalContent.ts`) are public pages (no sign-in required) linked alongside the clickable `Zyphrain@gmail.com` (`mailto:Zyphrain@gmail.com`) contact link from the welcome screen, the payment window, the Membership page, and Settings. They describe wallet sign-in, ETH payments, 30/365-day membership, E2EE vs members' room boundaries, retention periods, hosting/RPC infrastructure, and refund handling.
+- **Policy pages & contact email**: `/terms`, `/privacy`, and `/refunds` (`LegalPage.tsx` / `legalContent.ts`) are public pages (no sign-in required) linked alongside the clickable `zyphra@atomicmail.io` (`mailto:zyphra@atomicmail.io`) contact link from the welcome screen, the payment window, the Membership page, and Settings. They describe wallet sign-in, ETH payments, 30/365-day membership, E2EE vs members' room boundaries, retention periods, hosting/RPC infrastructure, and refund handling.
 
 ## 4. Free Encrypted Groups & Access Policies
 - **Groups Are Always Free**: Paid-group fees (`PaidGroupAdmissionModal.tsx`) have been removed—platform membership is the only paid tier. Any legacy group payment records are preserved in payment history (`payment_records`), and older in-flight `group_entry` transactions can still confirm for admin refund tracking without unlocking paid-group gates.

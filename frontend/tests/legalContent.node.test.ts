@@ -35,7 +35,7 @@ test('every page is marked as a draft and has no remaining OWNER TO CONFIRM plac
   for (const k of KINDS) {
     const placeholders = allText(k).match(PLACEHOLDER_PATTERN) ?? [];
     assert.equal(placeholders.length, 0, `${k}: unexpected placeholders`);
-    assert.match(allText(k), /Zyphrain@gmail\.com/);
+    assert.match(allText(k), /zyphra@atomicmail\.io/);
   }
 });
 

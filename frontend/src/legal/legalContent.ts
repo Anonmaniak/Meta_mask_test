@@ -55,7 +55,7 @@ export function legalKindForPath(pathname: string): LegalKind | null {
   return null;
 }
 
-export const CONTACT_EMAIL = 'Zyphrain@gmail.com';
+export const CONTACT_EMAIL = 'zyphra@atomicmail.io';
 
 const OPERATOR = 'Zyphra.in';
 const CONTACT =
@@ -132,7 +132,7 @@ const TERMS: LegalDoc = {
       bullets: [
         'Moderators can remove posts in the members’ room and suspend accounts that break these terms. A suspension signs the account out of every device.',
         'We cannot read private chats or groups, so we rely on reports from people in them. If you report a message, the reason and details you write are seen by moderators.',
-        'A suspension ends all active sessions and disconnects your devices while keeping your account record; remaining paid time is not refunded during a suspension (see also the Refund Policy). If you believe an action was made in error, you can appeal by emailing Zyphrain@gmail.com with your wallet address.',
+        `A suspension ends all active sessions and disconnects your devices while keeping your account record; remaining paid time is not refunded during a suspension (see also the Refund Policy). If you believe an action was made in error, you can appeal by emailing ${CONTACT_EMAIL} with your wallet address.`,
       ],
     },
     {
@@ -151,7 +151,7 @@ const TERMS: LegalDoc = {
     {
       heading: 'Governing law',
       paragraphs: [
-        'These terms are governed by applicable laws at the operator’s place of business, and any disputes that cannot be resolved directly with us via Contact Admin or Zyphrain@gmail.com will be handled in the competent courts of that jurisdiction.',
+        `These terms are governed by applicable laws at the operator’s place of business, and any disputes that cannot be resolved directly with us via Contact Admin or ${CONTACT_EMAIL} will be handled in the competent courts of that jurisdiction.`,
       ],
     },
   ],
@@ -227,7 +227,7 @@ const PRIVACY: LegalDoc = {
       heading: 'Your choices and rights',
       bullets: [
         'You can sign out any device, turn off online presence and read receipts, block members, and delete your own messages.',
-        'Depending on your local law, you may request access to, correction of, or deletion of non-encrypted account information held by the server by contacting us through Contact Admin or emailing Zyphrain@gmail.com. Note that on-chain Ethereum transactions are public and immutable, and server-side audit/payment-replay records may be retained where required for security and integrity.',
+        `Depending on your local law, you may request access to, correction of, or deletion of non-encrypted account information held by the server by contacting us through Contact Admin or emailing ${CONTACT_EMAIL}. Note that on-chain Ethereum transactions are public and immutable, and server-side audit/payment-replay records may be retained where required for security and integrity.`,
       ],
     },
     {
@@ -239,7 +239,7 @@ const PRIVACY: LegalDoc = {
     {
       heading: 'Children',
       paragraphs: [
-        'Zyphra.in is intended only for individuals aged 18 and over (or the legal age of majority in their jurisdiction). We do not knowingly collect information from minors; if we learn an account belongs to an underage user, we will suspend access and remove non-essential account data upon request at Zyphrain@gmail.com.',
+        `Zyphra.in is intended only for individuals aged 18 and over (or the legal age of majority in their jurisdiction). We do not knowingly collect information from minors; if we learn an account belongs to an underage user, we will suspend access and remove non-essential account data upon request at ${CONTACT_EMAIL}.`,
       ],
     },
     {
@@ -268,7 +268,7 @@ const REFUNDS: LegalDoc = {
     {
       heading: 'Refunds',
       paragraphs: [
-        'Because membership payments are direct on-chain ETH transfers, all confirmed blockchain payments are generally final and non-refundable once membership time is activated (including unused time or accounts suspended for breaking the Terms of Service). If you accidentally sent a duplicate payment or experienced a technical verification error, contact us within 7 days via Contact Admin or Zyphrain@gmail.com with your transaction hash so an administrator can review the record; any approved manual reimbursement would exclude Ethereum gas fees paid to the network.',
+        `Because membership payments are direct on-chain ETH transfers, all confirmed blockchain payments are generally final and non-refundable once membership time is activated (including unused time or accounts suspended for breaking the Terms of Service). If you accidentally sent a duplicate payment or experienced a technical verification error, contact us within 7 days via Contact Admin or ${CONTACT_EMAIL} with your transaction hash so an administrator can review the record; any approved manual reimbursement would exclude Ethereum gas fees paid to the network.`,
         'Any refund would be a new ETH transaction sent by us back to the original sending wallet address recorded on-chain (typically processed within 7–14 business days after review).',
       ],
     },
